@@ -1,0 +1,63 @@
+# Builds the hub (server/) image on GitHub's runners and pushes it to GHCR.
+# Deploying it to the server is a separate, manual step.
+name: hub-image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      - "houdini/scripts/python/houdini_copilot/sharing_schema.py"
+      - ".github/workflows/hub-image.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: hub-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Server checks
+        run: |
+          python -m unittest tests.test_sharing.ScrubTests
+          python - <<'EOF'
+          import json, sys, tempfile, threading, urllib.request
+          from pathlib import Path
+          sys.path.insert(0, "houdini/scripts/python/houdini_copilot")
+          sys.path.insert(0, "server")
+          import app
+          server = app.serve(0, Path(tempfile.mkdtemp()), "t" * 32)
+          threading.Thread(target=server.serve_forever, daemon=True).start()
+          url = f"http://127.0.0.1:{server.server_address[1]}"
+          assert json.load(urllib.request.urlopen(url + "/healthz"))["ok"] is True
+          assert urllib.request.urlopen(url + "/v1/pack").status == 200
+          print("server answers")
+          EOF
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "IMAGE=ghcr.io/${owner}/houdini-copilot-hub" >> "$GITHUB_ENV"
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          push: true
+          build-args: SOURCE_COMMIT=${{ github.sha }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }},${{ env.IMAGE }}:latest

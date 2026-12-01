@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shelfDocument>
+  <toolshelf name="houdini_copilot" label="Copilot">
+    <memberTool name="houdini_copilot::open"/>
+  </toolshelf>
+
+  <tool name="houdini_copilot::open" label="Copilot" icon="MISC_python">
+    <helpText><![CDATA[Open the Copilot panel (Ask and Build) in a floating window.]]></helpText>
+    <script scriptType="python"><![CDATA[
+import hou
+
+interface = hou.pypanel.interfaceByName("houdini_copilot")
+if interface is None:
+    hou.ui.displayMessage("The Copilot panel is not installed.")
+else:
+    tab = hou.ui.curDesktop().createFloatingPaneTab(
+        hou.paneTabType.PythonPanel, size=(520, 760))
+    tab.setActiveInterface(interface)
+    tab.showToolbar(False)
+]]></script>
+  </tool>
+</shelfDocument>

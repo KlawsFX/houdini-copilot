@@ -1,0 +1,8 @@
+.venv/
+.venv-motion/
+__pycache__/
+*.pyc
+out/
+graphify-out/
+.claude/
+*.env

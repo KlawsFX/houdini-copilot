@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Houdini Copilot: right-click a node, then Copilot. Adds to SideFX's OPmenu.xml. -->
+<menuDocument>
+    <menu>
+        <subMenu id="houdini_copilot.node_menu">
+            <label>Copilot</label>
+
+            <scriptItem id="houdini_copilot.explain_node">
+                <label>Explain this node</label>
+                <scriptCode><![CDATA[
+from houdini_copilot import nodemenu
+nodemenu.run(kwargs, "explain")
+]]></scriptCode>
+            </scriptItem>
+
+            <scriptItem id="houdini_copilot.fix_node">
+                <label>Fix this error</label>
+                <context>
+                    <expression><![CDATA[
+try:
+    from houdini_copilot import nodemenu
+    return nodemenu.has_error(kwargs)
+except Exception:
+    return False
+]]></expression>
+                </context>
+                <scriptCode><![CDATA[
+from houdini_copilot import nodemenu
+nodemenu.run(kwargs, "fix")
+]]></scriptCode>
+            </scriptItem>
+
+            <scriptItem id="houdini_copilot.teach_node">
+                <label>Teach me this node</label>
+                <scriptCode><![CDATA[
+from houdini_copilot import nodemenu
+nodemenu.run(kwargs, "teach")
+]]></scriptCode>
+            </scriptItem>
+        </subMenu>
+        <separatorItem/>
+    </menu>
+</menuDocument>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pythonPanelDocument>
+  <interface name="houdini_copilot" label="Copilot" icon="MISC_python" showNetworkNavigationBar="false" help_url="">
+    <script><![CDATA[from houdini_copilot import panel
+
+def onCreateInterface():
+    return panel.create()
+]]></script>
+    <includeInPaneTabMenu menu_position="0" create_separator="true"/>
+  </interface>
+</pythonPanelDocument>

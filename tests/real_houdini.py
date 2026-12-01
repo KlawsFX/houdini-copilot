@@ -1,0 +1,352 @@
+"""Tests against a real Houdini without a window. No Claude sign-in, no tokens.
+
+    .venv/Scripts/python.exe tests/real_houdini.py -v
+
+Starts one hython with the bridge (a Houdini licence is used while it runs)
+and checks the things the fakes cannot: that every tool the panel offers
+exists in the real bridge, that built networks really cook, that errors are
+reported, and that a Build can be reverted. Not part of `unittest discover`,
+so the offline suite stays licence-free.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import headless  # noqa: E402
+from houdini_copilot import _tools, policy  # noqa: E402
+
+SERVER_SIDE_ONLY = {"get_houdini_connection_status"}
+houdini: headless.Houdini | None = None
+
+
+def setUpModule():
+    global houdini
+    if headless.find_hython() is None:
+        raise unittest.SkipTest("hython not found")
+    houdini = headless.Houdini().__enter__()
+
+
+def tearDownModule():
+    if houdini is not None:
+        houdini.__exit__(None, None, None)
+
+
+def data(reply: dict) -> dict:
+    if reply.get("status") != "success":
+        raise AssertionError(f"bridge call failed: {str(reply)[:400]}")
+    return reply["data"]
+
+
+def value(code: str, expression: str):
+    return houdini.value(code, expression)
+
+
+class RealHoudini(unittest.TestCase):
+    def setUp(self):
+        value("from houdini_copilot import guard\n"
+              "with guard.trusted():\n"
+              "    hou.hipFile.clear(suppress_save_prompt=True)", "1")
+
+    def test_every_offered_tool_exists_in_the_bridge(self):
+        commands = {c.split(".")[-1] for c in houdini.commands()["commands"]}
+        offered = set(_tools.ALL_TOOLS) - SERVER_SIDE_ONLY
+        self.assertEqual(sorted(offered - commands), [])
+        self.assertEqual(sorted(commands - set(_tools.ALL_TOOLS)), [],
+                         "the bridge has commands the panel does not know; run tools/gen_tools.py")
+        self.assertEqual(sorted(policy.READ_ONLY - set(_tools.ALL_TOOLS)), [])
+
+    def test_a_built_chain_cooks(self):
+        geo = data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "chain"}))
+        self.assertIn("/obj/chain", str(geo))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/chain", "node_type": "box", "name": "box1"}))
+        data(houdini.execute("parameters.set_parameter", {
+            "node_path": "/obj/chain/box1", "parm_name": "sizex", "value": 4}))
+        data(houdini.execute("vex.create_wrangle", {
+            "parent_path": "/obj/chain", "vex_code": "@P.y += 2; f@lift = 2;",
+            "name": "lift"}))
+        data(houdini.execute("nodes.connect_nodes", {
+            "source_path": "/obj/chain/box1", "dest_path": "/obj/chain/lift"}))
+        points, lowest, has_attrib = value(
+            "g = hou.node('/obj/chain/lift').geometry()",
+            "[len(g.points()), min(p.position()[1] for p in g.points()),"
+            " g.findPointAttrib('lift') is not None]")
+        self.assertEqual(points, 8)
+        self.assertAlmostEqual(lowest, 1.5)
+        self.assertTrue(has_attrib)
+        width = value("g = hou.node('/obj/chain/box1').geometry()",
+                      "g.boundingBox().sizevec()[0]")
+        self.assertAlmostEqual(width, 4)
+
+    def test_bad_vex_is_reported(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "broken"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/broken", "node_type": "box", "name": "box1"}))
+        houdini.execute("vex.create_wrangle", {
+            "parent_path": "/obj/broken", "vex_code": "@P.y += ;", "name": "bad"})
+        houdini.execute("nodes.connect_nodes", {
+            "source_path": "/obj/broken/box1", "dest_path": "/obj/broken/bad"})
+        value("n = hou.node('/obj/broken/bad')\ntry:\n    n.cook(force=True)\n"
+              "except hou.Error:\n    pass", "1")
+        found = data(houdini.execute("viewport.find_error_nodes", {"root_path": "/obj"}))
+        self.assertIn("/obj/broken/bad", str(found))
+
+    def test_a_missing_node_is_an_error_not_a_crash(self):
+        reply = houdini.execute("nodes.get_node_info", {"node_path": "/obj/nope"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertEqual(houdini.rpc("copilot.health", timeout=5)["status"], "ok")
+
+    def test_context_block(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "ctx"}))
+        block = value("from houdini_copilot import context", "context.context_block('build')")
+        self.assertIn("mode: BUILD", block)
+        self.assertIn("hip:", block)
+        self.assertIn("frame:", block)
+
+    def test_a_kept_build_becomes_an_anonymised_recipe(self):
+        record = value(
+            "import json\n"
+            "from houdini_copilot import sharing\n"
+            "g = hou.node('/obj').createNode('geo', 'boxes')\n"
+            "grid = g.createNode('grid', 'grid1')\n"
+            "sc = g.createNode('scatter', 'scatter1')\n"
+            "sc.setInput(0, grid)\n"
+            "sc.parm('npts').set(50)\n"
+            "sc.parm('seed').setExpression('$F')\n"
+            "w = g.createNode('attribwrangle', 'size')\n"
+            "w.setInput(0, sc)\n"
+            "w.parm('snippet').set('f@pscale = rand(@ptnum);\\n"
+            "// copied from C:/Users/someone/vex/size.vfl')\n"
+            "c = g.createNode('filecache', 'cache1')\n"
+            "c.setInput(0, w)\n"
+            "c.parm('file').set('D:/clients/acme/cache/boxes.$F4.bgeo.sc')\n"
+            "w.setDisplayFlag(True)\n"
+            "rec = sharing.capture(['/obj/boxes'], "
+            "'Scatter boxes like D:/clients/acme/ref.hip for bob@acme.com')",
+            "json.dumps(rec)")
+        self.assertIsNotNone(record)
+        import json
+        text = record
+        record = json.loads(record)
+        for leak in ("acme", "bob", "someone", "D:/", "C:/"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(record["houdini"].split(".")[0].isdigit(), True)
+        nodes = {n["name"]: n for n in record["nodes"]}
+        self.assertEqual(nodes["boxes"]["type"], "Object/geo")
+        self.assertEqual(nodes["scatter1"]["parms"]["npts"], 50)
+        self.assertEqual(nodes["scatter1"]["parms"]["seed"], {"expr": "$F"})
+        self.assertIn("rand(@ptnum)", nodes["size"]["parms"]["snippet"])
+        self.assertIn("display", nodes["size"]["flags"])
+        self.assertNotIn("file", nodes["cache1"]["parms"])   # file paths stay home
+        names = [n["name"] for n in record["nodes"]]
+        source = names.index("scatter1")
+        self.assertIn([0, source, 0], nodes["size"]["inputs"])
+        self.assertIn("<path>", record["request"])
+
+    def test_the_assistant_cannot_touch_the_hip_file(self):
+        value("hou.node('/obj').createNode('geo', 'keep')", "1")
+        target = str(Path(tempfile.gettempdir()) / "copilot_guard_probe.hip").replace("\\", "/")
+        for code in ("hou.hipFile.clear(suppress_save_prompt=True)",
+                     f"hou.hipFile.save({target!r})",
+                     f"hou.hipFile.load({target!r})",
+                     "hou.hscript('mnew -f')",
+                     f"hou.hscript('mwrite {target}')"):
+            reply = houdini.python(code)
+            text = str(reply)
+            self.assertIn("does not open, replace", text, code)
+            self.assertFalse((reply.get("data") or {}).get("executed"), code)
+        self.assertFalse(Path(target).exists())
+        self.assertTrue(value("1", "hou.node('/obj/keep') is not None"))
+        chained = houdini.python(f"hou.hscript('echo x; mwrite {target}')")
+        self.assertIn("does not open, replace", str(chained))
+        self.assertFalse(Path(target).exists())
+        # The denied scene tools are refused as well, and hscript still works.
+        reply = houdini.execute("code.execute_hscript", {"command": "echo hello"})
+        self.assertIn("hello", str(reply))
+
+    def test_a_screenshot_cannot_be_written_outside_the_captures_folder(self):
+        from houdini_copilot import guard
+        outside = Path(tempfile.gettempdir()) / "copilot_escape" / "shot.hip"
+        value("from houdini_copilot import guard", "guard.install()")
+        names = value(
+            "from houdini_copilot_bridge import dispatcher\n"
+            "from houdini_copilot import guard",
+            "['captures' in guard._marks(dispatcher._handler_registry[c]) "
+            "for c in guard.CAPTURE_COMMANDS]")
+        self.assertEqual(names, [True, True])
+        reply = houdini.execute("viewport.capture_network_editor",
+                                {"output_path": str(outside).replace("\\", "/")})
+        self.assertFalse(outside.exists(), str(reply)[:300])
+        self.assertFalse(outside.parent.exists())
+        written = str((reply.get("data") or {}).get("output_path", ""))
+        if reply.get("status") == "success":   # a windowless Houdini may have no editor
+            self.assertTrue(written.startswith(guard.captures_dir().as_posix()), written)
+            self.assertTrue(written.endswith("shot.png"), written)
+
+    def test_personal_tools_are_used_only_when_described(self):
+        """A real digital asset: off limits until its owner describes it, and
+        its insides never part of what is shared."""
+        folder = Path(tempfile.mkdtemp())
+        hda = (folder / "copilot_probe_tool.hda").as_posix()
+        made = value(
+            "import os\n"
+            "os.environ['HOUDINI_COPILOT_HOME'] = " + repr(folder.as_posix()) + "\n"
+            "import importlib\n"
+            "from houdini_copilot import runner, mytools, guard, sharing\n"
+            "g = hou.node('/obj').createNode('geo', 'maker')\n"
+            "sub = g.createNode('subnet', 'probe')\n"
+            "inner = sub.createNode('attribwrangle', 'secret_inside')\n"
+            "inner.parm('snippet').set('f@secret_sauce = 42;')\n"
+            "asset = sub.createDigitalAsset(name='copilot_probe_tool', "
+            "hda_file_name=" + repr(hda) + ", description='Probe Tool', "
+            "min_num_inputs=0, max_num_inputs=1)\n"
+            "d = asset.type().definition()\n"
+            "ptg = d.parmTemplateGroup()\n"
+            "ptg.append(hou.FloatParmTemplate('strength', 'Erode Strength', 1))\n"
+            "d.setParmTemplateGroup(ptg)\n"
+            "tools = mytools.installed()\n"
+            "mine = [t for t in tools if t['key'] == 'Sop/copilot_probe_tool']",
+            "mine")
+        self.assertEqual(len(made), 1, made)
+        self.assertEqual(made[0]["file"], "copilot_probe_tool.hda")
+        self.assertNotIn(folder.as_posix(), str(made))
+
+        # Not described: named as blocked, and Houdini refuses it both ways.
+        count = value(
+            "from houdini_copilot import mytools, guard\n"
+            "blocked = mytools.blocked(mytools.installed(), {})\n"
+            "n = guard.set_blocked(['Sop/copilot_probe_tool'])",
+            "['Sop/copilot_probe_tool' in blocked, n]")
+        self.assertEqual(count, [True, 1])
+        reply = houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/maker", "node_type": "copilot_probe_tool",
+            "name": "sneaky"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIn("no description", str(reply))
+        reply = houdini.python(
+            "hou.node('/obj/maker').createNode('copilot_probe_tool', 'sneaky2')")
+        self.assertIn("no description", str(reply))
+        left = value("1", "[n.name() for n in hou.node('/obj/maker').children()]")
+        self.assertNotIn("sneaky", left)
+        self.assertNotIn("sneaky2", left)
+        self.assertIn("probe", left)            # the user's own instance stays
+        # Ordinary nodes are unaffected while a tool is blocked.
+        ok = houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/maker", "node_type": "box", "name": "fine"})
+        self.assertEqual(ok.get("status"), "success", str(ok)[:300])
+
+        # The starter description uses the interface only.
+        draft = value("from houdini_copilot import mytools",
+                      "mytools.draft_knowledge('Sop/copilot_probe_tool')")
+        self.assertIn("Erode Strength", draft)
+        self.assertIn("Probe Tool", draft)
+        self.assertNotIn("secret", draft)
+
+        # Described: offered with the description, and allowed.
+        section, blocked_now = value(
+            "from houdini_copilot import mytools, guard\n"
+            "tools = {'Sop/copilot_probe_tool': {'label': 'Probe Tool', "
+            "'knowledge': 'Erodes the edges of a pyro source. Put it after the source.'}}\n"
+            "inst = mytools.installed()\n"
+            "blocked = [b for b in mytools.blocked(inst, tools) if 'probe' in b]\n"
+            "guard.set_blocked(mytools.blocked(inst, tools))\n"
+            "section = mytools.prompt_section(inst, tools)",
+            "[section, blocked]")
+        self.assertEqual(blocked_now, [])
+        self.assertIn("Sop/copilot_probe_tool", section)
+        self.assertIn("Erodes the edges", section)
+        self.assertNotIn("secret", section)
+        ok = houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/maker", "node_type": "copilot_probe_tool",
+            "name": "allowed"})
+        self.assertEqual(ok.get("status"), "success", str(ok)[:300])
+
+        # Shared recipes show the tool as one node, never what is inside it.
+        record = value(
+            "import json\n"
+            "from houdini_copilot import sharing\n"
+            "hou.node('/obj/maker/probe').allowEditingOfContents()\n"
+            "rec = sharing.capture(['/obj/maker'], 'Erode a source with my tool')",
+            "json.dumps(rec)")
+        self.assertNotIn("secret", record)
+        import json
+        names = [n["name"] for n in json.loads(record)["nodes"]]
+        self.assertIn("custom_asset1", names)   # the tool shows under a neutral name
+        self.assertNotIn("probe", " ".join(names))
+        self.assertNotIn("secret_inside", names)
+        value("from houdini_copilot import guard\nguard.set_blocked([])\n"
+              "hou.hda.uninstallFile(" + repr(hda) + ")", "1")
+
+    def test_every_node_a_playbook_names_exists_in_this_houdini(self):
+        from houdini_copilot import playbooks
+        books = playbooks.all_playbooks()
+        self.assertGreaterEqual(len(books), 15, [b["slug"] for b in books])
+        wanted = sorted({node for book in books for node in book["nodes"]})
+        missing = value(
+            "names = " + repr(wanted) + "\n"
+            "cats = hou.nodeTypeCategories()\n"
+            "def exists(key):\n"
+            "    cat, _, name = key.partition('/')\n"
+            "    if cat not in cats:\n"
+            "        return False\n"
+            "    types = cats[cat].nodeTypes()\n"
+            "    return name in types or any(\n"
+            "        t == name or t.startswith(name + '::') or t.split('::')[-2:-1] == [name]\n"
+            "        or ('::' in t and t.split('::')[1] == name) for t in types)\n"
+            "missing = [n for n in names if not exists(n)]",
+            "missing")
+        self.assertEqual(missing, [], "playbooks name node types that do not exist")
+        for book in books:
+            self.assertTrue(book["nodes"], book["slug"] + " lists no nodes")
+            words = len(book["body"].split())
+            self.assertTrue(120 <= words <= 700, f"{book['slug']}: {words} words")
+
+    def test_revert_removes_what_a_build_made(self):
+        value("from houdini_copilot import checkpoint\n"
+              "hou.node('/obj').createNode('geo', 'mine')\n"
+              "hou.session.cp = checkpoint.begin()", "1")
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "built"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/built", "node_type": "sphere", "name": "ball"}))
+        summary, message, left = value(
+            "cp = hou.session.cp\ncp.close()\nsummary = cp.summary()\nmessage = cp.revert()",
+            "[summary, message, [c.name() for c in hou.node('/obj').children()]]")
+        self.assertEqual(summary, "1 new node")
+        self.assertTrue(message.startswith(("Reverted", "Removed")), message)
+        self.assertEqual(left, ["mine"], message)
+
+    def test_reverting_an_older_build_undoes_the_later_ones_first(self):
+        value("from houdini_copilot import checkpoint\n"
+              "hou.node('/obj').createNode('geo', 'mine')\n"
+              "hou.session.cps = [checkpoint.begin()]", "1")
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "first"}))
+        value("from houdini_copilot import checkpoint\n"
+              "hou.session.cps[0].close()\n"
+              "hou.session.cps.append(checkpoint.begin())", "1")
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/first", "node_type": "sphere", "name": "ball"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "second"}))
+        messages, left = value(
+            "hou.session.cps[1].close()\n"
+            "messages = [cp.revert() for cp in reversed(hou.session.cps)]",
+            "[messages, [c.name() for c in hou.node('/obj').children()]]")
+        self.assertTrue(all(m.startswith(("Reverted", "Removed")) for m in messages), messages)
+        self.assertEqual(left, ["mine"], messages)
+
+
+if __name__ == "__main__":
+    unittest.main()

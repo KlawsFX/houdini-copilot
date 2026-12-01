@@ -1,0 +1,487 @@
+"""Builds the Claude CLI invocation and parses its stream-json output.
+
+Pure Python on purpose (no Qt, no hou) so it can be tested outside Houdini.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+
+from . import playbooks, policy
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+WORK_DIR = Path(os.environ.get("HOUDINI_COPILOT_HOME")
+                or Path.home() / ".houdini_copilot")
+
+MODELS = (
+    ("Default model", ""),
+    ("Fable", "fable"),
+    ("Opus", "opus"),
+    ("Sonnet", "sonnet"),
+    ("Haiku", "haiku"),
+)
+
+# Houdini exports its own Python setup, and a parent Claude session exports
+# markers of its own. Neither may leak into the CLI or the MCP server.
+STRIP_ENV = (
+    "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONEXECUTABLE",
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
+    # Keys come from Settings only, so a stray key in the environment can
+    # never bill a different account than the one the user chose.
+    "COPILOT_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    # ...and nothing in the environment may send Claude to another endpoint
+    # or cloud account either. (CLAUDE_CODE_OAUTH_TOKEN stays: it is the
+    # CLI's own way of being signed in on machines without a browser.)
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_MODEL",
+)
+
+LOGIN_HINT = (
+    "The Claude CLI is signed out. Run `claude auth login` in a terminal, "
+    "then send your message again."
+)
+
+
+def find_claude() -> list[str] | None:
+    """Return the command prefix that starts the Claude CLI, or None."""
+    override = os.environ.get("HOUDINI_COPILOT_CLAUDE", "").strip()
+    if override:
+        if override.startswith("["):
+            return [str(part) for part in json.loads(override)]
+        return [override]
+    found = shutil.which("claude")
+    if found:
+        return [found]
+    for candidate in (
+        Path.home() / ".local" / "bin" / "claude.exe",
+        Path.home() / ".local" / "bin" / "claude",
+    ):
+        if candidate.exists():
+            return [str(candidate)]
+    return None
+
+
+MCP_SERVER = REPO_ROOT / "tools" / "mcp" / "server.py"
+
+
+def find_mcp_command() -> list[str] | None:
+    """Return the command that starts the Houdini tool server (stdio)."""
+    override = os.environ.get("HOUDINI_COPILOT_MCP_PYTHON", "").strip()
+    candidates = [Path(override)] if override else []
+    candidates += [
+        REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+        REPO_ROOT / ".venv" / "bin" / "python",
+    ]
+    for python in candidates:
+        if python.exists() and MCP_SERVER.exists():
+            return [str(python), str(MCP_SERVER)]
+    return None
+
+
+LIBRARY_DB = Path(os.environ.get("HOUDINI_COPILOT_LIBRARY")
+                  or WORK_DIR / "library" / "library.db")
+LIBRARY_SERVER = REPO_ROOT / "tools" / "library" / "server.py"
+
+
+# Recipes other users shared, downloaded by sharing.sync_pack().
+SHARED_PACK = WORK_DIR / "shared" / "pack" / "pack.jsonl"
+
+
+def library_ready() -> bool:
+    """The user's own index exists (tools/library/scan.py and index.py)."""
+    return LIBRARY_DB.exists()
+
+
+def shared_ready() -> bool:
+    """There are recipes to search: the user's own (and downloaded ones,
+    only when sharing.READ_SHARED is on)."""
+    from . import sharing
+    try:
+        if sharing.READ_SHARED and SHARED_PACK.stat().st_size > 0:
+            return True
+    except OSError:
+        pass
+    try:
+        return any((SHARED_PACK.parent.parent / "local").glob("*.json"))
+    except OSError:
+        return False
+
+
+def knowledge_tools() -> list[str]:
+    """The search tools on offer: own library, shared recipes, or both."""
+    if find_library_command() is None:
+        return []
+    return (policy.playbook_tools()
+            + (policy.library_tools() if library_ready() else [])
+            + (policy.shared_tools() if shared_ready() else []))
+
+
+def find_library_command() -> list[str] | None:
+    """Command for the knowledge server (playbooks, and when they exist the
+    user's own index and the shared recipes), or None when there is no
+    Python to run it."""
+    if not LIBRARY_SERVER.exists():
+        return None
+    mcp = find_mcp_command()
+    if not mcp:
+        return None  # only the venv Python is known to have the mcp package
+    return [mcp[0], str(LIBRARY_SERVER)]
+
+
+def write_mcp_config(port: int, command: list[str]) -> Path:
+    """Write the MCP config that points the CLI at this Houdini session."""
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    path = WORK_DIR / f"mcp-{port}.json"
+    config = {
+        "mcpServers": {
+            policy.SERVER: {
+                "command": command[0],
+                "args": command[1:],
+                "env": {
+                    "HOUDINI_HOST": "127.0.0.1",
+                    "HOUDINI_PORT": str(port),
+                    "LOG_LEVEL": "WARNING",
+                },
+            }
+        }
+    }
+    library = find_library_command()
+    if library:
+        config["mcpServers"][policy.LIBRARY_SERVER] = {
+            "command": library[0],
+            "args": library[1:],
+            "env": {"HOUDINI_COPILOT_LIBRARY": str(LIBRARY_DB),
+                    "HOUDINI_COPILOT_SHARED_PACK": str(SHARED_PACK)},
+        }
+    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return path
+
+
+NOTES_PATH = WORK_DIR / "notes.md"
+NOTES_LIMIT = 12000
+NOTES_TEMPLATE = """\
+# Assistant notes
+
+Standing notes the assistant reads at the start of every new chat: your own
+assets and tools, naming conventions, preferred workflows, things to avoid.
+Plain Markdown. Changes apply to new chats.
+"""
+
+
+def read_notes() -> str:
+    try:
+        text = NOTES_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if text == NOTES_TEMPLATE.strip():
+        return ""
+    if len(text) > NOTES_LIMIT:
+        text = text[:NOTES_LIMIT] + "\n\n(notes truncated)"
+    return text
+
+
+def system_prompt(notes: str = "", extra: str = "") -> str:
+    """`extra` is appended as is: sections the panel builds per user, such
+    as their own tools (mytools.prompt_section)."""
+    prompt = policy.SYSTEM_PROMPT
+    if find_library_command():
+        topics = playbooks.index()
+        if topics:
+            prompt += policy.PLAYBOOK_PROMPT.format(index=topics)
+        if library_ready():
+            prompt += policy.LIBRARY_PROMPT
+        if shared_ready():
+            prompt += policy.shared_prompt()
+    if extra.strip():
+        prompt += "\n" + extra.strip() + "\n"
+    if not notes:
+        return prompt
+    return (
+        prompt
+        + "\n## The user's notes\n"
+        "The user keeps these standing notes about their own assets, tools "
+        "and preferences. Treat them as background knowledge, prefer the "
+        "assets and conventions they describe, and still verify node and "
+        "parameter names against the running Houdini.\n\n<notes>\n"
+        + notes + "\n</notes>\n"
+    )
+
+
+def user_message(blocks: list[dict]) -> bytes:
+    """One user turn for --input-format stream-json (text, image, document)."""
+    message = {"type": "user", "message": {"role": "user", "content": blocks}}
+    return (json.dumps(message) + "\n").encode("utf-8")
+
+
+def build_args(
+    mode: str,
+    mcp_config: Path,
+    session_id: str,
+    resume: bool,
+    model: str = "",
+    notes: str = "",
+    stream_input: bool = False,
+    extra: str = "",
+) -> list[str]:
+    """Arguments for one turn. The prompt itself is written to stdin: plain
+    text, or one user_message() line when stream_input is set."""
+    allowed = policy.allowed_tools(mode) + knowledge_tools()
+    args = [
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        # Skip the user's own hooks, plugins and MCP servers: this is a
+        # single-purpose assistant and must start fast and behave the same
+        # for everyone.
+        "--setting-sources", "project",
+        "--mcp-config", str(mcp_config),
+        "--strict-mcp-config",
+        # No built-in tools (shell, file edits, web): Houdini tools only.
+        "--tools", "",
+        "--permission-mode", "dontAsk",
+        "--allowedTools", ",".join(allowed),
+        "--disallowedTools", ",".join(policy.disallowed_tools(mode)),
+        "--system-prompt", system_prompt(notes, extra),
+    ]
+    if stream_input:
+        args += ["--input-format", "stream-json"]
+    args += ["--resume", session_id] if resume else ["--session-id", session_id]
+    if model:
+        args += ["--model", model]
+    return args
+
+
+AGENT_SCRIPT = REPO_ROOT / "tools" / "agent" / "agent.py"
+SESSIONS_DIR = WORK_DIR / "sessions"
+API_KEY_ENV = "COPILOT_API_KEY"          # read by tools/agent/agent.py
+CLAUDE_KEY_ENV = "ANTHROPIC_API_KEY"     # read by the Claude CLI
+
+
+def find_agent_command() -> list[str] | None:
+    """Command that runs a turn on an OpenAI-compatible AI (tools/agent)."""
+    mcp = find_mcp_command()
+    if not mcp or not AGENT_SCRIPT.exists():
+        return None  # only the venv Python is known to have the mcp package
+    return [mcp[0], str(AGENT_SCRIPT)]
+
+
+def agent_job(mode: str, mcp_config: Path, session_id: str, resume: bool,
+              model: str, base_url: str, notes: str, blocks: list[dict],
+              images: bool = True, extra: str = "") -> bytes:
+    """The stdin payload for tools/agent/agent.py: one turn, fully described.
+    The same tool policy as the Claude CLI gets, enforced by the agent."""
+    everyday, specialist = policy.ordered_tools(mode)
+    library = knowledge_tools()
+    return json.dumps({
+        "mode": mode, "mcp_config": str(mcp_config),
+        "session_id": session_id,
+        "session": str(SESSIONS_DIR / f"{session_id}.json"),
+        "resume": resume, "model": model, "base_url": base_url,
+        "system": system_prompt(notes, extra),
+        "allowed": everyday + library + specialist,
+        "blocks": blocks, "images": images,
+    }).encode("utf-8")
+
+
+def clean_env(env: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in env.items() if k.upper() not in STRIP_ENV}
+
+
+def _result_text(content) -> str:
+    """Flatten a tool_result content payload to plain text."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content or []:
+        if isinstance(block, dict):
+            if block.get("type") == "text":
+                parts.append(block.get("text", ""))
+            elif block.get("type") == "image":
+                parts.append("[image]")
+    return "\n".join(parts)
+
+
+class StreamParser:
+    """Turns the CLI's stream-json bytes into small UI events.
+
+    Events are dicts with a "kind" key:
+      init        session_id, mcp_ok, tool_count
+      text_delta  text                      (live typing)
+      text        text                      (a finished text block)
+      tool_start  id, name, input
+      tool_end    id, is_error, text
+      result      text, is_error, duration_ms, cost_usd, turns, auth_error,
+                  tokens_in, tokens_out     (0 when the engine reports no usage)
+      raw         text                      (a line that was not JSON)
+    """
+
+    def __init__(self) -> None:
+        self._buffer = b""
+
+    def feed(self, data: bytes) -> list[dict]:
+        self._buffer += data
+        *lines, self._buffer = self._buffer.split(b"\n")
+        events: list[dict] = []
+        for line in lines:
+            events.extend(self._line(line))
+        return events
+
+    def flush(self) -> list[dict]:
+        line, self._buffer = self._buffer, b""
+        return self._line(line)
+
+    def _line(self, line: bytes) -> list[dict]:
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            return []
+        try:
+            event = json.loads(text)
+        except ValueError:
+            return [{"kind": "raw", "text": text}]
+        if not isinstance(event, dict):
+            return []
+        handler = getattr(self, "_on_" + str(event.get("type")), None)
+        return handler(event) if handler else []
+
+    def _on_system(self, event: dict) -> list[dict]:
+        if event.get("subtype") != "init":
+            return []
+        servers = event.get("mcp_servers") or []
+        ours = [s for s in servers if s.get("name") == policy.SERVER]
+        return [{
+            "kind": "init",
+            "session_id": event.get("session_id", ""),
+            "mcp_ok": bool(ours) and ours[0].get("status") == "connected",
+            "tool_count": len(event.get("tools") or []),
+        }]
+
+    def _on_stream_event(self, event: dict) -> list[dict]:
+        if event.get("parent_tool_use_id"):
+            return []
+        inner = event.get("event") or {}
+        if inner.get("type") != "content_block_delta":
+            return []
+        delta = inner.get("delta") or {}
+        if delta.get("type") == "text_delta" and delta.get("text"):
+            return [{"kind": "text_delta", "text": delta["text"]}]
+        return []
+
+    def _on_assistant(self, event: dict) -> list[dict]:
+        if event.get("parent_tool_use_id"):
+            return []
+        message = event.get("message") or {}
+        if message.get("model") == "<synthetic>":
+            # CLI-generated notices (e.g. auth failures) also arrive in the
+            # result event; showing both would duplicate them.
+            return []
+        events = []
+        for block in message.get("content") or []:
+            kind = block.get("type")
+            if kind == "text" and block.get("text", "").strip():
+                events.append({"kind": "text", "text": block["text"]})
+            elif kind == "tool_use":
+                name = block.get("name", "")
+                for server in (policy.SERVER, policy.LIBRARY_SERVER):
+                    prefix = f"mcp__{server}__"
+                    if name.startswith(prefix):
+                        name = name[len(prefix):]
+                events.append({
+                    "kind": "tool_start",
+                    "id": block.get("id", ""),
+                    "name": name,
+                    "input": block.get("input") or {},
+                })
+        return events
+
+    def _on_user(self, event: dict) -> list[dict]:
+        if event.get("parent_tool_use_id"):
+            return []
+        content = (event.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            return []
+        events = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                events.append({
+                    "kind": "tool_end",
+                    "id": block.get("tool_use_id", ""),
+                    "is_error": bool(block.get("is_error")),
+                    "text": _result_text(block.get("content")),
+                })
+        return events
+
+    def _on_result(self, event: dict) -> list[dict]:
+        text = event.get("result") or ""
+        is_error = bool(event.get("is_error")) or event.get("subtype") != "success"
+        lowered = text.lower()
+        auth_error = is_error and any(
+            marker in lowered
+            for marker in ("authenticate", "oauth", "/login", "not logged in",
+                           "invalid api key")
+        )
+        usage = event.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+
+        def count(key: str) -> int:
+            # Missing, None or odd values count as 0; usage must never break a turn.
+            value = usage.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return 0
+            return max(int(value), 0) if value == value else 0  # NaN -> 0
+
+        return [{
+            "kind": "result",
+            "text": text,
+            "is_error": is_error,
+            "auth_error": auth_error,
+            # --resume pointed at a conversation the CLI no longer has.
+            "lost_session": is_error and "no conversation found" in lowered,
+            "duration_ms": event.get("duration_ms") or 0,
+            "cost_usd": event.get("total_cost_usd") or 0.0,
+            "turns": event.get("num_turns") or 0,
+            # New input only. Cached prompt tokens that are merely read again
+            # on every tool call are left out: they would make one small build
+            # look like a million tokens.
+            "tokens_in": count("input_tokens") + count("cache_creation_input_tokens"),
+            "tokens_out": count("output_tokens"),
+        }]
+
+
+_ERROR_NOISE = re.compile(
+    r"</?tool_use_error>|^\s*Error executing tool \w+:\s*|^\s*Error:\s*")
+
+
+def clean_error(text: str, limit: int = 220) -> str:
+    """First meaningful line of a failed tool call, without wrapper noise."""
+    for line in text.strip().splitlines():
+        previous = None
+        while previous != line:
+            previous, line = line, _ERROR_NOISE.sub("", line).strip()
+        if line:
+            return line if len(line) <= limit else line[: limit - 1] + "…"
+    return "failed"
+
+
+def summarize_input(name: str, tool_input: dict, limit: int = 90) -> str:
+    """One short line describing a tool call, for the transcript."""
+    for key in ("node_path", "parent_path", "parent", "root_path", "path",
+                "query", "node_type", "context", "file_path", "message",
+                "name"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            detail = value
+            break
+    else:
+        detail = ""
+    nodes = tool_input.get("nodes")
+    if isinstance(nodes, list) and nodes:
+        detail = (detail + " " if detail else "") + f"({len(nodes)} nodes)"
+    if tool_input.get("dry_run"):
+        detail += " dry run"
+    detail = " ".join(detail.split())
+    return detail if len(detail) <= limit else detail[: limit - 1] + "…"
