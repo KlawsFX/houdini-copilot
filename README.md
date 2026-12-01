@@ -322,9 +322,7 @@ Houdini's UI is ready (`houdini/python3.*libs/uiready.py` calls
    (`packaging/setup.iss`). The Setup is not code-signed yet.
 3. Publish it as a release of this repository under the tag `v<version>`.
    The tag must have exactly that form: the panel builds its update link
-   from the version. Copies of version 0.2.0 look for updates in
-   `KlawsFX/houdini-copilot-releases`, so create a release with the same
-   tag there too, with a note that points here.
+   from the version.
 4. Set `COPILOT_LATEST_VERSION` on the hub to the new version.
 5. When `server/` or `sharing_schema.py` changed, deploy the new hub image
    (tag = commit) after the workflow has built it.
