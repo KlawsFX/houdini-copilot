@@ -191,7 +191,7 @@ never reaches the real hub unless `HOUDINI_COPILOT_SHARE_URL` is set too,
 and that variable set to nothing switches the hub off.
 
 The server (`server/app.py`, Python standard library, SQLite, one
-container; image built by `.github/workflows/hub-image.yml`, deployed by
+container; image `ghcr.io/klawsfx/copilot-hub`, built by `.github/workflows/hub-image.yml`, deployed by
 hand):
 
 - Stores the recipe, the day and the review state, and no address, account

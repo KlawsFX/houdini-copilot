@@ -52,7 +52,7 @@ jobs:
       - name: Image name
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "IMAGE=ghcr.io/${owner}/houdini-copilot-hub" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${owner}/copilot-hub" >> "$GITHUB_ENV"
 
       - uses: docker/build-push-action@v6
         with:
