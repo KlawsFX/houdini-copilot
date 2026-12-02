@@ -6,3 +6,6 @@ out/
 graphify-out/
 .claude/
 *.env
+
+# Maestro marketing output (local only)
+marketing/

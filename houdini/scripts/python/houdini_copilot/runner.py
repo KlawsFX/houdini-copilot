@@ -226,9 +226,11 @@ def build_args(
     notes: str = "",
     stream_input: bool = False,
     extra: str = "",
+    built: bool = False,
 ) -> list[str]:
     """Arguments for one turn. The prompt itself is written to stdin: plain
-    text, or one user_message() line when stream_input is set."""
+    text, or one user_message() line when stream_input is set. `built`: this
+    conversation has had a Build turn (see policy.disallowed_tools)."""
     allowed = policy.allowed_tools(mode) + knowledge_tools()
     args = [
         "-p",
@@ -245,7 +247,7 @@ def build_args(
         "--tools", "",
         "--permission-mode", "dontAsk",
         "--allowedTools", ",".join(allowed),
-        "--disallowedTools", ",".join(policy.disallowed_tools(mode)),
+        "--disallowedTools", ",".join(policy.disallowed_tools(mode, built)),
         "--system-prompt", system_prompt(notes, extra),
     ]
     if stream_input:

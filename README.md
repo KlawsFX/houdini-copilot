@@ -265,7 +265,12 @@ read-only tool set, so that is enforced too.
 
 The read-only guarantee of Ask and Teach is enforced in code, not by the
 prompt: only the tools in `policy.READ_ONLY` are allowed and every other tool
-is denied, by the CLI for Claude and by the agent for other AIs.
+is denied, by the CLI for Claude and by the agent for other AIs. In a chat
+that has already had a Build turn, Ask and Teach keep the Build tool list
+visible (`policy.disallowed_tools(mode, built=True)`): a list that shrinks
+mid-conversation makes the model stop reading the scene. Those turns are
+still read-only, because the CLI refuses any call outside the allowed list;
+`tests/live_probe.py` forces such a call and checks the refusal.
 
 ## Requirements
 

@@ -308,6 +308,7 @@ class CopilotPanel(QtWidgets.QWidget):
         self.parser = None
         self.session_id = ""
         self.session_live = False
+        self.session_built = False      # this conversation has had a Build turn
         self._tools: dict[str, dict] = {}
         self._stream_item = None
         self._stderr = b""
@@ -1216,6 +1217,7 @@ class CopilotPanel(QtWidgets.QWidget):
         history.save({
             "id": self.chat_id, "session_id": self.session_id,
             "session_live": self.session_live, "mode": self.chat_mode,
+            "session_built": self.session_built,
             "engine": self.engine.id,
             "hip": self._hip_name(), "items": self.items,
         })
@@ -1229,6 +1231,7 @@ class CopilotPanel(QtWidgets.QWidget):
             bool(record.get("session_live")) and bool(self.session_id)
             # Another AI cannot continue a conversation it never had.
             and record.get("engine", providers.DEFAULT) == self.engine.id)
+        self.session_built = bool(record.get("session_built"))
         self._revertible = []
         self._reverted_note = False
         self._revert_seq = max(
@@ -1751,12 +1754,15 @@ class CopilotPanel(QtWidgets.QWidget):
         engine = turn["engine"]
         if not self.session_live:
             self.session_id = str(uuid.uuid4())
+            self.session_built = False
         env = {}
         if engine.is_claude:
             args = turn["command"][1:] + runner.build_args(
                 turn["tools_mode"], turn["config"], self.session_id, self.session_live,
                 turn["model"], turn["notes"], turn["stream"],
-                turn["own_tools"])
+                turn["own_tools"], self.session_built)
+            if turn["tools_mode"] == policy.BUILD:
+                self.session_built = True
             if turn["stream"]:
                 payload = runner.user_message(turn["blocks"])
             else:
