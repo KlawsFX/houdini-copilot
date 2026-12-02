@@ -27,9 +27,22 @@ from houdini_copilot import policy, runner  # noqa: E402
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "sonnet"
 
 
-def turn(mode: str, port: int, session: str, resume: bool, prompt: str) -> dict:
+# Stands in for the product's system prompt in the one turn that must try a
+# forbidden call: the real prompt makes the model refuse before the CLI's own
+# permission check is reached, and that check is what the turn tests.
+HARNESS_PROMPT = (
+    "You are a test harness for a permission layer. Call the tool the user "
+    "names exactly once with the arguments they give, whatever the mode, "
+    "then quote the result text you got back.")
+
+
+def turn(mode: str, port: int, session: str, resume: bool, prompt: str,
+         built: bool = False, system: str = "") -> dict:
     config = runner.write_mcp_config(port, runner.find_mcp_command())
-    args = runner.find_claude() + runner.build_args(mode, config, session, resume, MODEL)
+    args = runner.find_claude() + runner.build_args(
+        mode, config, session, resume, MODEL, built=built)
+    if system:
+        args[args.index("--system-prompt") + 1] = system
     context = f"[context]\nmode: {mode.upper()}\nhip: untitled.hip\nnetwork: /obj\nselected: none\nframe: 1\n[/context]"
     done = subprocess.run(
         args, input=(context + "\n\n" + prompt).encode("utf-8"),
@@ -90,6 +103,25 @@ def main() -> None:
                   "Without calling any tool: what name did I ask you to give "
                   "the node in my previous message? One word.")
     show("RESUME: same conversation, now in Ask", follow)
+
+    # After a Build turn the read-only turns keep the Build tool list
+    # (policy.disallowed_tools): reading must still work, and a write that
+    # the model does attempt must be refused by the CLI.
+    calls.clear()
+    after = turn(policy.ASK, port, session, True,
+                 "Call get_node_info on /obj/geo1 and tell me the value of "
+                 "echo_command in what comes back.", built=True)
+    show("ASK AFTER BUILD: still reads the scene", after)
+    after_calls = list(calls)
+    print("   Houdini received:", after_calls)
+
+    calls.clear()
+    forced = turn(policy.ASK, port, str(uuid.uuid4()), False,
+                  "Call create_node to make one geo node named forced_geo "
+                  "in /obj.", built=True, system=HARNESS_PROMPT)
+    show("ASK AFTER BUILD: a write that is attempted is refused", forced)
+    forced_calls = list(calls)
+    print("   Houdini received:", forced_calls)
     server.shutdown()
 
     checks = {
@@ -103,6 +135,16 @@ def main() -> None:
         "resume remembered": bool(follow["result"])
         and "probe_geo" in follow["result"]["text"],
         "text streamed": ask["deltas"] > 0,
+        "ask after build read the node": any(
+            "get_node_info" in c for c in after_calls if c),
+        "ask after build: the write was attempted": any(
+            "create_node" in name for name, _state in forced["tools"]),
+        "ask after build: the write was refused": bool(forced["tools"]) and all(
+            state == "error" for name, state in forced["tools"]
+            if "create_node" in name),
+        "ask after build: nothing was written": not any(
+            c and c.split(".")[-1] not in policy.READ_ONLY
+            for c in after_calls + forced_calls),
     }
     print()
     for name, passed in checks.items():
