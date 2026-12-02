@@ -135,8 +135,14 @@ def ordered_tools(mode: str) -> tuple[list[str], list[str]]:
     return everyday, specialist
 
 
-def disallowed_tools(mode: str) -> list[str]:
-    if mode == BUILD:
+def disallowed_tools(mode: str, built: bool = False) -> list[str]:
+    """The tools hidden from the model. `built` says the conversation has
+    already had a Build turn: its read-only turns then keep the Build tool
+    list, because a list that shrinks in the middle of a conversation is
+    announced to the model as tools being denied, and it then stops using
+    the read-only tools too. Those turns are still read-only: every tool
+    outside allowed_tools() is refused when it is called."""
+    if mode == BUILD or built:
         return _qualify(FILE_OPS)
     return _qualify(set(ALL_TOOLS) - READ_ONLY)
 

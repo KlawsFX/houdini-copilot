@@ -66,6 +66,31 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.CHAT_MODES,
                          (policy.ASK, policy.TEACH, policy.BUILD))
 
+    def test_read_only_turn_after_a_build_keeps_the_build_tool_list(self):
+        # A tool list that shrinks mid-conversation is announced to the
+        # model as tools being denied, and it then stops reading the scene.
+        for mode in (policy.ASK, policy.TEACH):
+            self.assertEqual(policy.disallowed_tools(mode, built=True),
+                             policy.disallowed_tools(policy.BUILD))
+            # Still read-only: only the read-only tools may be called.
+            self.assertEqual(policy.allowed_tools(mode),
+                             policy.allowed_tools(policy.ASK))
+        for name in policy.FILE_OPS:
+            self.assertIn(f"mcp__houdini__{name}",
+                          policy.disallowed_tools(policy.ASK, built=True))
+
+        def lists(args):
+            return (args[args.index("--allowedTools") + 1],
+                    args[args.index("--disallowedTools") + 1])
+
+        fresh = lists(runner.build_args(policy.ASK, Path("m.json"), "sid", True))
+        built = lists(runner.build_args(policy.ASK, Path("m.json"), "sid", True,
+                                        built=True))
+        self.assertEqual(fresh[0], built[0])
+        self.assertIn("mcp__houdini__delete_node", fresh[1])
+        self.assertNotIn("mcp__houdini__delete_node", built[1])
+        self.assertNotIn("mcp__houdini__delete_node", built[0])
+
     def test_prompt_describes_every_chat_mode(self):
         for mode in policy.CHAT_MODES:
             self.assertIn(f"## {mode.upper()} mode", policy.SYSTEM_PROMPT)
