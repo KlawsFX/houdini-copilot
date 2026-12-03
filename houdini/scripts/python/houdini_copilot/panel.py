@@ -235,6 +235,7 @@ class PromptEdit(QtWidgets.QPlainTextEdit):
     image_pasted = QtCore.Signal(object)
     link_pasted = QtCore.Signal(str)
 
+    MIN_LINES = 2   # a target big enough to click
     MAX_LINES = 8
 
     # Dropped or pasted files and images become reference attachments
@@ -288,7 +289,7 @@ class PromptEdit(QtWidgets.QPlainTextEdit):
         self.setVerticalScrollBarPolicy(
             QtCore.Qt.ScrollBarAsNeeded if lines > self.MAX_LINES
             else QtCore.Qt.ScrollBarAlwaysOff)
-        lines = max(1, min(lines, self.MAX_LINES))
+        lines = max(self.MIN_LINES, min(lines, self.MAX_LINES))
         height = lines * self.fontMetrics().lineSpacing() + 20
         self.setFixedHeight(height)
 
@@ -585,6 +586,10 @@ class CopilotPanel(QtWidgets.QWidget):
         composer.setSpacing(4)
         composer.addWidget(self.input)
         composer.addLayout(tools)
+        # The whole box is the message box: a click on its padding or the
+        # empty space between the buttons puts the cursor in the text.
+        self.composer.setCursor(QtCore.Qt.IBeamCursor)
+        self.composer.installEventFilter(self)
 
         self.status_label = QtWidgets.QLabel()
         self.status_label.setObjectName("dim")
@@ -618,6 +623,11 @@ class CopilotPanel(QtWidgets.QWidget):
         layout.addWidget(self.status_label)
 
     def eventFilter(self, watched, event):
+        if (watched is self.composer
+                and event.type() == QtCore.QEvent.MouseButtonPress):
+            self.input.setFocus(QtCore.Qt.MouseFocusReason)
+            self.input.moveCursor(QtGui.QTextCursor.End)
+            return True
         # The composer frame lights up while the message box has focus.
         if watched is self.input and event.type() in (
                 QtCore.QEvent.FocusIn, QtCore.QEvent.FocusOut):
@@ -1642,6 +1652,15 @@ class CopilotPanel(QtWidgets.QWidget):
             self.status_label.setText("Reading the references, then sending…")
             return
         self._queued_send = None
+        failed = [item for item in self.attachments if item.state == "failed"]
+        if failed:
+            # Never send without a reference the user meant to attach.
+            if not self.input.toPlainText().strip():
+                self.input.setPlainText(text)   # cleared while it was queued
+            self.status_label.setText(
+                f"{failed[0].name} could not be read ({failed[0].error}). "
+                "Click its chip to remove it, then send again.")
+            return
         references = [item for item in self.attachments if item.state == "ready"]
         self.attachments = []
         self._refresh_chips()
