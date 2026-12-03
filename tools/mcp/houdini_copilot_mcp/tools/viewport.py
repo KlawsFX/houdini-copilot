@@ -166,6 +166,7 @@ async def capture_screenshot(
     ctx: Context,
     output_path: str,
     pane_name: str | None = None,
+    look: bool = False,
 ) -> list[TextContent | ImageContent]:
     """Capture a screenshot of the viewport or a specific pane tab.
 
@@ -176,11 +177,15 @@ async def capture_screenshot(
     Args:
         output_path: Image file path.
         pane_name: Pane tab name.
+        look: For judging how the scene looks: hides the grid and uses
+            high-quality lighting with shadows for this capture only.
     """
     bridge = _get_bridge(ctx)
     params: dict[str, Any] = {"output_path": output_path}
     if pane_name is not None:
         params["pane_name"] = pane_name
+    if look:
+        params["look"] = True
     result = await bridge.execute("viewport.capture_screenshot", params)
     return result_with_image(result)
 

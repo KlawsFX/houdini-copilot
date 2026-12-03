@@ -9,6 +9,7 @@ from __future__ import annotations
 
 # Built-in
 import base64
+import contextlib
 import logging
 import os
 
@@ -533,9 +534,47 @@ def frame_all(pane_name: str = None) -> dict:
 
 ###### viewport.capture_screenshot
 
+@contextlib.contextmanager
+def _look(pane_tab, applied: list):
+    """For the length of one capture: no grid or reference plane, and
+    high-quality lighting with shadows and ambient occlusion, so a capture
+    shows how the scene looks rather than how the viewport draws it. Every
+    setting is put back afterwards. `applied` collects what took effect;
+    a setting this Houdini does not have is skipped."""
+    undo = []
+
+    def attempt(label, read, write, value):
+        try:
+            old = read()
+            write(value)
+            undo.append((write, old))
+            applied.append(label)
+        except Exception:
+            pass
+
+    with contextlib.suppress(Exception):
+        settings = pane_tab.curViewport().settings()
+        attempt("lighting", settings.lighting, settings.setLighting,
+                hou.viewportLighting.HighQualityWithShadows)
+        attempt("ambient occlusion", settings.ambientOcclusion,
+                settings.setAmbientOcclusion, True)
+        attempt("no ortho grid", settings.displayOrthoGrid,
+                settings.setDisplayOrthoGrid, False)
+    with contextlib.suppress(Exception):
+        plane = pane_tab.referencePlane()
+        attempt("no reference plane", plane.isVisible, plane.setIsVisible, False)
+    try:
+        yield
+    finally:
+        for write, old in reversed(undo):
+            with contextlib.suppress(Exception):
+                write(old)
+
+
 def capture_screenshot(
     output_path: str,
     pane_name: str = None,
+    look: bool = False,
 ) -> dict:
     """Capture a screenshot of a specific pane tab, or the active viewport.
 
@@ -543,6 +582,8 @@ def capture_screenshot(
         output_path: Destination image path.
         pane_name: Name of the pane tab to capture. If not provided,
             captures the first Scene Viewer found.
+        look: Hide the grid and light the scene well for this capture
+            (see _look).
     """
     out_dir = os.path.dirname(output_path)
     if out_dir and not os.path.isdir(out_dir):
@@ -557,12 +598,14 @@ def capture_screenshot(
     cur_frame = hou.frame()
 
     # For scene viewers, use flipbook for capture
+    applied: list = []
     if pane_tab.type() == hou.paneTabType.SceneViewer:
         viewport = pane_tab.curViewport()
         settings = pane_tab.flipbookSettings().stash()
         settings.frameRange((cur_frame, cur_frame))
         settings.output(output_path)
-        pane_tab.flipbook(viewport, settings)
+        with _look(pane_tab, applied) if look else contextlib.nullcontext():
+            pane_tab.flipbook(viewport, settings)
 
         # Handle frame number that flipbook may insert
         from houdini_copilot_bridge.handlers.rendering_handlers import _find_flipbook_output
@@ -578,7 +621,7 @@ def capture_screenshot(
     if os.path.isfile(actual_path):
         image_base64, mime_type = _downscale_and_encode(actual_path)
 
-    return {
+    result = {
         "success": True,
         "pane_name": pane_tab.name(),
         "output_path": actual_path,
@@ -586,6 +629,9 @@ def capture_screenshot(
         "image_base64": image_base64,
         "mime_type": mime_type,
     }
+    if look:
+        result["look"] = applied
+    return result
 
 
 ###### viewport.capture_network_editor

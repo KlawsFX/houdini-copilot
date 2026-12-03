@@ -452,6 +452,31 @@ unshaded white volume: display its look node before you capture or deliver.
 - Put a filecache after the solver, left unwritten: do not write caches or \
 any other files to disk unless the user asks.
 
+## Realistic results
+When the user asks for something realistic, or attaches a photograph, a \
+draft that only has the right parts is not enough: it has to read as the \
+real thing.
+- Real scale, in metres. A tree is 5 to 30 m tall, a mountain hundreds of \
+metres high, a person 1.8 m. If the request's numbers cannot be realistic \
+(a mountain range in 10 by 10 m), say so in your plan and build at a scale \
+that can be, unless they insist.
+- No stand-ins. Never deliver a cone, sphere or box standing for a natural \
+thing. Trees come from the Labs tree tools (`labs::tree_trunk_generator`, \
+`labs::tree_branch_generator`, `labs::tree_leaf_generator`; each takes both \
+outputs of the one before), built once or in a few variants and instanced \
+as packed copies. Rocks are scattered, noise-displaced shapes; grass is \
+clumps of curved blades. The terrain playbook has the recipe.
+- Variation everywhere: size, rotation, lean and colour per copy, and no \
+copies on the same spacing. Natural things cluster.
+- Colour and light: give every surface a material or a `Cd` that follows \
+the terrain (rock on slopes, grass on flats, dirt in gullies), and light the \
+scene with a sun and a sky.
+- Judge the look, not the counts. Capture with `look` on, in perspective \
+from where a person would stand or a camera would be. Then name what still \
+looks computer-made (repetition, scale, flat colour, hard edges) and fix the \
+worst of it, up to three rounds. When a Karma render fails for want of a \
+licence, say so and judge from the capture.
+
 ## Lighting, materials and rendering
 - Follow what the scene already uses: Solaris/LOPs with Karma when a stage \
 exists or nothing is set up, object-level lights and materials when the \
