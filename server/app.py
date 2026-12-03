@@ -39,10 +39,19 @@ Python standard library only.  Settings (environment):
                           X-Forwarded-For itself. Default off: those headers
                           are then ignored (a sender could forge them to dodge
                           the rate limit) and the connecting address is used.
-                          Even when on, they are believed only when the TCP
-                          peer is a private, loopback or link-local address
-                          (the reverse proxy on the Docker network); a public
-                          peer's headers are ignored.
+                          Even when on, they are believed only from a trusted
+                          TCP peer (see COPILOT_TRUSTED_PROXIES); any other
+                          peer is identified by its own socket address.
+    COPILOT_TRUSTED_PROXIES
+                          comma-separated IPs and/or CIDRs of the reverse
+                          proxy (for example 172.18.0.0/16). With
+                          COPILOT_TRUST_PROXY=1, forwarded headers are
+                          believed only from peers inside these networks. An
+                          invalid entry stops the server at startup. Unset:
+                          every private, loopback or link-local peer is
+                          trusted (the old behaviour; a warning is logged
+                          at startup, because any neighbouring container
+                          can then forge the headers).
     COPILOT_PUBLISH       set to 1 to publish approved recipes. Default off
                           ("collect only", the beta): recipes are uploaded
                           and reviewed, approving still stores the cleaned
@@ -64,6 +73,7 @@ at most 5 % of the hourly allowance for stored recipes and for reports, one
 
 from __future__ import annotations
 
+import functools
 import gzip
 import hashlib
 import hmac
@@ -74,6 +84,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -526,15 +537,62 @@ def wide_network_key(address: str) -> str:
     return _prefix_key(address, 16, 32)
 
 
+@functools.lru_cache(maxsize=8)
+def parse_trusted_proxies(raw: str) -> tuple:
+    """COPILOT_TRUSTED_PROXIES: comma-separated IPs and/or CIDRs. Returns the
+    networks, or None when the setting is empty (the legacy "any private peer"
+    behaviour). An invalid entry raises ValueError naming it."""
+    entries = [part.strip() for part in raw.split(",") if part.strip()]
+    if not entries:
+        return None
+    networks = []
+    for entry in entries:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            raise ValueError(
+                f"COPILOT_TRUSTED_PROXIES: {entry!r} is not an IP address or CIDR") from None
+    return tuple(networks)
+
+
+def check_proxy_config() -> None:
+    """Called at startup: fail on an invalid COPILOT_TRUSTED_PROXIES, and warn
+    once when proxy headers are trusted from every private peer."""
+    raw = os.environ.get("COPILOT_TRUSTED_PROXIES", "")
+    try:
+        networks = parse_trusted_proxies(raw)
+    except ValueError as error:
+        raise SystemExit(str(error))
+    if os.environ.get("COPILOT_TRUST_PROXY") != "1":
+        if networks:
+            print("WARNING: COPILOT_TRUSTED_PROXIES is set but COPILOT_TRUST_PROXY "
+                  "is not 1; forwarded headers are ignored.", file=sys.stderr, flush=True)
+        return
+    if networks is None:
+        print("WARNING: COPILOT_TRUST_PROXY=1 without COPILOT_TRUSTED_PROXIES: "
+              "forwarded client-address headers are believed from EVERY private, "
+              "loopback or link-local peer, so any container on the same network "
+              "can forge them and dodge the rate limits. Set COPILOT_TRUSTED_PROXIES "
+              "to the proxy's IP or network (for example 172.18.0.0/16).",
+              file=sys.stderr, flush=True)
+
+
 def trusted_peer(address: str) -> bool:
-    """True when the TCP peer is a private, loopback or link-local address: the
-    reverse proxy on the Docker network. Only then are proxy headers believed."""
+    """True when the TCP peer is the reverse proxy, so its forwarded headers are
+    believed. With COPILOT_TRUSTED_PROXIES set: only a peer inside one of those
+    networks. Unset (legacy): any private, loopback or link-local peer."""
     try:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    try:
+        networks = parse_trusted_proxies(os.environ.get("COPILOT_TRUSTED_PROXIES", ""))
+    except ValueError:
+        return False                    # invalid list: trust nobody (serve() refuses to start)
+    if networks is not None:
+        return any(ip.version == net.version and ip in net for net in networks)
     return ip.is_private or ip.is_loopback or ip.is_link_local
 
 
@@ -916,8 +974,9 @@ def make_handler(store: Store, limiter: Limiter, token: str,
             """The sender: the connecting peer, or with COPILOT_TRUST_PROXY=1 the
             first of CF-Connecting-IP, X-Real-IP, X-Forwarded-For (its first
             entry) that is present, when it parses as an IP address, AND the
-            TCP peer is a private, loopback or link-local address (the proxy
-            itself); a public peer's headers are ignored. A value that does
+            TCP peer is trusted (inside COPILOT_TRUSTED_PROXIES, or with that
+            unset a private, loopback or link-local address); any other
+            peer's headers are ignored. A value that does
             not parse falls back to the peer, never to its own sender."""
             if os.environ.get("COPILOT_TRUST_PROXY") == "1" \
                     and trusted_peer(self.client_address[0]):
@@ -1182,6 +1241,7 @@ def serve(port: int, data: Path, token: str, bind: str | None = None) -> Threadi
     address to listen on; the port must only be reachable through the proxy."""
     if len(token) < 24:
         raise SystemExit("COPILOT_ADMIN_TOKEN must be set, 24 characters or more")
+    check_proxy_config()
     store = Store(data)
     server = HubServer(
         (bind or os.environ.get("COPILOT_BIND") or "0.0.0.0", port),

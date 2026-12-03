@@ -202,7 +202,12 @@ hand):
   simultaneous connections. Public POSTs must be `application/json`.
 - Settings (environment): `COPILOT_ADMIN_TOKEN` (required),
   `COPILOT_DATA`, `PORT`, `COPILOT_BIND`, `COPILOT_TRUST_PROXY` (1 behind
-  the proxy; forwarded addresses are believed only from a private peer),
+  the proxy), `COPILOT_TRUSTED_PROXIES` (comma-separated IPs/CIDRs of the
+  proxy; with `COPILOT_TRUST_PROXY=1`, forwarded addresses are believed only
+  from peers inside them, any other peer counts as its own socket address;
+  an invalid entry stops startup; unset keeps the old "any private peer"
+  rule and logs a warning, because a neighbouring container could then forge
+  the headers and dodge every rate limit),
   `COPILOT_LATEST_VERSION`, `COPILOT_PUBLISH` (1 publishes approved
   recipes; leave unset in the beta).
 - Outside the code, on Cloudflare (klawsfx.com zone, Security rules): a

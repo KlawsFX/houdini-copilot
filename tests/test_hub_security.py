@@ -2646,6 +2646,91 @@ class StartupTests(unittest.TestCase):
             server.server_close()
 
 
+class TrustedProxyTests(unittest.TestCase):
+    """COPILOT_TRUSTED_PROXIES: forwarded headers only from listed peers."""
+
+    def setUp(self):
+        self.handler = server_app.make_handler(
+            server_app.Store(Path(tempfile.mkdtemp())), server_app.Limiter(), TOKEN)
+
+    def address(self, peer, headers, trust="1", proxies=None):
+        import email.message
+        obj = self.handler.__new__(self.handler)
+        obj.client_address = (peer, 5555)
+        obj.headers = email.message.Message()
+        for key, value in headers.items():
+            obj.headers[key] = value
+        env = {k: v for k, v in (("COPILOT_TRUST_PROXY", trust),
+                                 ("COPILOT_TRUSTED_PROXIES", proxies)) if v is not None}
+        with unittest.mock.patch.dict(os.environ, env):
+            for key in ("COPILOT_TRUST_PROXY", "COPILOT_TRUSTED_PROXIES"):
+                if key not in env:
+                    os.environ.pop(key, None)
+            return obj._address()
+
+    def test_list_trusts_only_listed_peers(self):
+        forged = {"CF-Connecting-IP": "9.9.9.9"}
+        lst = "172.18.0.5, 10.1.0.0/16, fd00::/8"
+        self.assertEqual(self.address("172.18.0.5", forged, proxies=lst), "9.9.9.9")
+        self.assertEqual(self.address("10.1.7.7", forged, proxies=lst), "9.9.9.9")
+        self.assertEqual(self.address("fd00::2", forged, proxies=lst), "9.9.9.9")
+        self.assertEqual(self.address("::ffff:172.18.0.5", forged, proxies=lst), "9.9.9.9")
+        # a neighbouring container, a loopback peer and a public peer are not listed
+        self.assertEqual(self.address("172.18.0.6", forged, proxies=lst), "172.18.0.6")
+        self.assertEqual(self.address("10.2.0.1", forged, proxies=lst), "10.2.0.1")
+        self.assertEqual(self.address("127.0.0.1", forged, proxies=lst), "127.0.0.1")
+        self.assertEqual(self.address("8.8.8.8", forged, proxies=lst), "8.8.8.8")
+        # list set but trust off: headers still ignored
+        self.assertEqual(self.address("172.18.0.5", forged, trust=None, proxies=lst),
+                         "172.18.0.5")
+
+    def test_unset_keeps_any_private_peer_and_warns_once(self):
+        forged = {"CF-Connecting-IP": "9.9.9.9"}
+        self.assertEqual(self.address("172.18.0.6", forged), "9.9.9.9")
+        self.assertEqual(self.address("8.8.8.8", forged), "8.8.8.8")
+        self.assertEqual(self.address("10.2.0.1", forged, proxies=" , "), "9.9.9.9")  # blank = unset
+        import contextlib
+        import io
+        for env, warns in (({"COPILOT_TRUST_PROXY": "1"}, True),
+                           ({"COPILOT_TRUST_PROXY": "1",
+                             "COPILOT_TRUSTED_PROXIES": "172.18.0.0/16"}, False),
+                           ({}, False)):
+            err = io.StringIO()
+            with unittest.mock.patch.dict(os.environ, env, clear=False), \
+                    contextlib.redirect_stderr(err):
+                for key in ("COPILOT_TRUST_PROXY", "COPILOT_TRUSTED_PROXIES"):
+                    if key not in env:
+                        os.environ.pop(key, None)
+                server_app.check_proxy_config()
+            self.assertEqual("COPILOT_TRUSTED_PROXIES" in err.getvalue(), warns, env)
+            self.assertEqual(err.getvalue().count("WARNING"), 1 if warns else 0)
+
+    def test_invalid_entry_stops_startup(self):
+        for bad in ("172.18.0.0/16, nonsense", "10.0.0.256", "10.0.0.0/33", "traefik"):
+            with unittest.mock.patch.dict(os.environ, {"COPILOT_TRUST_PROXY": "1",
+                                                       "COPILOT_TRUSTED_PROXIES": bad}):
+                with self.assertRaises(SystemExit) as caught:
+                    server_app.serve(0, Path(tempfile.mkdtemp()), TOKEN, bind="127.0.0.1")
+                self.assertIn("COPILOT_TRUSTED_PROXIES", str(caught.exception))
+                # and a request-time lookup with a bad list trusts nobody
+                self.assertEqual(self.address("172.18.0.5", {"CF-Connecting-IP": "9.9.9.9"},
+                                              proxies=bad), "172.18.0.5")
+
+    def test_header_precedence_with_trusted_peer(self):
+        peer, lst = "172.18.0.5", "172.18.0.0/24"
+        allh = {"CF-Connecting-IP": "9.9.9.1", "X-Real-IP": "9.9.9.2",
+                "X-Forwarded-For": "9.9.9.3, 10.0.0.1"}
+        self.assertEqual(self.address(peer, allh, proxies=lst), "9.9.9.1")
+        del allh["CF-Connecting-IP"]
+        self.assertEqual(self.address(peer, allh, proxies=lst), "9.9.9.2")
+        del allh["X-Real-IP"]
+        self.assertEqual(self.address(peer, allh, proxies=lst), "9.9.9.3")
+        self.assertEqual(self.address(peer, {"CF-Connecting-IP": "junk"}, proxies=lst), peer)
+        # from an unlisted peer none of them count
+        self.assertEqual(self.address("172.18.1.5", {"CF-Connecting-IP": "9.9.9.1"},
+                                      proxies=lst), "172.18.1.5")
+
+
 class PackReader:
     @staticmethod
     def lines(store):
