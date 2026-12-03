@@ -192,6 +192,66 @@ def image_block(image: QtGui.QImage) -> dict:
         "data": base64.b64encode(bytes(data)).decode("ascii")}}
 
 
+# Image types Claude reads as they are, when Qt cannot decode them itself.
+RAW_MEDIA = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg",
+             b"GIF8": "image/gif"}
+MAX_RAW_IMAGE = 5 * 1024 * 1024
+
+
+def _raw_media(data: bytes) -> str:
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    for magic, media in RAW_MEDIA.items():
+        if data.startswith(magic):
+            return media
+    return ""
+
+
+def decode_image(data: bytes) -> QtGui.QImage:
+    """Qt first; then Pillow, then ffmpeg, for formats this Qt build lacks
+    (Houdini's Qt has no WebP plugin). A null image when nothing can."""
+    image = QtGui.QImage.fromData(data)
+    if not image.isNull():
+        return image
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as picture:
+            buffer = io.BytesIO()
+            picture.convert("RGBA").save(buffer, "PNG")
+        image = QtGui.QImage.fromData(buffer.getvalue())
+        if not image.isNull():
+            return image
+    except Exception:
+        pass
+    if shutil.which("ffmpeg"):
+        try:
+            done = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+                 "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+                input=data, capture_output=True, timeout=60,
+                creationflags=_NO_WINDOW)
+            image = QtGui.QImage.fromData(done.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return image
+
+
+def image_blocks(data: bytes, caption: str) -> tuple[list[dict], str]:
+    """(content blocks, "W×H" or "") for the bytes of an image file."""
+    image = decode_image(data)
+    if not image.isNull():
+        return ([_text(caption), image_block(image)],
+                f"{image.width()}×{image.height()}")
+    media = _raw_media(data)
+    if media and len(data) <= MAX_RAW_IMAGE:
+        # Unreadable here, but Claude reads it as it is.
+        return ([_text(caption), {"type": "image", "source": {
+            "type": "base64", "media_type": media,
+            "data": base64.b64encode(data).decode("ascii")}}], "")
+    raise ValueError("the image could not be read")
+
+
 def find_hython() -> str | None:
     hfs = os.environ.get("HFS", "")
     for name in ("hython.exe", "hython"):
@@ -222,11 +282,8 @@ class Attachment:
     # Each _prepare_* runs on a worker thread and fills blocks/detail.
 
     def _prepare_image(self):
-        image = QtGui.QImage(str(self.path))
-        if image.isNull():
-            raise ValueError("the image could not be read")
-        self.detail = f"{image.width()}×{image.height()}"
-        self.blocks = [_text(f"Reference image: {self.name}"), image_block(image)]
+        self.blocks, self.detail = image_blocks(
+            self.path.read_bytes(), f"Reference image: {self.name}")
 
     def _prepare_video(self):
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
@@ -302,11 +359,7 @@ class Attachment:
     # ---------------------------------------------------------------- links
 
     def _link_image(self, data: bytes, what: str):
-        image = QtGui.QImage.fromData(data)
-        if image.isNull():
-            raise ValueError("the image could not be read")
-        self.detail = f"{image.width()}×{image.height()}"
-        self.blocks = [_text(f"{what}: {self.url}"), image_block(image)]
+        self.blocks, self.detail = image_blocks(data, f"{what}: {self.url}")
 
     def _link_video(self, folder: Path):
         """Fetch the start of a hosted video with yt-dlp and take its frames."""
