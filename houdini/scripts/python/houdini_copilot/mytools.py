@@ -350,7 +350,10 @@ def prompt_section(installed_tools: list | None = None,
         parts += [
             "These are the user's private tools without a description. "
             "Never create, edit or inspect them. Houdini will refuse them, "
-            "so do not try:",
+            "so do not try, and do not put them in a plan, even when the "
+            "user's notes mention them. If one would have fitted, build "
+            "with standard nodes and tell the user they can describe it "
+            "under Settings > My tools:",
         ]
         parts += ["- `%s`" % k for k in hidden[:BLOCKED_CAP]]
         if len(hidden) > BLOCKED_CAP:

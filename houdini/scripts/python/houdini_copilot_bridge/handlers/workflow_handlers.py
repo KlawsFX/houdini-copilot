@@ -266,15 +266,134 @@ def _setup_pyro_sim_dop(
     }
 
 
+# Pyro setups that ship with Houdini as tool recipes: the same networks the
+# Pyro FX shelf builds, with sources, a tuned solver and a Pyro Bake Volume
+# for the look. Each name is the last part of `sidefx::recipe::pyro::<name>`.
+PYRO_PRESETS = (
+    "aerialbarrage", "aerialexplosion", "aerialgroundbarrage", "billowysmoke",
+    "bonfire", "bullethits", "candleflame", "debrisdust", "dryice",
+    "dustfireball", "fireball", "fireballwithtrails", "gpugroundexplosion",
+    "gputorch", "groundexplosion", "groundexplosiona", "groundexplosionb",
+    "groundshockwave", "muzzleflash", "shockwavefireball", "smokelessflame",
+    "spreadingfire", "staggeredgroundshockwaves", "stylizedfire",
+    "synchronizedgroundshockwaves", "thrusterexhaust", "wispysmokea",
+    "wispysmokeb",
+)
+_PYRO_SOURCE_TYPES = ("pyroburstsource", "pyrosource", "pyrosourcespread",
+                      "pyrotrailpath", "pyrotrailsource")
+
+
+def _base_type(node: "hou.Node") -> str:
+    return node.type().name().split("::")[0]
+
+
+def _pyro_preset_key(preset: str) -> str:
+    """'Ground Explosion', 'ground_explosion' and 'groundexplosion' are one."""
+    return "".join(ch for ch in str(preset).lower() if ch.isalnum())
+
+
+def _setup_pyro_preset(preset: str, name: str) -> dict:
+    """Build one of Houdini's own Pyro setups in a new geo container."""
+    key = _pyro_preset_key(preset)
+    if key not in PYRO_PRESETS:
+        raise ValueError(
+            f"Unknown pyro preset '{preset}'. Presets: " + ", ".join(PYRO_PRESETS))
+    apply_recipe = getattr(getattr(hou, "data", None), "applyToolRecipe", None)
+    if apply_recipe is None:
+        raise ValueError(
+            "This Houdini has no tool recipes, so pyro presets are not "
+            "available. Build the setup from the pyro playbook instead.")
+
+    geo = _ensure_obj_context().createNode("geo", name)
+    for child in geo.children():
+        child.destroy()
+    has_ui = hou.isUIAvailable()
+    mode = hou.updateModeSetting()
+    try:
+        apply_recipe("sidefx::recipe::pyro::" + key, parent=geo, prompt=False,
+                     frame=False, skip_notes=True)
+    except AttributeError:
+        # Without a window the recipe fails after it has built the nodes,
+        # when it looks for a network editor to place them in.
+        if has_ui:
+            geo.destroy()
+            raise
+    except Exception:
+        geo.destroy()
+        raise
+    finally:
+        # A recipe that stops half way leaves Houdini in Manual update mode.
+        hou.setUpdateMode(mode)
+
+    children = geo.children()
+    if not children:
+        geo.destroy()
+        raise ValueError(
+            f"The pyro preset '{key}' is not installed in this Houdini. "
+            "Build the setup from the pyro playbook instead.")
+
+    solvers = [c for c in children if _base_type(c) == "pyrosolver"]
+    looks = [c for c in children if _base_type(c) == "pyrobakevolume"]
+    sources = [c for c in children if _base_type(c) in _PYRO_SOURCE_TYPES]
+
+    # Show the look, not the bare solver: fire and smoke colour come from it.
+    display = geo.displayNode()
+    if len(looks) == 1 and (display is None or _base_type(display) == "pyrosolver"):
+        try:
+            looks[0].setDisplayFlag(True)
+            looks[0].setRenderFlag(True)
+            display = looks[0]
+        except Exception:
+            pass
+
+    def solver_info(node: "hou.Node") -> dict:
+        info: dict = {"path": node.path()}
+        for parm in ("divsize", "startframe", "substeps", "clampsize"):
+            if node.parm(parm) is not None:
+                info[parm] = node.evalParm(parm)
+        size = node.parmTuple("maxsize")
+        if size is not None:
+            info["maxsize"] = [round(v, 3) for v in size.eval()]
+        return info
+
+    layout_if_enabled(geo)
+    if display is not None:
+        _focus_network_editor(display)
+    print(f"[workflow] Pyro preset '{key}' built in {geo.path()}")
+
+    return {
+        "success": True,
+        "preset": key,
+        "geo_path": geo.path(),
+        "solvers": [solver_info(s) for s in solvers],
+        "look_nodes": [n.path() for n in looks],
+        "source_nodes": [{"path": n.path(), "type": _base_type(n)} for n in sources],
+        "display_node": display.path() if display is not None else None,
+        "all_nodes": [geo.path()] + [c.path() for c in children],
+        "network_description": (
+            "This is Houdini's own tuned setup: sources, solver and look are "
+            "wired and it simulates as it is. Shape it to the request by "
+            "changing parameters on the source and solver nodes (count, "
+            "placement, size and timing of the bursts, container, voxel "
+            "size, soot, buoyancy) rather than rebuilding it. Judge and "
+            "capture it at the display node, where the Pyro Bake Volume "
+            "shows fire and smoke colour."),
+    }
+
+
 def _setup_pyro_sim(
     source_geo: str = "/obj/geo1/sphere1",
     container: str = "box",
     res_scale: float = 1.0,
     substeps: int = 1,
     name: str = "pyro_sim",
+    preset: str = "",
     **_: Any,
 ) -> dict:
     """Build a complete Pyro smoke/fire simulation network.
+
+    With a `preset`, builds that stock Houdini setup (see PYRO_PRESETS) and
+    ignores `source_geo`.
 
     Tries the modern SOP-level approach first (Houdini 20+, using
     pyrosource + pyrosolver SOPs).  Falls back to the classic DOP
@@ -288,6 +407,9 @@ def _setup_pyro_sim(
         substeps: Number of DOP substeps or solver substeps.
         name: Name for the top-level geometry node.
     """
+    if str(preset or "").strip():
+        return _setup_pyro_preset(preset, name)
+
     obj = _ensure_obj_context()
     all_nodes: list[str] = []
 

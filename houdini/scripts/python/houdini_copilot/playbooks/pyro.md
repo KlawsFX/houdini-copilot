@@ -1,41 +1,66 @@
 ---
 title: Pyro (smoke, fire, explosions)
 when: Smoke, fire, explosions and other gaseous simulations.
-nodes: Sop/pyrosource, Sop/attribnoise, Sop/volumerasterizeattributes, Sop/pyrosolver, Sop/pyroburstsource, Sop/pyrosourcespread, Sop/collisionsource, Sop/vdbfrompolygons, Sop/filecache
+nodes: Sop/pyrosource, Sop/attribnoise, Sop/volumerasterizeattributes, Sop/pyrosolver, Sop/pyroburstsource, Sop/pyrotrailpath, Sop/pyrotrailsource, Sop/pyrosourcespread, Sop/pyrobakevolume, Sop/pointreplicate, Sop/collisionsource, Sop/vdbfrompolygons, Sop/filecache
 ---
-## Workflow
+## Start from a preset
 
-Work at SOP level with the Pyro Solver. Only build a DOP network if the user needs custom microsolvers. Stay within the hardware limits and draft coarse first.
+`setup_pyro_sim` with a `preset` builds one of Houdini's own tuned setups: sources, a tuned solver (soot, shredding, timing) and a `pyrobakevolume` for the look. Use it for every explosion, fireball, shockwave, fire or smoke plume.
 
-1. `pyrosource` turns the emitter geometry into points carrying simulation attributes. Use its Initialize menu: Source Smoke for smoke, Source Fuel for sparse fire. Use `pyroburstsource` for explosions, or `pyrosourcespread` for fire spreading over a surface.
-2. `attribnoise` on those points breaks up constant emission.
-3. `volumerasterizeattributes` converts the points into named volumes. List them in Attributes (attributes), for example `density temperature v`.
-4. `pyrosolver` takes the volumes on input 1 and collision geometry on input 2. Run its Quick Setups entries Initialize Sources, then Initialize Smoke, Fire or Explosion. Check the Sourcing tab afterwards.
-5. Collisions: build an SDF with `collisionsource` or `vdbfrompolygons`, feed it to input 2 and set Collision Type (col_type) to match.
-6. `filecache` after the solver caches the result.
+- Ground explosion, wide and low, with fire trails and dark smoke: `groundexplosion`. Finer two-solver variants: `groundexplosiona`, `groundexplosionb`.
+- In the air: `aerialexplosion`, `aerialbarrage`, `aerialgroundbarrage`.
+- One rising ball of fire: `fireball`, `fireballwithtrails`, `dustfireball`, `shockwavefireball`.
+- A ring along the ground: `groundshockwave`, `staggeredgroundshockwaves`, `synchronizedgroundshockwaves`.
+- Fire: `bonfire`, `candleflame`, `smokelessflame`, `spreadingfire`, `stylizedfire`.
+- Smoke: `billowysmoke`, `wispysmokea`, `wispysmokeb`, `dryice`.
+- Small hits: `muzzleflash`, `bullethits`, `debrisdust`. Jet: `thrusterexhaust`.
+- On the GPU (OpenCL, mind the free VRAM): `gpugroundexplosion`, `gputorch`.
+
+Read the returned node paths. Change parameters; keep the wiring.
+
+## Shape a preset
+
+Work in this order, stepping the sim after each change.
+
+1. Layout. Each point going into `pyroburstsource` is one burst, so their positions decide the silhouette: a row gives a wide, low wall of fire, a tight cluster one tall column. In `groundexplosion` they come from two `pointreplicate` nodes: Points per Point (nptsperpt) sets how many, Size (size) and Uniform Scale (scale) how far apart.
+2. Size of each ball, on `pyroburstsource`: Initial Size (size), Outward Expansion (outexpscale), Velocity (vscale), Rings per Blast (copynum).
+3. Timing: the `startframe` point attribute staggers the bursts. Time Scale (timescale) on the solver speeds the whole blast.
+4. Height: Buoyancy Scale (buoyancylift) and Cooling Rate (tempcooling). Low buoyancy keeps it on the ground.
+5. Dark smoke: on the solver, Emit Density From Flame (soot_doemit) with Emission Scale (soot_amount), and a low Dissipation (dissipation). On `pyrobakevolume`, a dark Smoke Color (smokecolor) and a higher Density Scale (densityscale).
+6. Fire: on `pyrobakevolume`, the scatter Intensity Scale (kscatter) and its colour ramp. Flame Lifespan (flames_lifespan) on the solver.
+7. Trails: `pyrotrailpath` sets their number (copynum) and speed (vscale).
+
+To resize the whole effect, scale the layout, burst sizes, container and voxel size together.
+
+## Building by hand
+
+Only when no preset fits. Work at SOP level; build a DOP network only for custom microsolvers.
+
+1. `pyrosource` turns emitter geometry into points with simulation attributes (Initialize menu: Source Smoke or Source Fuel). `pyrosourcespread` spreads fire over a surface. `attribnoise` breaks up constant emission.
+2. `volumerasterizeattributes` converts the points into named volumes listed in Attributes (attributes), for example `density temperature v`.
+3. `pyrosolver` takes the volumes on input 1 and collisions on input 2. Run its Quick Setups: Initialize Sources, then Initialize Smoke, Fire or Explosion.
+4. Collisions: an SDF from `collisionsource` or `vdbfrompolygons` on input 2, with Collision Type (col_type) to match. For a flat floor, Y Ground Plane (closeystatus) is enough.
+5. `pyrobakevolume` after the solver, displayed. `filecache` caches the result.
+
+Rasterizing a `pyroburstsource` or `pyrotrailsource` needs Attributes `density temperature burn v`, Source Attribute (filterbysrcattrib) on and Coverage Attribute (densityattrib) empty. With the default coverage attribute, density comes out hundreds of times too strong and flame stays at zero.
 
 ## Settings that matter
 
-- Voxel Size (divsize) on the solver sets cost and detail. Use the same value in the rasterize node's Voxel Size (voxelsize). Start at 3 to 5 times the final value.
-- Simulation Type (solver): Sparse is the default and cheapest. Dense only when velocity is needed away from visible smoke.
-- Reference Fields (resize_field) and Padding (resize_padding) control container growth. If smoke is clipped, raise the padding. Limit Maximum Size (clampsize) caps memory.
-- Max Substeps (substeps): 1 is fine for drafts. Raise it for fast motion.
-- Look: Buoyancy Scale (buoyancylift), Cooling Rate (tempcooling), Dissipation (dissipation). Add Turbulence (turbulence) first, then Disturbance (disturbance), small.
-- Flame Lifespan (flames_lifespan) sets how long fire lives.
+- Voxel Size (divsize) sets cost and detail. A preset's value is already a draft. By hand, start at 3 to 5 times the final value and match it in the rasterize node.
+- Padding (resize_padding) if smoke is clipped. Limit Maximum Size (clampsize) caps memory.
+- Max Substeps (substeps): 1 for drafts.
+- Turbulence (turbulence) first, then Disturbance (disturbance), small. Shredding (shredding) tears flames.
 - Start Frame (startframe) must match the first frame with sources.
 
 ## Check the result
 
-- Cook frame 1, then later frames one at a time. The output volumes are `density`, `temperature`, `flame` and `vel`.
-- The bounding box should grow between frames. If it never grows, sourcing is empty.
-- Before rasterizing, check the point attributes are non-zero. After, check the volumes are named after the attributes.
-- Read errors and warnings after each cook.
-- Frame 1 can be empty if the source starts later. Look at frame 5 or later.
+- Cook frame by frame from Start Frame; use Reset Simulation (resimulate) after changing sources. Never jump to a late frame.
+- The bounding box should grow between frames, and `flame` must be above zero while the fire burns.
+- Capture with the `pyrobakevolume` displayed and the viewport in perspective, once while the fire burns and once when it is mostly smoke. Plain white or grey smoke means the look node is not displayed: fix that before judging colour or comparing with a reference.
 
 ## Avoid
 
-- A different voxel size in the rasterize node and the solver.
-- Jumping to a late frame before earlier ones are cooked. The solver runs frame by frame from Start Frame. Use Reset Simulation (resimulate) after changing sources.
-- Animating the points of `pyroburstsource`. Its parameters are driven by attributes.
-- An unlimited container on a first test.
+- Wiring an explosion from default nodes when a preset exists.
+- Delivering a sim with the bare solver displayed.
+- Animating the points of `pyroburstsource`.
 - Raising resolution before motion and timing are right.
