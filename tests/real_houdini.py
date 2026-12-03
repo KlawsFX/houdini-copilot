@@ -11,6 +11,7 @@ so the offline suite stays licence-free.
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import headless  # noqa: E402
 from houdini_copilot import _tools, policy  # noqa: E402
 
-SERVER_SIDE_ONLY = {"get_houdini_connection_status"}
+SERVER_SIDE_ONLY = {"get_houdini_connection_status"} | policy.PROXIES
 houdini: headless.Houdini | None = None
 
 
@@ -552,6 +553,78 @@ class RealHoudini(unittest.TestCase):
             "[messages, [c.name() for c in hou.node('/obj').children()]]")
         self.assertTrue(all(m.startswith(("Reverted", "Removed")) for m in messages), messages)
         self.assertEqual(left, ["mine"], messages)
+
+    # What a result costs the model to read (see tests/test_tokens.py).
+
+    def test_a_node_card_lists_parameters_as_rows(self):
+        card = data(houdini.execute("graph.get_node_card", {"node_type": "scatter"}))
+        self.assertEqual(card["parm_columns"][:4], ["name", "label", "type", "default"])
+        rows = {row[0]: row for row in card["parms"]}
+        self.assertEqual(rows["npts"][1:4], ["Force Total Count", "Int", 1000])
+        self.assertTrue(all(isinstance(row, list) for row in card["parms"]))
+        self.assertLessEqual(len(card["help"]), 2600)
+        bare = data(houdini.execute("graph.get_node_card", {
+            "node_type": "scatter", "include_help": False, "parm_filter": "seed"}))
+        self.assertNotIn("help", bare)
+        self.assertEqual([row[0] for row in bare["parms"]],
+                         ["seed", "overrideprimseed", "primseedattrib"])
+        self.assertLess(len(json.dumps(bare)), 600)
+
+    def test_a_long_parameter_list_is_given_in_brief(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "sim"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/sim", "node_type": "pyrosolver", "name": "solver"}))
+        everything = data(houdini.execute("parameters.get_parameter_schema", {
+            "node_path": "/obj/sim/solver"}))
+        self.assertGreater(everything["parameter_count"], 40)
+        self.assertIn("filter", everything["note"])
+        self.assertFalse(any("min" in p or "menu" in p for p in everything["parameters"]))
+        # Before: 600 characters a parameter. Now a name, a label, a type, a default.
+        self.assertLess(len(json.dumps(everything)) / everything["parameter_count"], 130)
+        few = data(houdini.execute("parameters.get_parameter_schema", {
+            "node_path": "/obj/sim/solver", "filter": "divsize"}))
+        self.assertNotIn("note", few)
+        voxel = {p["name"]: p for p in few["parameters"]}["divsize"]
+        self.assertIn("min", voxel)
+        self.assertNotIn("num_components", voxel)   # one component: not said
+
+    def test_node_info_lists_only_what_was_changed(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "shape"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/shape", "node_type": "box", "name": "box1"}))
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj/shape", "node_type": "null", "name": "OUT"}))
+        data(houdini.execute("nodes.connect_nodes", {
+            "source_path": "/obj/shape/box1", "dest_path": "/obj/shape/OUT"}))
+        data(houdini.execute("parameters.set_parameter", {
+            "node_path": "/obj/shape/box1", "parm_name": "sizex", "value": 4}))
+        info = data(houdini.execute("nodes.get_node_info", {"node_path": "/obj/shape/box1"}))
+        # sizey and sizez are at their default of 1 and are not listed.
+        self.assertEqual(info["non_default_parameters"], {"sizex": 4.0})
+        self.assertEqual(info["outputs"], ["/obj/shape/OUT"])
+        out = data(houdini.execute("nodes.get_node_info", {"node_path": "/obj/shape/OUT"}))
+        self.assertEqual(out["inputs"], ["/obj/shape/box1"])
+
+    def test_a_healthy_network_verifies_in_one_short_line_a_node(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "tidy"}))
+        for name in ("box", "null"):
+            data(houdini.execute("nodes.create_node", {
+                "parent_path": "/obj/tidy", "node_type": name, "name": name + "1"}))
+        houdini.execute("vex.create_wrangle", {
+            "parent_path": "/obj/tidy", "vex_code": "@P.y += ;", "name": "bad"})
+        houdini.execute("nodes.connect_nodes", {
+            "source_path": "/obj/tidy/box1", "dest_path": "/obj/tidy/bad"})
+        value("try:\n    hou.node('/obj/tidy/bad').cook(force=True)\n"
+              "except hou.Error:\n    pass", "1")
+        report = data(houdini.execute("graph.verify_network", {"parent_path": "/obj/tidy"}))
+        nodes = {n["path"]: n for n in report["nodes"]}
+        self.assertEqual(sorted(nodes["/obj/tidy/null1"]), ["path", "type"])
+        self.assertTrue(nodes["/obj/tidy/bad"]["errors"])
+        self.assertEqual(report["error_nodes"], ["/obj/tidy/bad"])
+        self.assertFalse(report["healthy"])
 
 
 if __name__ == "__main__":

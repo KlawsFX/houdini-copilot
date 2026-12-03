@@ -41,7 +41,8 @@ class PolicyTests(unittest.TestCase):
 
     def test_read_only_names_do_not_mutate(self):
         verbs = ("get_", "list_", "find_", "search_", "explain_", "verify_",
-                 "validate_", "sample_", "inspect_", "capture_", "log_")
+                 "validate_", "sample_", "inspect_", "capture_", "log_",
+                 "more_tools", "use_read_tool")
         for name in policy.READ_ONLY:
             self.assertTrue(name.startswith(verbs), name)
 
@@ -444,6 +445,23 @@ class NotesAndInputTests(unittest.TestCase):
             "type": "result", "subtype": "error_during_execution", "is_error": True,
             "result": "No conversation found with session ID: abc"}).encode() + b"\n")
         self.assertTrue(events[0]["lost_session"])
+
+    def test_a_hidden_tool_is_shown_as_the_tool_it_is(self):
+        def start(name, given):
+            return runner.StreamParser().feed(json.dumps({
+                "type": "assistant", "message": {"content": [{
+                    "type": "tool_use", "id": "t1", "name": name,
+                    "input": given}]}}).encode() + b"\n")[0]
+
+        through = start("mcp__houdini__use_tool", {
+            "name": "mcp__houdini__create_take", "arguments": {"name": "wide"}})
+        self.assertEqual((through["name"], through["input"]),
+                         ("create_take", {"name": "wide"}))
+        read = start("mcp__houdini__use_read_tool", {"name": "list_takes"})
+        self.assertEqual((read["name"], read["input"]), ("list_takes", {}))
+        plain = start("mcp__houdini__more_tools", {"search": "take"})
+        self.assertEqual((plain["name"], plain["input"]),
+                         ("more_tools", {"search": "take"}))
 
 
 class HistoryTests(unittest.TestCase):

@@ -24,7 +24,7 @@ def result_with_image(result: dict) -> list[TextContent | ImageContent]:
     mime_type = result.pop("mime_type", "image/png")
 
     content: list[TextContent | ImageContent] = [
-        TextContent(type="text", text=json.dumps(result)),
+        TextContent(type="text", text=json.dumps(result, separators=(",", ":"))),
     ]
 
     if image_data:
@@ -58,3 +58,4 @@ from houdini_copilot_mcp.tools import materials  # noqa: F401
 from houdini_copilot_mcp.tools import chops  # noqa: F401
 from houdini_copilot_mcp.tools import cache  # noqa: F401
 from houdini_copilot_mcp.tools import takes  # noqa: F401
+from houdini_copilot_mcp.tools import more  # noqa: F401  (last: it reads the others)

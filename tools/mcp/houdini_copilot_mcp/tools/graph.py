@@ -84,23 +84,28 @@ async def get_node_card(
     node_type: str,
     context: str = "Sop",
     parm_filter: str | None = None,
+    include_help: bool = True,
 ) -> dict:
     """Get the authoritative documentation card for a node type, straight
-    from the running Houdini: real connector labels, real parameter
-    names/defaults/menus, and the node's own shipped help text.
+    from the running Houdini: real parameter names, defaults and menus
+    (one row per parameter, see `parm_columns`), and the start of the
+    node's own help page.
 
     Use this BEFORE setting parameters on a node type you have not used
     in this session — never guess parameter names. Unversioned names
-    resolve to the newest version.
+    resolve to the newest version. Look up several types in one reply.
 
     Args:
         node_type: Type name (e.g. "scatter", "rbdbulletsolver").
         context: Category — "Sop", "Lop", "Dop", "Cop", "Chop", "Top",
             "Object", "Driver".
         parm_filter: Substring filter for the parameter list.
+        include_help: False when you only need the parameters.
     """
     bridge = _get_bridge(ctx)
-    params: dict[str, Any] = {"node_type": node_type, "context": context}
+    params: dict[str, Any] = {
+        "node_type": node_type, "context": context,
+        "include_help": include_help}
     if parm_filter is not None:
         params["parm_filter"] = parm_filter
     return await bridge.execute("graph.get_node_card", params)

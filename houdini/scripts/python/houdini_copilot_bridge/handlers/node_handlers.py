@@ -201,47 +201,33 @@ def get_node_info(node_path: str) -> dict:
     # the response compact (a complex node can have 500+ parms, most at default).
     # Use get_parameter_schema to inspect the full parameter list.
     all_parms = node.parms()
-    parms_summary = []
+    parms_summary = {}
     for parm in all_parms:
         try:
             val = parm.eval()
         except Exception:
             continue
         try:
+            # The default of this component: `tx` is compared with the first
+            # of the three defaults of `t`, not with all three.
             default = parm.parmTemplate().defaultValue()
-            if isinstance(default, tuple) and len(default) == 1:
-                default = default[0]
+            if isinstance(default, tuple):
+                default = default[parm.componentIndex()]
         except Exception:
             default = None
         if val == default:
             continue
-        parms_summary.append({
-            "name": parm.name(),
-            "label": parm.description(),
-            "value": val if not isinstance(val, (hou.Vector2, hou.Vector3, hou.Vector4)) else list(val),
-            "default": default if not isinstance(default, tuple) else list(default),
-            "type": parm.parmTemplate().type().name(),
-        })
+        parms_summary[parm.name()] = (
+            list(val) if isinstance(val, (hou.Vector2, hou.Vector3, hou.Vector4))
+            else val)
 
     # Inputs
-    inputs = []
-    for i, conn in enumerate(node.inputs()):
-        if conn is not None:
-            inputs.append({
-                "index": i,
-                "node_path": conn.path(),
-                "node_name": conn.name(),
-            })
-        else:
-            inputs.append({"index": i, "node_path": None, "node_name": None})
+    # One path per input, in input order (None for an input left open).
+    inputs = [conn.path() if conn is not None else None
+              for conn in node.inputs()]
 
     # Outputs
-    outputs = []
-    for conn in node.outputs():
-        outputs.append({
-            "node_path": conn.path(),
-            "node_name": conn.name(),
-        })
+    outputs = [conn.path() for conn in node.outputs()]
 
     # Flags
     flags = {}
@@ -304,8 +290,6 @@ def get_node_info(node_path: str) -> dict:
         "warnings": warnings,
         "cook_time": cook_time,
         "comment": node.comment(),
-        "position": list(node.position()),
-        "color": list(node.color().rgb()),
     }
 
 
