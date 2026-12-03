@@ -215,10 +215,14 @@ def decode_image(data: bytes) -> QtGui.QImage:
         return image
     try:
         import io
+        import warnings
         from PIL import Image
-        with Image.open(io.BytesIO(data)) as picture:
-            buffer = io.BytesIO()
-            picture.convert("RGBA").save(buffer, "PNG")
+        with warnings.catch_warnings():
+            # Houdini's Pillow lacks WebP and says so on the console.
+            warnings.simplefilter("ignore")
+            with Image.open(io.BytesIO(data)) as picture:
+                buffer = io.BytesIO()
+                picture.convert("RGBA").save(buffer, "PNG")
         image = QtGui.QImage.fromData(buffer.getvalue())
         if not image.isNull():
             return image
