@@ -351,12 +351,18 @@ def set_viewport_direction(
     viewport.changeType(view_type)
     viewport.frameAll()
 
-    return {
+    result = {
         "success": True,
         "direction": direction,
         "pane_name": scene_viewer.name(),
         "viewport_name": viewport.name(),
     }
+    if view_type != hou.geometryViewportType.Perspective:
+        result["note"] = (
+            "This is an orthographic view: it has no depth and draws a grid "
+            "over the picture. To judge a look or compare with a reference, "
+            "capture in 'perspective'.")
+    return result
 
 
 ###### viewport.set_viewport_renderer

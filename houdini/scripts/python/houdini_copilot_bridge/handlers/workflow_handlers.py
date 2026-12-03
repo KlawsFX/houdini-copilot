@@ -85,15 +85,58 @@ def _set_parm_safe(node: hou.Node, parm_name: str, value: Any) -> bool:
 
 ###### workflow.setup_pyro_sim
 
+def _init_smoke_source(pyrosource: "hou.Node") -> None:
+    """Make a Pyro Source emit smoke: its Initialize > Source Smoke entry,
+    which adds the density and temperature attributes the solver sources."""
+    menu = pyrosource.parm("initialize")
+    if menu is not None:
+        try:
+            menu.set("source")
+            menu.pressButton()
+        except Exception as e:
+            print(f"[workflow] Warning: Source Smoke did not run: {e}")
+    count = pyrosource.parm("attributes")
+    if count is not None and count.eval() < 2:
+        count.set(2)
+        _set_parm_safe(pyrosource, "attribute1", "density")
+        _set_parm_safe(pyrosource, "attribute2", "temperature")
+
+
+def _create_filecache(geo: "hou.Node", name: str = "file_cache1") -> "hou.Node":
+    try:
+        return geo.createNode("filecache::2.0", name)
+    except hou.OperationFailed:
+        return geo.createNode("filecache", name)
+
+
+def _source_bounds(source_path: str):
+    """The bounding box of the source geometry, or None when it is missing."""
+    node = hou.node(source_path)
+    if node is None:
+        return None
+    try:
+        if isinstance(node, hou.ObjNode):
+            node = node.displayNode()
+        geometry = node.geometry() if node is not None else None
+        if geometry is None or not geometry.points():
+            return None
+        return geometry.boundingBox()
+    except Exception:
+        return None
+
+
 def _setup_pyro_sim_sop(
     geo: "hou.Node",
     objmerge: "hou.Node",
     substeps: int,
     all_nodes: list[str],
 ) -> dict:
-    """Build a SOP-level Pyro simulation (Houdini 20+).
+    """Build a SOP-level Pyro smoke simulation (Houdini 20+).
 
-    Uses the modern pyrosource + pyrosolver SOP workflow.
+    pyrosource (Source Smoke) > volumerasterizeattributes > pyrosolver >
+    filecache > pyrobakevolume. The solver sources volumes, so the points
+    of the Pyro Source must be rasterized first; wired straight into the
+    solver they emit nothing.
 
     Args:
         geo: Parent geometry node.
@@ -101,41 +144,54 @@ def _setup_pyro_sim_sop(
         substeps: Number of solver substeps.
         all_nodes: Accumulator list for created node paths.
     """
-    # -- Pyro Source: converts geometry to source volumes
     print("[workflow] Creating Pyro Source SOP")
     pyrosource = geo.createNode("pyrosource", "pyro_source1")
     pyrosource.setInput(0, objmerge, 0)
+    _init_smoke_source(pyrosource)
     all_nodes.append(pyrosource.path())
 
-    # -- Pyro Solver SOP (SOP-level, Houdini 20+)
+    print("[workflow] Creating Volume Rasterize Attributes SOP")
+    rasterize = geo.createNode("volumerasterizeattributes", "rasterize1")
+    rasterize.setInput(0, pyrosource, 0)
+    _set_parm_safe(rasterize, "attributes", "density temperature")
+    all_nodes.append(rasterize.path())
+
     print("[workflow] Creating Pyro Solver SOP")
     try:
         pyrosolver = geo.createNode("pyrosolver::3.0", "pyro_solver1")
     except hou.OperationFailed:
         pyrosolver = geo.createNode("pyrosolver", "pyro_solver1")
-    pyrosolver.setInput(0, pyrosource, 0)
+    pyrosolver.setInput(0, rasterize, 0)
     all_nodes.append(pyrosolver.path())
-
-    # Set substeps
     _set_parm_safe(pyrosolver, "substeps", substeps)
+    if pyrosolver.parm("divsize") is not None:
+        _set_parm_safe(rasterize, "voxelsize", pyrosolver.evalParm("divsize"))
 
-    # -- File Cache
     print("[workflow] Creating File Cache SOP")
-    try:
-        filecache = geo.createNode("filecache::2.0", "file_cache1")
-    except hou.OperationFailed:
-        filecache = geo.createNode("filecache", "file_cache1")
+    filecache = _create_filecache(geo)
     filecache.setInput(0, pyrosolver, 0)
     all_nodes.append(filecache.path())
 
+    # The look node gives the smoke its shading in the viewport and render.
+    output = filecache
+    look_path = None
     try:
-        filecache.setDisplayFlag(True)
-        filecache.setRenderFlag(True)
+        look = geo.createNode("pyrobakevolume", "pyro_look1")
+        look.setInput(0, filecache, 0)
+        all_nodes.append(look.path())
+        look_path = look.path()
+        output = look
+    except hou.OperationFailed:
+        print("[workflow] pyrobakevolume not available, displaying the cache")
+
+    try:
+        output.setDisplayFlag(True)
+        output.setRenderFlag(True)
     except Exception:
         pass
 
     layout_if_enabled(geo)
-    _focus_network_editor(filecache)
+    _focus_network_editor(output)
     print("[workflow] SOP-level Pyro setup complete")
 
     return {
@@ -143,7 +199,10 @@ def _setup_pyro_sim_sop(
         "geo_path": geo.path(),
         "solver_path": pyrosolver.path(),
         "source_path": pyrosource.path(),
+        "rasterize_path": rasterize.path(),
         "cache_path": filecache.path(),
+        "look_path": look_path,
+        "display_node": output.path(),
         "approach": "sop",
         "all_nodes": all_nodes,
     }
@@ -424,6 +483,7 @@ def _setup_pyro_sim(
     print(f"[workflow] Creating Object Merge for source: {source_geo}")
     objmerge = geo.createNode("object_merge", "source_geo")
     _set_parm_safe(objmerge, "objpath1", source_geo)
+    _set_parm_safe(objmerge, "xformtype", "local")
     all_nodes.append(objmerge.path())
 
     if hou.node(source_geo) is not None:
@@ -629,106 +689,86 @@ def _setup_flip_sim(
     name: str = "flip_sim",
     **_: Any,
 ) -> dict:
-    """Build a complete FLIP fluid simulation network.
+    """Build a complete SOP-level FLIP fluid simulation network.
 
-    Creates a geometry node with a DOP Network, FLIP solver, FLIP source,
-    FLIP domain/tank, Object Merge for source, and a File Cache.
+    object_merge > flipcontainer > flipboundary (the source) > flipsolver >
+    filecache. The container is sized around the source with its floor at
+    the ground, so the fluid falls and is caught.
 
     Args:
-        source_geo: Path to the source geometry SOP.
+        source_geo: Path to the geometry that emits fluid.
         domain: Domain type hint (reserved for future use).
         particle_sep: Particle separation distance for the FLIP sim.
         name: Name for the top-level geometry node.
     """
     obj = _ensure_obj_context()
+    sop_types = hou.sopNodeTypeCategory().nodeTypes()
+    missing = [t for t in ("flipcontainer", "flipboundary", "flipsolver")
+               if t not in sop_types]
+    if missing:
+        raise ValueError(
+            "This Houdini has no SOP-level FLIP nodes (" + ", ".join(missing)
+            + "), so setup_flip_sim cannot build a working setup here.")
     all_nodes: list[str] = []
 
-    # -- Step 1: Create geo container
     print(f"[workflow] Creating geo node '{name}' under /obj")
     geo = obj.createNode("geo", name)
     for child in geo.children():
         child.destroy()
     all_nodes.append(geo.path())
 
-    # -- Step 2: Object Merge for source
     print(f"[workflow] Creating Object Merge for source: {source_geo}")
     objmerge = geo.createNode("object_merge", "source_geo")
     _set_parm_safe(objmerge, "objpath1", source_geo)
+    _set_parm_safe(objmerge, "xformtype", "local")
     all_nodes.append(objmerge.path())
 
-    if hou.node(source_geo) is not None:
-        print(f"[workflow] Source geometry found at {source_geo}")
-    else:
-        print(f"[workflow] Warning: source geometry '{source_geo}' not found -- Object Merge created but path may need updating")
+    print("[workflow] Creating FLIP Container SOP")
+    container = geo.createNode("flipcontainer", "flip_container1")
+    _set_parm_safe(container, "particlesep", particle_sep)
+    all_nodes.append(container.path())
 
-    # -- Step 3: Create DOP Network
-    print("[workflow] Creating DOP Network")
-    dopnet = geo.createNode("dopnet", "dopnet1")
-    all_nodes.append(dopnet.path())
-
-    # -- Step 4: Create FLIP solver
-    print("[workflow] Creating FLIP Solver DOP")
-    try:
-        flipsolver = dopnet.createNode("flipsolver", "flipsolver1")
-    except hou.OperationFailed:
-        flipsolver = dopnet.createNode("flipsolver::2.0", "flipsolver1")
-    all_nodes.append(flipsolver.path())
-
-    # -- Step 5: Create FLIP Object
-    print("[workflow] Creating FLIP Object DOP")
-    try:
-        flipobj = dopnet.createNode("flipobject", "flipobject1")
-        all_nodes.append(flipobj.path())
-        _set_parm_safe(flipobj, "particlesep", particle_sep)
-        flipsolver.setInput(0, flipobj, 0)
-    except hou.OperationFailed:
-        print("[workflow] Warning: flipobject not available")
-        flipobj = None
-
-    # -- Step 6: Create FLIP Source
-    print("[workflow] Creating FLIP Source DOP")
-    try:
-        flipsource = dopnet.createNode("flipsource", "flipsource1")
-        all_nodes.append(flipsource.path())
-    except hou.OperationFailed:
-        print("[workflow] Warning: flipsource not available, trying volume source")
+    # Size the tank around the source: room to spread sideways, floor at
+    # the ground (or below the source if it starts under it).
+    bounds = _source_bounds(source_geo)
+    source_found = bounds is not None
+    floor = 0.0
+    if source_found:
+        size = bounds.sizevec()
+        center = bounds.center()
+        floor = min(0.0, bounds.minvec()[1])
+        top = bounds.maxvec()[1] + max(size[1], 1.0)
+        tank = (max(4.0, size[0] * 4.0), top - floor, max(4.0, size[2] * 4.0))
         try:
-            flipsource = dopnet.createNode("sourcevolume", "flipsource1")
-            all_nodes.append(flipsource.path())
-        except hou.OperationFailed:
-            print("[workflow] Warning: source volume not available")
-            flipsource = None
-
-    # -- Step 7: Create FLIP Tank / Domain
-    print("[workflow] Creating FLIP Tank / Domain")
-    try:
-        fliptank = geo.createNode("fluidtank", "flip_tank1")
-        all_nodes.append(fliptank.path())
-    except hou.OperationFailed:
-        print("[workflow] Warning: fluidtank not available, creating box domain")
-        try:
-            fliptank = geo.createNode("box", "flip_domain1")
-            _set_parm_safe(fliptank, "sizex", 4.0)
-            _set_parm_safe(fliptank, "sizey", 4.0)
-            _set_parm_safe(fliptank, "sizez", 4.0)
-            all_nodes.append(fliptank.path())
+            container.parmTuple("size").set(tank)
+            container.parmTuple("t").set(
+                (center[0], floor + tank[1] / 2.0, center[2]))
         except Exception as e:
-            print(f"[workflow] Warning: could not create domain: {e}")
-            fliptank = None
+            print(f"[workflow] Warning: could not size the container: {e}")
+    else:
+        print(f"[workflow] Warning: source geometry '{source_geo}' not found")
 
-    # -- Step 8: DOP Import
-    print("[workflow] Creating DOP Import SOP")
-    dopimport = geo.createNode("dopimport", "dop_import1")
-    _set_parm_safe(dopimport, "doppath", dopnet.path())
-    all_nodes.append(dopimport.path())
+    print("[workflow] Creating FLIP Boundary SOP (source)")
+    source = geo.createNode("flipboundary", "flip_source1")
+    for index in range(3):
+        source.setInput(index, container, index)
+    source.setInput(3, objmerge, 0)
+    _set_parm_safe(source, "type", "source")
+    all_nodes.append(source.path())
 
-    # -- Step 9: File Cache
+    print("[workflow] Creating FLIP Solver SOP")
+    solver = geo.createNode("flipsolver", "flip_solver1")
+    for index in range(3):
+        solver.setInput(index, source, index)
+    # The container's own walls sit a little outside its size, so the floor
+    # is the solver's ground plane.
+    if _set_parm_safe(solver, "useground", "ground"):
+        _set_parm_safe(solver, "ground_posy", floor)
+    all_nodes.append(solver.path())
+
     print("[workflow] Creating File Cache SOP")
-    try:
-        filecache = geo.createNode("filecache", "file_cache1")
-    except hou.OperationFailed:
-        filecache = geo.createNode("filecache::2.0", "file_cache1")
-    filecache.setInput(0, dopimport, 0)
+    filecache = _create_filecache(geo)
+    filecache.setInput(0, solver, 0)
     all_nodes.append(filecache.path())
 
     try:
@@ -737,20 +777,35 @@ def _setup_flip_sim(
     except Exception:
         pass
 
-    # -- Step 10: Layout
-    print("[workflow] Laying out nodes")
     layout_if_enabled(geo)
-    layout_if_enabled(dopnet)
     _focus_network_editor(filecache)
-
     print(f"[workflow] FLIP simulation '{name}' setup complete")
 
     return {
         "success": True,
         "geo_path": geo.path(),
-        "dop_path": dopnet.path(),
+        "solver_path": solver.path(),
+        "container_path": container.path(),
+        "source_path": source.path(),
+        "objmerge_path": objmerge.path(),
         "cache_path": filecache.path(),
+        "source_geo": source_geo,
+        "source_geo_found": source_found,
+        "particle_sep": particle_sep,
+        "container_size": [round(v, 3) for v in container.parmTuple("size").eval()],
         "all_nodes": all_nodes,
+        "network_description": (
+            "A SOP-level FLIP setup: the Object Merge feeds input 4 of the "
+            "FLIP Boundary, which emits fluid from that shape every frame "
+            "into the FLIP Container; the FLIP Solver simulates it. The "
+            "container walls and the solver's ground plane hold the fluid. "
+            "Particle Separation "
+            "(particlesep) on the container sets resolution and cost. The "
+            "output is points plus surface and vel volumes; add a "
+            "particlefluidsurface after the cache to mesh it."
+            + ("" if source_found else
+               f" WARNING: source geometry '{source_geo}' was NOT found. "
+               f"Set 'objpath1' on {objmerge.path()} and size the container.")),
     }
 
 
@@ -765,8 +820,13 @@ def _setup_vellum_sim(
 ) -> dict:
     """Build a complete Vellum simulation network.
 
-    Creates a geometry node with Vellum Configure (cloth/hair/grain/softbody),
-    Vellum Solver, Object Merge source, and a File Cache.
+    object_merge > Vellum Constraints for the type > vellumsolver (with a
+    ground plane) > filecache.
+
+    - cloth: Vellum Constraints set to Cloth.
+    - hair: Vellum Constraints set to Hair (the source must be curves).
+    - softbody: Cloth constraints plus Struts, which hold the volume.
+    - grain: Vellum Configure Grain, filling the source shape with grains.
 
     Args:
         geo_path: Path to the source geometry object.
@@ -781,74 +841,69 @@ def _setup_vellum_sim(
     if sim_type not in valid_types:
         raise ValueError(f"Invalid sim_type '{sim_type}'. Must be one of: {valid_types}")
 
-    # Map sim_type to Vellum configure node type
-    configure_map = {
-        "cloth": "vellumdrape",
-        "hair": "vellumhair",
-        "grain": "vellumgrain",
-        "softbody": "vellumsoftbody",
-    }
-    # Fallback: vellumconstraints works for all types
-    configure_fallback = "vellumconstraints"
-
-    # -- Step 1: Create geo container
     print(f"[workflow] Creating geo node '{name}' under /obj")
     geo = obj.createNode("geo", name)
     for child in geo.children():
         child.destroy()
     all_nodes.append(geo.path())
 
-    # -- Step 2: Object Merge source
     print(f"[workflow] Creating Object Merge for source: {geo_path}")
     objmerge = geo.createNode("object_merge", "source_geo")
     _set_parm_safe(objmerge, "objpath1", geo_path)
+    _set_parm_safe(objmerge, "xformtype", "local")
     all_nodes.append(objmerge.path())
 
-    if hou.node(geo_path) is not None:
-        print(f"[workflow] Source geometry found at {geo_path}")
-    else:
+    source_found = hou.node(geo_path) is not None
+    if not source_found:
         print(f"[workflow] Warning: source geometry '{geo_path}' not found -- Object Merge created but path may need updating")
 
-    # -- Step 3: Vellum Configure
-    print(f"[workflow] Creating Vellum Configure ({sim_type})")
-    configure_type = configure_map[sim_type]
-    try:
-        vellum_configure = geo.createNode(configure_type, f"vellum_{sim_type}1")
-    except hou.OperationFailed:
-        print(f"[workflow] Warning: {configure_type} not available, falling back to {configure_fallback}")
-        try:
-            vellum_configure = geo.createNode(configure_fallback, f"vellum_{sim_type}1")
-        except hou.OperationFailed:
+    def constraints(node_name: str, kind: str, upstream: "hou.Node",
+                    first: bool) -> "hou.Node":
+        node = geo.createNode("vellumconstraints", node_name)
+        node.setInput(0, upstream, 0)
+        if not first:
+            node.setInput(1, upstream, 1)
+        if not _set_parm_safe(node, "constrainttype", kind):
             raise ValueError(
-                f"Could not create Vellum configure node. "
-                f"Tried '{configure_type}' and '{configure_fallback}'."
-            )
-    vellum_configure.setInput(0, objmerge, 0)
-    all_nodes.append(vellum_configure.path())
+                f"Vellum Constraints has no '{kind}' type in this Houdini.")
+        all_nodes.append(node.path())
+        return node
 
-    # -- Step 4: Vellum Solver
+    print(f"[workflow] Creating Vellum constraints ({sim_type})")
+    try:
+        if sim_type == "grain":
+            vellum_configure = geo.createNode(
+                "vellumconstraints_grain", "vellum_grain1")
+            vellum_configure.setInput(0, objmerge, 0)
+            # Fill the shape with grains instead of using its surface points.
+            _set_parm_safe(vellum_configure, "createpoints", 1)
+            all_nodes.append(vellum_configure.path())
+            last = vellum_configure
+        elif sim_type == "softbody":
+            vellum_configure = constraints("vellum_cloth1", "cloth", objmerge, True)
+            last = constraints("vellum_struts1", "struts", vellum_configure, False)
+        else:
+            vellum_configure = constraints(
+                f"vellum_{sim_type}1", sim_type, objmerge, True)
+            last = vellum_configure
+    except hou.OperationFailed as e:
+        geo.destroy()
+        raise ValueError(f"Could not create the Vellum {sim_type} setup: {e}")
+
     print("[workflow] Creating Vellum Solver SOP")
     try:
         vellum_solver = geo.createNode("vellumsolver", "vellum_solver1")
     except hou.OperationFailed:
         vellum_solver = geo.createNode("vellumsolver::2.0", "vellum_solver1")
-    # Connect geometry output and constraints output
-    vellum_solver.setInput(0, vellum_configure, 0)
-    try:
-        vellum_solver.setInput(1, vellum_configure, 1)
-    except Exception:
-        print("[workflow] Warning: could not connect constraints output to solver input 1")
+    vellum_solver.setInput(0, last, 0)
+    vellum_solver.setInput(1, last, 1)
     all_nodes.append(vellum_solver.path())
-
-    # Set substeps
     _set_parm_safe(vellum_solver, "substeps", substeps)
+    # Without a floor everything falls for ever.
+    ground = _set_parm_safe(vellum_solver, "useground", 1)
 
-    # -- Step 5: File Cache
     print("[workflow] Creating File Cache SOP")
-    try:
-        filecache = geo.createNode("filecache", "file_cache1")
-    except hou.OperationFailed:
-        filecache = geo.createNode("filecache::2.0", "file_cache1")
+    filecache = _create_filecache(geo)
     filecache.setInput(0, vellum_solver, 0)
     all_nodes.append(filecache.path())
 
@@ -858,11 +913,8 @@ def _setup_vellum_sim(
     except Exception:
         pass
 
-    # -- Step 6: Layout
-    print("[workflow] Laying out nodes")
     layout_if_enabled(geo)
     _focus_network_editor(filecache)
-
     print(f"[workflow] Vellum simulation '{name}' ({sim_type}) setup complete")
 
     return {
@@ -870,8 +922,12 @@ def _setup_vellum_sim(
         "geo_path": geo.path(),
         "solver_path": vellum_solver.path(),
         "configure_path": vellum_configure.path(),
+        "constraints_path": last.path(),
+        "objmerge_path": objmerge.path(),
         "cache_path": filecache.path(),
         "sim_type": sim_type,
+        "ground_plane": ground,
+        "source_geo_found": source_found,
         "all_nodes": all_nodes,
     }
 

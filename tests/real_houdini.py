@@ -356,12 +356,167 @@ class RealHoudini(unittest.TestCase):
         self.assertGreaterEqual(count, 20)
         self.assertEqual(missing, [])
 
+    def test_a_hand_wired_pyro_solver_is_pointed_at_the_presets(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "byhand"}))
+        for dry_run in (True, False):
+            built = data(houdini.execute("graph.build_network", {
+                "parent_path": "/obj/byhand", "dry_run": dry_run, "nodes": [
+                    {"type": "pyroburstsource", "name": "burst"},
+                    {"type": "pyrosolver", "name": "solver"}]}))
+            self.assertTrue(built["valid"])
+            self.assertIn("setup_pyro_sim", built.get("hint", ""))
+        plain = data(houdini.execute("graph.build_network", {
+            "parent_path": "/obj/byhand", "nodes": [{"type": "box", "name": "box1"}]}))
+        self.assertNotIn("hint", plain)
+
     def test_an_unknown_pyro_preset_builds_nothing(self):
         reply = houdini.execute("workflow.setup_pyro_sim", {
             "preset": "supernova", "name": "nova"})
         self.assertNotEqual(reply.get("status"), "success")
         self.assertIn("groundexplosion", str(reply))
         self.assertIsNone(value("import hou", "hou.node('/obj/nova')"))
+
+    # Every setup_*_sim tool must build a network that really simulates: a
+    # setup that cooks without errors and does not move is the failure these
+    # tests are for.
+
+    SOURCES = {
+        "sphere": "s = g.createNode('sphere')\ns.parm('type').set('poly')\n"
+                  "s.parm('ty').set(3)\ns.parm('freq').set(4)",
+        "grid": "s = g.createNode('grid')\ns.parm('ty').set(2)\n"
+                "s.parmTuple('size').set((2, 2))\ns.parm('rows').set(20)\n"
+                "s.parm('cols').set(20)",
+        "line": "s = g.createNode('line')\ns.parm('originy').set(2)\n"
+                "s.parmTuple('dir').set((1, 0, 0))\ns.parm('points').set(20)",
+    }
+
+    def _source(self, kind: str = "sphere") -> tuple[str, str]:
+        """A small source above the ground: its object and SOP paths."""
+        value("import hou\ng = hou.node('/obj').createNode('geo', 'src')\n"
+              + self.SOURCES[kind]
+              + "\ns.setDisplayFlag(True)\ns.setRenderFlag(True)", "1")
+        return "/obj/src", "/obj/src/" + kind + "1"
+
+    def _simulate(self, node_path: str, frames: int) -> dict:
+        """Step the simulation frame by frame and measure the first and the
+        last frame: loose and mesh points (not the one point each volume
+        carries), their heights, the pieces, and each volume's peak value
+        and height."""
+        return houdini.value(
+            "import hou\n"
+            "node = hou.node(" + repr(node_path) + ")\n"
+            "def measure(geo):\n"
+            "    volumes, skip = {}, set()\n"
+            "    for prim in geo.prims():\n"
+            "        if prim.type() in (hou.primType.Volume, hou.primType.VDB):\n"
+            "            skip.update(v.point().number() for v in prim.vertices())\n"
+            "        if prim.type() == hou.primType.Volume:\n"
+            "            box = prim.boundingBox()\n"
+            "            volumes[prim.attribValue('name')] = {\n"
+            "                'peak': max(prim.allVoxels()),\n"
+            "                'height': box.sizevec()[1], 'top': box.maxvec()[1]}\n"
+            "    flat = geo.pointFloatAttribValues('P')\n"
+            "    ys = [flat[i * 3 + 1] for i in range(len(flat) // 3) if i not in skip]\n"
+            "    pieces = 0\n"
+            "    if geo.findPrimAttrib('name') is not None and not volumes:\n"
+            "        pieces = len(set(geo.primStringAttribValues('name')))\n"
+            "    return {'points': len(ys), 'pieces': pieces, 'volumes': volumes,\n"
+            "            'mean': sum(ys) / len(ys) if ys else None,\n"
+            "            'lowest': min(ys) if ys else None,\n"
+            "            'height': max(ys) - min(ys) if ys else None}\n"
+            "out = {}\n"
+            "for frame in range(1, " + str(frames) + " + 1):\n"
+            "    hou.setFrame(frame)\n"
+            "    geo = node.geometry()\n"
+            "    if frame == 1:\n"
+            "        out['first'] = measure(geo)\n"
+            "out['last'] = measure(geo)\n"
+            "out['errors'] = [[c.path(), str(c.errors())[:200]]\n"
+            "                 for c in node.parent().children() if c.errors()]",
+            "out", timeout=400)
+
+    def test_the_rbd_setup_breaks_falls_and_lands(self):
+        source, _ = self._source("sphere")
+        built = data(houdini.execute("workflow.setup_rbd_sim", {
+            "geo_path": source, "name": "rbd"}))
+        sim = self._simulate(built["cache_path"], 24)
+        self.assertEqual(sim["errors"], [])
+        self.assertGreater(sim["first"]["pieces"], 1, "the source was not fractured")
+        self.assertLess(sim["last"]["mean"], sim["first"]["mean"] - 0.5,
+                        "the pieces did not fall")
+        self.assertGreater(sim["last"]["lowest"], -0.05,
+                           "the pieces fell through the ground")
+
+    def test_the_flip_setup_pours_fluid_that_the_tank_holds(self):
+        _, sop = self._source("sphere")
+        built = data(houdini.execute("workflow.setup_flip_sim", {
+            "source_geo": sop, "particle_sep": 0.1, "name": "flip"}))
+        self.assertTrue(built["source_geo_found"])
+        sim = self._simulate(built["cache_path"], 24)
+        self.assertEqual(sim["errors"], [])
+        self.assertGreater(sim["first"]["points"], 500, "no fluid was emitted")
+        self.assertGreater(sim["last"]["points"], sim["first"]["points"],
+                           "the source stopped emitting")
+        self.assertLess(sim["last"]["lowest"], sim["first"]["lowest"] - 1.0,
+                        "the fluid did not fall")
+        self.assertGreater(sim["last"]["lowest"], -0.2,
+                           "the fluid fell through the floor of the tank")
+        self.assertIn("surface", sim["last"]["volumes"])
+
+    def test_every_vellum_setup_falls_and_lands(self):
+        cases = (("cloth", "grid", {"bend", "distance"}),
+                 ("hair", "line", {"bendtwist", "stretchshear"}),
+                 ("softbody", "sphere", {"bend", "distance"}),
+                 ("grain", "sphere", set()))
+        for kind, shape, wanted in cases:
+            with self.subTest(sim_type=kind):
+                self.setUp()
+                source, sop = self._source(shape)
+                built = data(houdini.execute("workflow.setup_vellum_sim", {
+                    "geo_path": source, "sim_type": kind, "name": "vel"}))
+                self.assertTrue(built["ground_plane"])
+                sim = self._simulate(built["cache_path"], 24)
+                self.assertEqual(sim["errors"], [])
+                self.assertLess(sim["last"]["mean"], sim["first"]["mean"] - 0.5,
+                                kind + " did not fall")
+                self.assertGreater(sim["last"]["lowest"], -0.05,
+                                   kind + " fell through the ground")
+                types, source_points = value(
+                    "import hou\n"
+                    "cons = hou.node(" + repr(built["solver_path"]) + ").geometry(1)\n"
+                    "types = sorted(set(cons.primStringAttribValues('type')))"
+                    " if cons.findPrimAttrib('type') else []\n"
+                    "count = len(hou.node(" + repr(sop) + ").geometry().points())",
+                    "[types, count]")
+                self.assertTrue(wanted <= set(types), f"{kind}: constraints {types}")
+                if kind == "softbody":
+                    self.assertGreater(sim["last"]["height"], 1.0,
+                                       "the soft body collapsed flat")
+                if kind == "grain":
+                    self.assertGreater(sim["first"]["points"], source_points,
+                                       "the shape was not filled with grains")
+
+    def test_an_unknown_vellum_type_builds_nothing(self):
+        source, _ = self._source("grid")
+        reply = houdini.execute("workflow.setup_vellum_sim", {
+            "geo_path": source, "sim_type": "jelly", "name": "vel"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIsNone(value("import hou", "hou.node('/obj/vel')"))
+
+    def test_the_plain_pyro_setup_makes_smoke_that_rises(self):
+        _, sop = self._source("sphere")
+        built = data(houdini.execute("workflow.setup_pyro_sim", {
+            "source_geo": sop, "name": "smoke"}))
+        self.assertEqual(built["approach"], "sop")
+        self.assertEqual(built["display_node"], built["look_path"])
+        sim = self._simulate(built["cache_path"], 12)
+        self.assertEqual(sim["errors"], [])
+        first, last = sim["first"]["volumes"], sim["last"]["volumes"]
+        self.assertGreater(last["density"]["peak"], 0.1, "the source emits no smoke")
+        self.assertGreater(last["density"]["top"], first["density"]["top"] + 1.0,
+                           "the smoke did not rise")
+        self.assertGreater(last["vel.y"]["peak"], 1.0, "nothing is moving")
 
     def test_revert_removes_what_a_build_made(self):
         value("from houdini_copilot import checkpoint\n"
