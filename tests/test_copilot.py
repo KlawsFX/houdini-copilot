@@ -223,6 +223,32 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("no playbook", unknown)
         self.assertIn("- pyro:", unknown)
 
+    def test_the_pyro_presets_are_the_same_everywhere_they_are_named(self):
+        import ast
+        import re
+        from houdini_copilot import playbooks
+        handlers = (ROOT / "houdini/scripts/python/houdini_copilot_bridge"
+                    / "handlers/workflow_handlers.py").read_text(encoding="utf-8")
+        presets = None
+        for node in ast.parse(handlers).body:
+            if isinstance(node, ast.Assign) and node.targets[0].id == "PYRO_PRESETS":
+                presets = set(ast.literal_eval(node.value))
+        self.assertTrue(presets)
+        tool = (ROOT / "tools/mcp/houdini_copilot_mcp/tools/workflows.py"
+                ).read_text(encoding="utf-8")
+        doc = tool[tool.index("async def setup_pyro_sim"):tool.index("Args:")]
+        listed = doc[doc.index("Presets:"):doc.index("Without a preset")]
+        self.assertEqual(set(re.findall(r"[a-z]+", listed)) - {"resets"}, presets)
+        book = playbooks.get("pyro")
+        named = set(re.findall(r"`([a-z]+)`", book[:book.index("## Shape a preset")]))
+        self.assertEqual(named - {"preset", "pyrobakevolume"}, presets)
+
+    def test_the_knowledge_tools_are_named_with_their_own_server(self):
+        prompt = runner.system_prompt()
+        intro = prompt[:prompt.index("## References")]
+        self.assertIn("mcp__library__", intro)
+        self.assertNotIn("mcp__houdini__search_shared_recipes`;", intro)
+
     def test_the_assistant_is_always_offered_the_playbooks(self):
         self.assertIn("mcp__library__houdini_playbook", runner.knowledge_tools())
         prompt = runner.system_prompt()

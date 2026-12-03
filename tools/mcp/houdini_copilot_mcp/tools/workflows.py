@@ -26,19 +26,33 @@ async def setup_pyro_sim(
     res_scale: float = 1.0,
     substeps: int = 1,
     name: str = "pyro_sim",
+    preset: str = "",
 ) -> dict:
-    """Build a Pyro smoke/fire simulation network from source geometry.
+    """Build a Pyro smoke/fire simulation network in one call.
 
-    Preferred over manual DOP wiring — builds the entire pyro network in one call.
-    For custom setups beyond what this provides, use create_node with DOP nodes
-    (pyrosolver, smokeobject, volumesource, etc.).
+    For explosions, fireballs, shockwaves, fires and smoke, pass `preset`: it
+    builds Houdini's own tuned setup (sources, solver, and a Pyro Bake Volume
+    that gives fire and smoke their colour) in a new geo, ready to simulate.
+    Pick the preset nearest the request or reference, then change parameters
+    on its nodes; do not hand-wire these effects from bare nodes. Presets:
+    groundexplosion, groundexplosiona, groundexplosionb, gpugroundexplosion,
+    aerialexplosion, aerialbarrage, aerialgroundbarrage, fireball,
+    fireballwithtrails, dustfireball, shockwavefireball, groundshockwave,
+    staggeredgroundshockwaves, synchronizedgroundshockwaves, muzzleflash,
+    bullethits, debrisdust, bonfire, candleflame, smokelessflame,
+    spreadingfire, stylizedfire, gputorch, thrusterexhaust, billowysmoke,
+    wispysmokea, wispysmokeb, dryice.
+
+    Without a preset, builds a plain pyrosource + pyrosolver chain that emits
+    smoke from `source_geo`.
 
     Args:
-        source_geo: Source SOP path.
+        source_geo: Source SOP path (ignored with a preset).
         container: Container type.
         res_scale: Resolution scale multiplier.
-        substeps: DOP substeps.
+        substeps: Solver substeps (ignored with a preset).
         name: Top-level geo node name.
+        preset: Stock setup to build, from the list above.
     """
     bridge = _get_bridge(ctx)
     return await bridge.execute(
@@ -49,6 +63,7 @@ async def setup_pyro_sim(
             "res_scale": res_scale,
             "substeps": substeps,
             "name": name,
+            "preset": preset,
         },
     )
 
