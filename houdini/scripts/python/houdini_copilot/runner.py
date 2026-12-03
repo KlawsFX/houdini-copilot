@@ -184,10 +184,13 @@ def read_notes() -> str:
     return text
 
 
-def system_prompt(notes: str = "", extra: str = "") -> str:
+def system_prompt(notes: str = "", extra: str = "", lean: bool = False) -> str:
     """`extra` is appended as is: sections the panel builds per user, such
-    as their own tools (mytools.prompt_section)."""
+    as their own tools (mytools.prompt_section). `lean`: the conversation
+    has the rare tools unlisted (policy.HIDDEN), so say how to reach them."""
     prompt = policy.SYSTEM_PROMPT
+    if lean:
+        prompt += policy.HIDDEN_PROMPT
     if find_library_command():
         topics = playbooks.index()
         if topics:
@@ -227,11 +230,13 @@ def build_args(
     stream_input: bool = False,
     extra: str = "",
     built: bool = False,
+    lean: bool = True,
 ) -> list[str]:
     """Arguments for one turn. The prompt itself is written to stdin: plain
     text, or one user_message() line when stream_input is set. `built`: this
-    conversation has had a Build turn (see policy.disallowed_tools)."""
-    allowed = policy.allowed_tools(mode) + knowledge_tools()
+    conversation has had a Build turn; `lean`: it began with the rare tools
+    unlisted (see policy.disallowed_tools for both)."""
+    allowed = policy.allowed_tools(mode, lean) + knowledge_tools()
     args = [
         "-p",
         "--output-format", "stream-json",
@@ -247,8 +252,9 @@ def build_args(
         "--tools", "",
         "--permission-mode", "dontAsk",
         "--allowedTools", ",".join(allowed),
-        "--disallowedTools", ",".join(policy.disallowed_tools(mode, built)),
-        "--system-prompt", system_prompt(notes, extra),
+        "--disallowedTools", ",".join(
+            policy.disallowed_tools(mode, built, lean)),
+        "--system-prompt", system_prompt(notes, extra, lean),
     ]
     if stream_input:
         args += ["--input-format", "stream-json"]

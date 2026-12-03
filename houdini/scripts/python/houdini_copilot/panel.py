@@ -310,6 +310,7 @@ class CopilotPanel(QtWidgets.QWidget):
         self.session_id = ""
         self.session_live = False
         self.session_built = False      # this conversation has had a Build turn
+        self.session_lean = True        # it began with the rare tools unlisted
         self._tools: dict[str, dict] = {}
         self._stream_item = None
         self._stderr = b""
@@ -1228,6 +1229,7 @@ class CopilotPanel(QtWidgets.QWidget):
             "id": self.chat_id, "session_id": self.session_id,
             "session_live": self.session_live, "mode": self.chat_mode,
             "session_built": self.session_built,
+            "session_lean": self.session_lean,
             "engine": self.engine.id,
             "hip": self._hip_name(), "items": self.items,
         })
@@ -1242,6 +1244,9 @@ class CopilotPanel(QtWidgets.QWidget):
             # Another AI cannot continue a conversation it never had.
             and record.get("engine", providers.DEFAULT) == self.engine.id)
         self.session_built = bool(record.get("session_built"))
+        # A chat saved before the rare tools were hidden had them listed,
+        # and keeps them (policy.disallowed_tools).
+        self.session_lean = bool(record.get("session_lean"))
         self._revertible = []
         self._reverted_note = False
         self._revert_seq = max(
@@ -1774,12 +1779,13 @@ class CopilotPanel(QtWidgets.QWidget):
         if not self.session_live:
             self.session_id = str(uuid.uuid4())
             self.session_built = False
+            self.session_lean = True
         env = {}
         if engine.is_claude:
             args = turn["command"][1:] + runner.build_args(
                 turn["tools_mode"], turn["config"], self.session_id, self.session_live,
                 turn["model"], turn["notes"], turn["stream"],
-                turn["own_tools"], self.session_built)
+                turn["own_tools"], self.session_built, self.session_lean)
             if turn["tools_mode"] == policy.BUILD:
                 self.session_built = True
             if turn["stream"]:
