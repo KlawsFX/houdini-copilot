@@ -1,7 +1,7 @@
 ---
 title: Terrain (heightfields)
 when: Landscapes, mountains, erosion, masks, scattering over terrain, converting terrain to geometry.
-nodes: Sop/heightfield, Sop/heightfield_noise, Sop/heightfield_distort, Sop/heightfield_resample, Sop/heightfield_remap, Sop/heightfield_erode, Sop/heightfield_maskbyfeature, Sop/heightfield_copylayer, Sop/heightfield_scatter, Sop/convertheightfield, Sop/heightfield_output
+nodes: Sop/heightfield, Sop/heightfield_noise, Sop/heightfield_distort, Sop/heightfield_resample, Sop/heightfield_remap, Sop/heightfield_erode, Sop/heightfield_maskbyfeature, Sop/heightfield_copylayer, Sop/heightfield_scatter, Sop/convertheightfield, Sop/heightfield_output, Sop/labs::tree_trunk_generator::1.1, Sop/labs::tree_branch_generator::1.2, Sop/labs::tree_leaf_generator::1.0, Sop/copytopoints, Sop/attribrandomize
 ---
 ## Workflow
 
@@ -25,18 +25,24 @@ A heightfield is a 2D grid stored as volume layers, not polygons. The base layer
 - Scatter Method (scattermethod): the default By Coverage can make hundreds of thousands of points. Use Total Point Count (totalpointcount) for drafts.
 - On `convertheightfield`: Convert to (conversion), Density (lod), and Bake Point Colors (bakecd) for `Cd`.
 
+## A realistic landscape
+
+- Scale first, in metres: a hillside is 200 to 2000 m across with relief of 50 to 500 m. Trees are 5 to 30 m, so a 10 m patch holds a few trees, not a mountain.
+- Trees: `labs::tree_trunk_generator` (Length (trunk_length) defaults to 10), two `labs::tree_branch_generator`, then `labs::tree_leaf_generator`. Wire both outputs of each node, mesh to input 1 and curves to input 2. The prim attribute `tag` holds the generating node's name: use it to give bark and leaves their own colour or material. One tree has over 100k primitives, so build two to four variants with different Randomize (seed) and copytopoints them with Pack and Instance on.
+- Placement: masks from slope, height and flow (`heightfield_maskbyfeature`), then `heightfield_scatter` per mask. Thin trees out above a treeline and on steep slopes. Cluster them with a noise-driven density. Randomize `pscale` (0.7 to 1.3), rotation about up and a slight lean with `attribrandomize`.
+- Ground: colour the terrain from its layers before converting: rock on slopes, grass on flats, darker dirt in `flow` and `sediment`. Add boulders (noise-displaced spheres) on slopes and clumps of curved grass blades near the camera only.
+- Light it with a sun and a sky, then capture with `look` on from eye level. Repetition, flat colour and wrong scale are what make it read as computer-made.
+
 ## Check the result
 
 - List volume primitives by `name`: `height` and `mask`, plus the erosion layers after erosion.
-- Read the output bounding box. Width should match Size (size), and height should be plausible for the amplitude.
+- Read the output bounding box: width should match Size (size), height should fit the amplitude.
 - After scatter, count points and check `pscale`, `orient` and `N`.
 - After conversion, check the polygon count (a 100 by 100 grid gives 9801) and the point attributes `height`, `mask`, `uv`.
-- Read errors and warnings after each cook.
 
 ## Avoid
 
 - Erosion on a smooth field. It needs features.
 - Resampling up before the large shapes are right.
 - Converting a huge heightfield to dense polygons while drafting.
-- Writing attributes to scatter points while terrain points are still in the stream.
 - Expecting overhangs. A heightfield cannot hold them. Scatter geometry or convert to VDB.
