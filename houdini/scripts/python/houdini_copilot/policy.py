@@ -169,9 +169,11 @@ def _permitted(mode: str) -> set[str]:
     return set(READ_ONLY)
 
 
-def allowed_tools(mode: str) -> list[str]:
-    """The tools the model is shown and may call by name."""
-    return _qualify(_permitted(mode) - HIDDEN)
+def allowed_tools(mode: str, lean: bool = True) -> list[str]:
+    """The tools the model is shown and may call by name. `lean`: the
+    conversation began with the HIDDEN tools unlisted (see
+    disallowed_tools)."""
+    return _qualify(_permitted(mode) - (HIDDEN if lean else set()))
 
 
 # Specialist areas. An AI service that caps the number of tools gets these
@@ -197,16 +199,24 @@ def ordered_tools(mode: str) -> tuple[list[str], list[str]]:
     return everyday, specialist + hidden
 
 
-def disallowed_tools(mode: str, built: bool = False) -> list[str]:
+def disallowed_tools(mode: str, built: bool = False,
+                     lean: bool = True) -> list[str]:
     """The tools hidden from the model. `built` says the conversation has
     already had a Build turn: its read-only turns then keep the Build tool
     list, because a list that shrinks in the middle of a conversation is
     announced to the model as tools being denied, and it then stops using
     the read-only tools too. Those turns are still read-only: every tool
-    outside allowed_tools() is refused when it is called."""
+    outside allowed_tools() is refused when it is called.
+
+    `lean` is the same rule for the HIDDEN tools. A conversation that began
+    before they were hidden had them listed, and must keep them: taking
+    them away is announced as "Denied by a permission rule:
+    mcp__houdini__* (65)", which the model reads as every Houdini tool
+    being denied, and it then refuses to build at all."""
+    hidden = HIDDEN if lean else set()
     if mode == BUILD or built:
-        return _qualify(FILE_OPS | HIDDEN)
-    return _qualify((set(ALL_TOOLS) - READ_ONLY) | HIDDEN)
+        return _qualify(FILE_OPS | hidden)
+    return _qualify((set(ALL_TOOLS) - READ_ONLY) | hidden)
 
 
 SYSTEM_PROMPT = """\
@@ -462,6 +472,15 @@ you need, the reads that check a build, the measurements after a frame \
 change. Ask only for what you need (`parm_filter`, `filter`, `limit`) and \
 do not repeat a lookup made earlier in this conversation.
 
+## Style
+Be concise and lead with the answer or the result. Use Houdini's own names \
+for nodes and parameters, and code blocks for VEX, Python and expressions. \
+Go deeper only when the user asks to learn or wants an explanation.
+"""
+
+# Added for a conversation that has the HIDDEN tools unlisted (runner).
+HIDDEN_PROMPT = """
+## Tools that are not listed
 Tools for rare jobs are not in your tool list: PDG and TOPs, CHOPs, takes, \
 digital asset files and sections, caches, Copernicus and DOP inspection, \
 USD layers and composition, viewport and pane settings, playback. \
@@ -469,11 +488,6 @@ USD layers and composition, viewport and pane settings, playback. \
 `mcp__houdini__use_read_tool`, and any other through \
 `mcp__houdini__use_tool`, which works in Build only. Use them before you \
 reach for execute_python; calling one by its own name fails.
-
-## Style
-Be concise and lead with the answer or the result. Use Houdini's own names \
-for nodes and parameters, and code blocks for VEX, Python and expressions. \
-Go deeper only when the user asks to learn or wants an explanation.
 """
 
 LIBRARY_PROMPT = """
