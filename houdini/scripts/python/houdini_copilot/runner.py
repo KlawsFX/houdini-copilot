@@ -392,11 +392,19 @@ class StreamParser:
                     prefix = f"mcp__{server}__"
                     if name.startswith(prefix):
                         name = name[len(prefix):]
+                given = block.get("input") or {}
+                # A hidden tool run through use_tool is shown, logged and
+                # checked as the tool it is.
+                if name in (policy.USE_TOOL, policy.USE_READ_TOOL) \
+                        and isinstance(given.get("name"), str) and given["name"]:
+                    name = given["name"].split("__")[-1]
+                    inner = given.get("arguments")
+                    given = inner if isinstance(inner, dict) else {}
                 events.append({
                     "kind": "tool_start",
                     "id": block.get("id", ""),
                     "name": name,
-                    "input": block.get("input") or {},
+                    "input": given,
                 })
         return events
 

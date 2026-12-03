@@ -7,6 +7,7 @@ node parameters, expressions, channel references, and spare parameters.
 from __future__ import annotations
 
 # Built-in
+import contextlib
 from difflib import get_close_matches
 from typing import Any
 
@@ -72,51 +73,66 @@ def _serialize_value(value: Any) -> Any:
     return value
 
 
-def _template_to_dict(pt: hou.ParmTemplate) -> dict[str, Any]:
-    """Convert a ParmTemplate to a JSON-serialisable dictionary."""
+_MENU_CAP = 30      # menu entries listed for one parameter
+_BRIEF_ABOVE = 40   # an unfiltered list longer than this is given in brief
+
+
+def _template_to_dict(pt: hou.ParmTemplate, brief: bool = False) -> dict[str, Any]:
+    """Convert a ParmTemplate to a JSON-serialisable dictionary.
+
+    Only what differs from the usual is written (one component, not hidden,
+    soft range limits), because the model pays for every key it reads.
+    `brief` leaves out ranges and menus.
+    """
     info: dict[str, Any] = {
         "name": pt.name(),
         "label": pt.label(),
         "type": _parm_type_name(pt),
-        "num_components": pt.numComponents(),
-        "is_hidden": pt.isHidden(),
     }
+    components = pt.numComponents()
+    if components != 1:
+        info["num_components"] = components
+    if pt.isHidden():
+        info["is_hidden"] = True
 
     # Default value
     try:
-        info["default_value"] = list(pt.defaultValue())
+        default = list(pt.defaultValue())
+        info["default"] = default[0] if len(default) == 1 else default
     except Exception:
-        try:
-            info["default_value"] = pt.defaultValue()
-        except Exception:
-            info["default_value"] = None
+        with contextlib.suppress(Exception):
+            info["default"] = pt.defaultValue()
+    if brief:
+        return info
 
     # Range
     try:
         info["min"] = pt.minValue()
         info["max"] = pt.maxValue()
-        info["min_is_strict"] = pt.minIsStrict()
-        info["max_is_strict"] = pt.maxIsStrict()
+        if pt.minIsStrict():
+            info["min_is_strict"] = True
+        if pt.maxIsStrict():
+            info["max_is_strict"] = True
     except Exception:
         pass
 
-    # Menu items — capped at 50 to avoid enormous enum lists
+    # Menu: the value to set, and its label where that says more
     try:
         items = pt.menuItems()
         labels = pt.menuLabels()
         if items:
-            info["menu_items"] = list(items)[:50]
-            info["menu_labels"] = list(labels)[:50]
-            if len(items) > 50:
-                info["menu_items_truncated"] = True
+            info["menu"] = {
+                item: label for item, label
+                in list(zip(items, labels))[:_MENU_CAP]}
+            if len(items) > _MENU_CAP:
+                info["menu_truncated"] = len(items)
     except Exception:
         pass
 
     # Naming scheme (for multi-component parms)
-    try:
-        info["naming_scheme"] = pt.namingScheme().name()
-    except Exception:
-        pass
+    if components != 1:
+        with contextlib.suppress(Exception):
+            info["naming_scheme"] = pt.namingScheme().name()
 
     # Conditionals and tags omitted — internal Houdini UI metadata,
     # not useful for LLM-driven parameter setting.
@@ -278,29 +294,38 @@ def _get_parameter_schema(
 
     # All parameters — hidden params skipped to keep the response compact.
     ptg = node.parmTemplateGroup()
-    parm_infos: list[dict[str, Any]] = []
+    templates: list[hou.ParmTemplate] = []
 
     def _walk(entries: tuple) -> None:
         for entry in entries:
             if isinstance(entry, hou.FolderParmTemplate):
                 _walk(entry.parmTemplates())
-            elif not entry.isHidden():
-                parm_infos.append(_template_to_dict(entry))
+            elif not entry.isHidden() and entry.type() not in (
+                    hou.parmTemplateType.Separator, hou.parmTemplateType.Label):
+                templates.append(entry)
 
     _walk(ptg.parmTemplates())
 
     if filter:
         f = filter.lower()
-        parm_infos = [
-            p for p in parm_infos
-            if f in p["name"].lower() or f in p["label"].lower()
+        templates = [
+            t for t in templates
+            if f in t.name().lower() or f in t.label().lower()
         ]
 
-    return {
+    # A node with a long parameter list is given in brief: ranges and menus
+    # of two hundred parameters are thousands of tokens nobody reads.
+    brief = len(templates) > _BRIEF_ABOVE
+    result = {
         "node_path": node_path,
-        "parameter_count": len(parm_infos),
-        "parameters": parm_infos,
+        "parameter_count": len(templates),
+        "parameters": [_template_to_dict(t, brief) for t in templates],
     }
+    if brief:
+        result["note"] = (
+            "Brief list (name, label, type, default). Pass `filter` or "
+            "`parm_name` for the range and menu of the ones you need.")
+    return result
 
 
 register_handler("parameters.get_parameter_schema", _get_parameter_schema)

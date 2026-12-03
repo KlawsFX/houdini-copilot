@@ -71,7 +71,59 @@ READ_ONLY = frozenset({
     # viewport (captures only; nothing in the scene changes)
     "list_panes", "get_viewport_info", "capture_screenshot",
     "capture_network_editor", "log_status",
+    # the tools that are not listed (HIDDEN): finding them and reading with them
+    "more_tools", "use_read_tool",
 })
+
+# Tools for rare jobs. The model is sent every listed tool's definition on
+# every call, about 200 tokens each, so these are not listed: the model finds
+# them with `more_tools` and calls them through `use_read_tool` (the ones in
+# READ_ONLY) or `use_tool` (any of them). The read-only guarantee holds:
+# `use_tool` is not read-only, so Ask and Teach cannot call it, and
+# `use_read_tool` runs nothing outside READ_ONLY. Neither runs a tool that is
+# not in this set, so the file operations stay out of reach.
+HIDDEN = frozenset({
+    # PDG / TOPs
+    "get_top_network_info", "cook_top_node", "cancel_top_cook",
+    "pause_top_cook", "dirty_work_items", "get_work_item_states",
+    "get_work_item_info", "get_pdg_graph", "generate_static_items",
+    "get_top_scheduler_info",
+    # CHOPs
+    "get_chop_data", "create_chop_node", "list_chop_channels",
+    "export_chop_to_parm",
+    # takes
+    "list_takes", "get_current_take", "set_current_take", "create_take",
+    # digital assets, except create_hda (the Save as HDA request)
+    "list_installed_hdas", "get_hda_info", "install_hda", "uninstall_hda",
+    "reload_hda", "update_hda", "get_hda_sections",
+    "get_hda_section_content", "set_hda_section_content",
+    # caches
+    "list_caches", "get_cache_status", "clear_cache", "write_cache",
+    # Copernicus inspection (create_cop_node and build_network stay listed)
+    "get_cop_info", "get_cop_geometry", "get_cop_layer", "set_cop_flags",
+    "list_cop_node_types", "get_cop_vdb",
+    # DOP network inspection (simulations are built at SOP level)
+    "list_dop_objects", "get_dop_object", "get_dop_field",
+    "get_dop_relationships",
+    # USD layers and composition
+    "get_usd_layers", "get_usd_prim_stats", "get_last_modified_prims",
+    "get_usd_composition", "get_usd_variants", "inspect_usd_layer",
+    # viewport and pane settings
+    "list_panes", "get_viewport_info", "set_viewport_camera",
+    "set_viewport_display", "set_viewport_renderer", "frame_selection",
+    "set_current_network", "log_status",
+    # keyframe reads and playback
+    "delete_keyframe", "get_keyframes", "set_playback_range",
+    "playbar_control",
+    # node cosmetics and odds and ends
+    "set_node_color", "set_node_position", "reorder_inputs",
+    "compare_snapshots", "get_env_variable", "render_quad_view",
+})
+
+MORE_TOOLS = "more_tools"
+USE_READ_TOOL = "use_read_tool"
+USE_TOOL = "use_tool"
+PROXIES = frozenset({MORE_TOOLS, USE_READ_TOOL, USE_TOOL})
 
 # The .hip file belongs to the user: the assistant never opens, replaces or
 # saves it, in any mode.
@@ -110,10 +162,16 @@ def _qualify(names) -> list[str]:
     return [f"mcp__{SERVER}__{name}" for name in sorted(names)]
 
 
-def allowed_tools(mode: str) -> list[str]:
+def _permitted(mode: str) -> set[str]:
+    """Every tool the mode may run, listed or not."""
     if mode == BUILD:
-        return _qualify(set(ALL_TOOLS) - FILE_OPS)
-    return _qualify(READ_ONLY)
+        return set(ALL_TOOLS) - FILE_OPS
+    return set(READ_ONLY)
+
+
+def allowed_tools(mode: str) -> list[str]:
+    """The tools the model is shown and may call by name."""
+    return _qualify(_permitted(mode) - HIDDEN)
 
 
 # Specialist areas. An AI service that caps the number of tools gets these
@@ -126,13 +184,17 @@ _SPECIALIST = (
 
 
 def ordered_tools(mode: str) -> tuple[list[str], list[str]]:
-    """The allowed tools as (everyday, specialist)."""
-    everyday, specialist = [], []
-    for name in allowed_tools(mode):
+    """Every tool the mode may run, as (everyday, specialist), for
+    tools/agent. It shows the model the first hundred and reaches the rest
+    through its own more_tools / use_tool pair, so it gets the HIDDEN tools
+    too, last, and not the server's pair."""
+    everyday, specialist, hidden = [], [], []
+    for name in _qualify(_permitted(mode) - PROXIES):
         short = name.split("__")[-1]
-        (specialist if any(k in short for k in _SPECIALIST)
+        (hidden if short in HIDDEN
+         else specialist if any(k in short for k in _SPECIALIST)
          else everyday).append(name)
-    return everyday, specialist
+    return everyday, specialist + hidden
 
 
 def disallowed_tools(mode: str, built: bool = False) -> list[str]:
@@ -143,8 +205,8 @@ def disallowed_tools(mode: str, built: bool = False) -> list[str]:
     the read-only tools too. Those turns are still read-only: every tool
     outside allowed_tools() is refused when it is called."""
     if mode == BUILD or built:
-        return _qualify(FILE_OPS)
-    return _qualify(set(ALL_TOOLS) - READ_ONLY)
+        return _qualify(FILE_OPS | HIDDEN)
+    return _qualify((set(ALL_TOOLS) - READ_ONLY) | HIDDEN)
 
 
 SYSTEM_PROMPT = """\
@@ -392,6 +454,21 @@ you read in one or two lines.
 with a viewport capture or a small draft render (low samples, small \
 resolution). Do not render to disk unless the user asks.
 - Compare with the reference as described under References.
+
+## Few tool calls
+Every tool call sends the whole conversation again, so use few. Send calls \
+that do not depend on each other together in one reply: all the node cards \
+you need, the reads that check a build, the measurements after a frame \
+change. Ask only for what you need (`parm_filter`, `filter`, `limit`) and \
+do not repeat a lookup made earlier in this conversation.
+
+Tools for rare jobs are not in your tool list: PDG and TOPs, CHOPs, takes, \
+digital asset files and sections, caches, Copernicus and DOP inspection, \
+USD layers and composition, viewport and pane settings, playback. \
+`mcp__houdini__more_tools` lists them. Call one that only reads through \
+`mcp__houdini__use_read_tool`, and any other through \
+`mcp__houdini__use_tool`, which works in Build only. Use them before you \
+reach for execute_python; calling one by its own name fails.
 
 ## Style
 Be concise and lead with the answer or the result. Use Houdini's own names \
