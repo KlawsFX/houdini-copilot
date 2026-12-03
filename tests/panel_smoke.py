@@ -598,6 +598,18 @@ if have_ffmpeg:
     assert sum(b["type"] == "image" for b in clip.blocks) == 8
 shot("10b_link_references")
 
+# A reference that failed to load stops the send: the text stays, nothing goes.
+panel.input.setPlainText("Build it like the reference")
+panel.send()
+assert panel.proc is None and "could not be read" in panel.status_label.text()
+assert panel.input.toPlainText() == "Build it like the reference"
+panel.input.clear()
+
+# An image this Qt cannot decode (Houdini's has no WebP) still goes, as it is.
+fake_webp = b"RIFF\x10\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+blocks, _size = attach.image_blocks(fake_webp, "Reference image: x.webp")
+assert blocks[1]["source"]["media_type"] == "image/webp", blocks[1]
+
 # A link typed into the message is fetched first, then the message sends itself.
 panel.new_chat()
 os.environ["FAKE_CLAUDE_SCRIPT"] = "build"
