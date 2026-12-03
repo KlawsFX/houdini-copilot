@@ -383,8 +383,15 @@ assert second["prompt"].startswith("[context]\nmode: ASK")
 assert first["prompt"].rstrip().endswith("height controls.")
 allowed_ask = second["argv"][second["argv"].index("--allowedTools") + 1].split(",")
 denied_ask = second["argv"][second["argv"].index("--disallowedTools") + 1].split(",")
-assert "mcp__houdini__create_node" in denied_ask
+# This Ask turn follows a Build turn, so it keeps the Build tool list (a list
+# that shrinks reads to the model as a ban) and may call only the readers.
+assert "mcp__houdini__create_node" not in denied_ask
 assert "mcp__houdini__create_node" not in allowed_ask
+assert "mcp__houdini__save_scene" in denied_ask
+# A new chat has the rare tools unlisted from its first turn to its last.
+for call in (first, second):
+    denied = call["argv"][call["argv"].index("--disallowedTools") + 1].split(",")
+    assert "mcp__houdini__cook_top_node" in denied
 assert first["argv"][first["argv"].index("--tools") + 1] == ""
 assert calls[2]["argv"][calls[2]["argv"].index("--session-id") + 1] != sid
 
@@ -521,6 +528,12 @@ assert any("Match this colour." in l for l in labels), labels
 second = panel_module.create()          # as if Houdini had been restarted
 assert second.chat_id == saved_id and second.session_live
 assert [i["kind"] for i in second.items] == saved_items
+assert second.session_lean      # it began with the rare tools unlisted
+# A chat saved before the rare tools were hidden had them listed and keeps
+# them: taking tools away mid-conversation reads to the model as a ban.
+second._load_record({"id": saved_id, "items": [], "session_id": "older",
+                     "session_live": True, "engine": second.engine.id})
+assert second.session_live and not second.session_lean
 second.deleteLater()
 panel.open_chat(saved_id)
 assert panel.chat_id == saved_id and [i["kind"] for i in panel.items] == saved_items

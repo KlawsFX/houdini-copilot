@@ -11,20 +11,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "mcp"))
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
+# As the other test files: never this machine's own Copilot folder or library.
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())
+os.environ["HOUDINI_COPILOT_LIBRARY"] = str(
+    Path(tempfile.gettempdir()) / "copilot-no-library" / "library.db")
 
 from mcp.types import ImageContent, TextContent  # noqa: E402
 
 from houdini_copilot_mcp import tools as _tools_registered  # noqa: E402,F401
 from houdini_copilot_mcp import server  # noqa: E402
 from houdini_copilot_mcp.tools import more, result_with_image, takes  # noqa: E402
-from houdini_copilot import policy  # noqa: E402
+from houdini_copilot import policy, runner  # noqa: E402
 
 # How many tools the model is shown, the characters of their definitions and
 # of the instructions. Raise a budget only with a reason: every tool and every
@@ -259,7 +265,50 @@ class Hidden(unittest.TestCase):
 
     def test_the_prompt_names_the_way_to_them(self):
         for name in sorted(policy.PROXIES):
-            self.assertIn(f"`mcp__houdini__{name}`", policy.SYSTEM_PROMPT)
+            self.assertIn(f"`mcp__houdini__{name}`", policy.HIDDEN_PROMPT)
+        self.assertIn(policy.HIDDEN_PROMPT, runner.system_prompt(lean=True))
+        self.assertNotIn("more_tools", runner.system_prompt())
+
+    def test_a_chat_begun_before_they_were_hidden_keeps_them(self):
+        # Taking tools away mid-conversation is announced to the model as
+        # "Denied by a permission rule: mcp__houdini__* (65)". It read that
+        # as every Houdini tool being denied and refused to build.
+        hidden = {f"mcp__houdini__{name}" for name in policy.HIDDEN}
+        writes = {f"mcp__houdini__{name}"
+                  for name in policy.HIDDEN - policy.READ_ONLY}
+
+        def lists(mode, built, lean):
+            args = runner.build_args(mode, Path("m.json"), "sid", True,
+                                     built=built, lean=lean)
+            return (set(args[args.index("--allowedTools") + 1].split(",")),
+                    set(args[args.index("--disallowedTools") + 1].split(",")),
+                    args[args.index("--system-prompt") + 1])
+
+        allowed, denied, prompt = lists(policy.BUILD, True, False)
+        self.assertEqual(hidden & denied, set())
+        self.assertEqual(hidden - allowed, set())
+        self.assertNotIn(policy.HIDDEN_PROMPT, prompt)
+        # Still read-only in Ask: listed, but only the readers may be called.
+        allowed, denied, _prompt = lists(policy.ASK, True, False)
+        self.assertEqual(hidden & denied, set())
+        self.assertEqual(writes & allowed, set())
+        allowed, denied, _prompt = lists(policy.ASK, False, False)
+        self.assertEqual(hidden & denied, writes)
+        # A new chat never lists them, in its first turn or any later one.
+        for mode in policy.CHAT_MODES:
+            for built in (False, True):
+                allowed, denied, prompt = lists(mode, built, True)
+                self.assertEqual(hidden - denied, set())
+                self.assertEqual(hidden & allowed, set())
+                self.assertIn(policy.HIDDEN_PROMPT, prompt)
+
+    def test_other_ai_services_are_not_told_about_them(self):
+        job = json.loads(runner.agent_job(
+            policy.BUILD, Path("m.json"), "sid", False, "model", "http://x",
+            "", [{"type": "text", "text": "hi"}]))
+        self.assertNotIn("more_tools", job["system"])
+        self.assertEqual([n for n in job["allowed"]
+                          if n.split("__")[-1] in policy.PROXIES], [])
 
 
 if __name__ == "__main__":
