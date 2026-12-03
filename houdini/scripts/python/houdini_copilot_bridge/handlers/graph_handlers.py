@@ -84,15 +84,20 @@ def _apply_parm(node: hou.Node, name: str, value: Any) -> None:
 
 
 def _node_report(node: hou.Node) -> dict[str, Any]:
+    """Path and type of a node, and only what is wrong or unusual about it:
+    a healthy node costs the model one short line."""
     report: dict[str, Any] = {
-        "name": node.name(),
         "path": node.path(),
         "type": node.type().name(),
-        "errors": list(node.errors()),
-        "warnings": list(node.warnings()),
     }
+    errors, warnings = list(node.errors()), list(node.warnings())
+    if errors:
+        report["errors"] = errors
+    if warnings:
+        report["warnings"] = warnings
     with contextlib.suppress(Exception):
-        report["bypassed"] = node.isBypassed()
+        if node.isBypassed():
+            report["bypassed"] = True
     return report
 
 
@@ -360,7 +365,7 @@ def build_network(
         display.cook(force=False)
 
     reports = [_node_report(node) for node in created.values()]
-    error_nodes = [r["path"] for r in reports if r["errors"]]
+    error_nodes = [r["path"] for r in reports if r.get("errors")]
     result = {
         "valid": True,
         "created": reports,
@@ -395,14 +400,11 @@ def verify_network(parent_path: str, **_: Any) -> dict:
     reports = []
     for child in parent.children():
         report = _node_report(child)
-        report["display"] = (
-            child.isDisplayFlagSet()
-            if hasattr(child, "isDisplayFlagSet")
-            else None
-        )
+        if hasattr(child, "isDisplayFlagSet") and child.isDisplayFlagSet():
+            report["display"] = True
         reports.append(report)
 
-    error_nodes = [r["path"] for r in reports if r["errors"]]
+    error_nodes = [r["path"] for r in reports if r.get("errors")]
     return {
         "parent_path": parent_path,
         "node_count": len(reports),
@@ -467,6 +469,9 @@ def _help_text(node_type, category_name: str) -> str | None:
     return embedded or None
 
 
+_HELP_CAP = 2500   # characters of a node's help page that go into its card
+
+
 def get_node_card(
     node_type: str,
     context: str = "Sop",
@@ -497,11 +502,14 @@ def get_node_card(
             f"Close matches: {close}"
         )
 
-    parms: list[dict[str, Any]] = []
+    # One row per parameter instead of one object: the keys of eighty
+    # objects cost more tokens than the values they name.
+    parms: list[list[Any]] = []
     _PARM_CAP = 80
     truncated = False
+    no_value = (hou.parmTemplateType.Separator, hou.parmTemplateType.Label)
     for template in resolved.parmTemplateGroup().entriesWithoutFolders():
-        if template.isHidden():
+        if template.isHidden() or template.type() in no_value:
             continue
         name, label = template.name(), template.label()
         if parm_filter and parm_filter.lower() not in name.lower() \
@@ -510,39 +518,41 @@ def get_node_card(
         if len(parms) >= _PARM_CAP:
             truncated = True
             break
-        entry: dict[str, Any] = {
-            "name": name,
-            "label": label,
-            "type": template.type().name(),
-            "size": template.numComponents(),
-        }
+        row: list[Any] = [name, label, template.type().name()]
+        default: Any = None
         with contextlib.suppress(Exception):
-            entry["default"] = list(template.defaultValue())
-        try:
+            default = list(template.defaultValue())
+            if len(default) == 1:
+                default = default[0]
+        row.append(default)
+        with contextlib.suppress(Exception):
             items = template.menuItems()
             if items:
-                entry["menu"] = list(items)[:15]
-        except Exception:
-            pass
-        parms.append(entry)
+                row.append(list(items)[:15])
+        parms.append(row)
 
-    help_text = _help_text(resolved, context) if include_help else None
-    if help_text and len(help_text) > 5000:
-        help_text = help_text[:5000] + "\n[... help truncated]"
-
-    return {
+    card: dict[str, Any] = {
         "type": resolved.name(),
         "label": resolved.description(),
         "context": context,
         "min_inputs": resolved.minNumInputs(),
         "max_inputs": resolved.maxNumInputs(),
         "max_outputs": resolved.maxNumOutputs(),
-        "is_generator": resolved.minNumInputs() == 0,
-        "parm_count": len(parms),
-        "parms_truncated": truncated,
+        "parm_columns": ["name", "label", "type", "default", "menu"],
         "parms": parms,
-        "help": help_text,
     }
+    if truncated:
+        card["parms_truncated"] = (
+            f"Only the first {_PARM_CAP} parameters are listed. Pass "
+            "parm_filter to find the others.")
+
+    help_text = _help_text(resolved, context) if include_help else None
+    if help_text:
+        if len(help_text) > _HELP_CAP:
+            help_text = (help_text[:_HELP_CAP]
+                         + "\n[... cut short; get_help_page has the rest]")
+        card["help"] = help_text
+    return card
 
 
 ###### graph.find_expensive_nodes

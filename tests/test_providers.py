@@ -76,8 +76,15 @@ class ProviderSettingsTests(unittest.TestCase):
     def test_everyday_tools_fit_any_function_limit(self):
         everyday, specialist = policy.ordered_tools(policy.BUILD)
         self.assertLess(len(everyday), 100)
-        self.assertEqual(set(everyday + specialist),
-                         set(policy.allowed_tools(policy.BUILD)))
+        # Every tool Build may run, hidden ones too (the agent has its own
+        # way to the tools past the first hundred), but not the server's
+        # more_tools / use_tool, which would be a second way to the same.
+        self.assertEqual(
+            set(everyday + specialist),
+            {f"mcp__houdini__{name}" for name in
+             set(policy.ALL_TOOLS) - policy.FILE_OPS - policy.PROXIES})
+        hidden = [f"mcp__houdini__{name}" for name in sorted(policy.HIDDEN)]
+        self.assertEqual(specialist[-len(hidden):], hidden)
         for name in ("build_network", "verify_network", "set_parameter",
                      "create_wrangle", "search_help"):
             self.assertIn(f"mcp__houdini__{name}", everyday)
@@ -198,8 +205,12 @@ class AgentTests(unittest.TestCase):
     def test_ask_offers_read_only_tools_and_refuses_the_rest(self):
         _session, events = self.turn(policy.ASK, "fake-rogue")
         offered = {t["function"]["name"] for t in fake_openai.Handler.calls[0]["tools"]}
-        self.assertEqual(offered, set(policy.allowed_tools(policy.ASK))
+        everyday, specialist = policy.ordered_tools(policy.ASK)
+        self.assertEqual(offered, set(everyday + specialist)
                          | set(runner.knowledge_tools()))
+        self.assertEqual(
+            {name.split("__")[-1] for name in everyday + specialist},
+            policy.READ_ONLY - policy.PROXIES)
         end = next(e for e in events if e["kind"] == "tool_end")
         self.assertTrue(end["is_error"])
         self.assertIn("No such tool", end["text"])
