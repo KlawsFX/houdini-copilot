@@ -312,6 +312,57 @@ class RealHoudini(unittest.TestCase):
             words = len(book["body"].split())
             self.assertTrue(120 <= words <= 700, f"{book['slug']}: {words} words")
 
+    def test_a_pyro_preset_builds_a_setup_that_burns(self):
+        built = data(houdini.execute("workflow.setup_pyro_sim", {
+            "preset": "Ground Explosion", "name": "blast"}))
+        self.assertEqual(built["preset"], "groundexplosion")
+        self.assertEqual(built["geo_path"], "/obj/blast")
+        self.assertEqual(len(built["solvers"]), 1)
+        self.assertEqual(len(built["look_nodes"]), 1)
+        self.assertEqual(built["display_node"], built["look_nodes"][0])
+        self.assertTrue(built["source_nodes"])
+        solver = built["solvers"][0]["path"]
+        flame, density, names, mode = houdini.value(
+            "import hou\n"
+            "solver = hou.node(" + repr(solver) + ")\n"
+            "start = int(solver.evalParm('startframe'))\n"
+            "for frame in range(start, start + 10):\n"
+            "    hou.setFrame(frame)\n"
+            "    geo = solver.geometry()\n"
+            "peak = {}\n"
+            "for prim in geo.prims():\n"
+            "    name = prim.attribValue('name')\n"
+            "    if name in ('flame', 'density'):\n"
+            "        peak[name] = max(prim.allVoxels())\n"
+            "look = hou.node(" + repr(built["look_nodes"][0]) + ").geometry()\n"
+            "names = [p.attribValue('name') for p in look.prims()]",
+            "[peak.get('flame', 0), peak.get('density', 0), names,"
+            " hou.updateModeSetting() == hou.updateMode.AutoUpdate]",
+            timeout=300)
+        self.assertGreater(flame, 0.1, "the explosion has no fire")
+        self.assertGreater(density, 0.1, "the explosion has no smoke")
+        self.assertIn("scatter", names, "the look node adds no fire glow")
+        self.assertTrue(mode, "Houdini was left in Manual update mode")
+
+    def test_every_pyro_preset_exists_in_this_houdini(self):
+        count, missing = value(
+            "import hou, hrecipes\n"
+            "from houdini_copilot_bridge.handlers import workflow_handlers\n"
+            "have = ' '.join(hrecipes.recipeNames([hrecipes.RecipeCategory.tool])).split()\n"
+            "presets = workflow_handlers.PYRO_PRESETS\n"
+            "missing = [n for n in presets\n"
+            "           if 'sidefx::recipe::pyro::' + n not in have]",
+            "[len(presets), missing]")
+        self.assertGreaterEqual(count, 20)
+        self.assertEqual(missing, [])
+
+    def test_an_unknown_pyro_preset_builds_nothing(self):
+        reply = houdini.execute("workflow.setup_pyro_sim", {
+            "preset": "supernova", "name": "nova"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIn("groundexplosion", str(reply))
+        self.assertIsNone(value("import hou", "hou.node('/obj/nova')"))
+
     def test_revert_removes_what_a_build_made(self):
         value("from houdini_copilot import checkpoint\n"
               "hou.node('/obj').createNode('geo', 'mine')\n"
