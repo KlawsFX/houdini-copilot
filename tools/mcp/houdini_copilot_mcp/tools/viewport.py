@@ -146,6 +146,10 @@ async def set_viewport_direction(
 ) -> dict:
     """Set the viewport to a standard viewing direction.
 
+    Every direction except "perspective" is orthographic: no depth, and a
+    grid drawn over the picture. Capture a look or a comparison with a
+    reference in "perspective".
+
     Args:
         direction: "front", "back", "top", "bottom", "left", "right", or "perspective".
         pane_name: Pane tab name.

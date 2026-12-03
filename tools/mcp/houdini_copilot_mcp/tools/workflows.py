@@ -110,11 +110,14 @@ async def setup_flip_sim(
 ) -> dict:
     """Build a FLIP fluid simulation network from source geometry.
 
-    Preferred over manual DOP wiring — builds the entire FLIP network in one call.
-    Use FLIP Source SOP or Volume Source DOP for custom sourcing.
+    Builds the SOP-level chain in one call: flipcontainer sized around the
+    source, flipboundary emitting fluid from it every frame, flipsolver with
+    a ground plane, and an unwritten filecache. Preferred over wiring it by
+    hand. For a fixed blob instead of a pour, swap the flipboundary for a
+    flipsource.
 
     Args:
-        source_geo: Source SOP path.
+        source_geo: Source SOP path (a closed shape).
         domain: Domain type.
         particle_sep: Particle separation distance.
         name: Top-level geo node name.
@@ -141,8 +144,10 @@ async def setup_vellum_sim(
 ) -> dict:
     """Build a Vellum simulation network with configure node and solver.
 
-    Preferred over manual DOP wiring — builds the entire Vellum network in one call.
-    Use Vellum Drape SOP to let cloth settle before the main simulation.
+    Builds the SOP-level chain in one call: Vellum Constraints for the type
+    (cloth; hair, which needs curves; softbody as cloth plus struts; grain,
+    which fills the shape with grains), a Vellum Solver with a ground plane,
+    and an unwritten filecache. Preferred over wiring it by hand.
 
     Args:
         geo_path: Source geometry object path.

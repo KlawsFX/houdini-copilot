@@ -118,6 +118,23 @@ def _geometry_summary(node: hou.Node) -> dict[str, Any] | None:
 
 ###### graph.build_network
 
+PYRO_PRESET_HINT = (
+    "A Pyro Solver wired by hand from default nodes gives a poor draft. "
+    "For an explosion, fireball, shockwave, fire or smoke, setup_pyro_sim "
+    "with a `preset` builds Houdini's own tuned sources, solver and look in "
+    "one call. Use it instead of this network unless no preset is close, "
+    "even if you built it by hand earlier in this conversation."
+)
+
+
+def _preset_hint(category: Any, node_types: Any) -> str | None:
+    """Advice for a spec that hand-builds what a stock setup covers."""
+    if category.name() != "Sop":
+        return None
+    names = {node_type.name().split("::")[0] for node_type in node_types}
+    return PYRO_PRESET_HINT if "pyrosolver" in names else None
+
+
 def build_network(
     parent_path: str,
     nodes: list,
@@ -262,8 +279,9 @@ def build_network(
 
     if errors:
         return {"valid": False, "errors": errors, "created": []}
+    hint = _preset_hint(category, resolved_types.values())
     if dry_run:
-        return {
+        result = {
             "valid": True,
             "dry_run": True,
             "validated_nodes": len(nodes),
@@ -271,6 +289,9 @@ def build_network(
                 t.name() for t in resolved_types.values()
             ),
         }
+        if hint:
+            result["hint"] = hint
+        return result
 
     ###### Phase 2: build (atomic — any failure rolls back)
 
@@ -340,7 +361,7 @@ def build_network(
 
     reports = [_node_report(node) for node in created.values()]
     error_nodes = [r["path"] for r in reports if r["errors"]]
-    return {
+    result = {
         "valid": True,
         "created": reports,
         "display_node": display.path() if display is not None else None,
@@ -348,6 +369,9 @@ def build_network(
         "error_nodes": error_nodes,
         "node_count": len(reports),
     }
+    if hint:
+        result["hint"] = hint
+    return result
 
 
 ###### graph.verify_network
