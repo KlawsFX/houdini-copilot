@@ -1095,7 +1095,7 @@ class CopilotPanel(QtWidgets.QWidget):
         else:
             notice = ""
         update = self._update
-        if update:
+        if update and self._update_stage not in ("installing", "installed"):
             notice += (
                 f'<p style="margin-top:0; margin-bottom:16px; color:{c["dim"]}; '
                 f'font-size:small;">Copilot {html.escape(str(update["version"]))} '
@@ -1753,6 +1753,8 @@ class CopilotPanel(QtWidgets.QWidget):
             self._open_update()
             return
         self._update_stage = "installing"
+        if not self.items:
+            self._render()                  # the empty chat stops offering it
         text = f"Version {version} is installing. Restart Houdini when it is done."
         self._show_update(text)
         self.status_label.setText(text)
