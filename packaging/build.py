@@ -93,12 +93,15 @@ def untracked_that_would_ship(root=ROOT):
     return sorted(rel for rel in out if wanted(rel))
 
 
-def stage(root=ROOT, stage_dir=STAGE):
+def stage(root=ROOT, stage_dir=STAGE, with_untracked=False):
     root, stage_dir = Path(root), Path(stage_dir)
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True)
     files = list_files(root)
+    if with_untracked:
+        files = sorted(set(files) | {rel for rel in untracked_that_would_ship(root)
+                                     if (root / rel).is_file()})
     for rel in files:
         dst = stage_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -154,13 +157,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Build the Houdini Copilot Setup .exe")
     ap.add_argument("--stage-only", action="store_true",
                     help="stage the files, skip Inno Setup")
+    ap.add_argument("--with-untracked", action="store_true",
+                    help="also ship new files git does not track yet")
     args = ap.parse_args(argv)
     try:
         version = read_version()
         print("version %s" % version)
-        for rel in untracked_that_would_ship():
-            print("WARNING: untracked, will NOT ship (git add it): %s" % rel)
-        files = stage()
+        new = untracked_that_would_ship()
+        if new and not args.with_untracked:
+            # Tracked code may import them: a Setup without them is broken.
+            raise BuildError(
+                "%d new files are not tracked by git and would be left out:\n  %s\n"
+                "git add them, or pass --with-untracked to ship them as they are."
+                % (len(new), "\n  ".join(new[:12] + (["..."] if len(new) > 12 else []))))
+        for rel in new:
+            print("shipping untracked: %s" % rel)
+        files = stage(with_untracked=args.with_untracked)
         print("staged %d files in %s" % (len(files), STAGE))
         if args.stage_only:
             return 0

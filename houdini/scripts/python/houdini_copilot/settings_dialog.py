@@ -10,7 +10,7 @@ except ImportError:  # Houdini 20.5 and older
     from PySide2 import QtCore, QtGui, QtWidgets
 
 from . import (
-    hardware, libscan, license, mytools_dialog, profile, providers, runner,
+    assetlibs_dialog, hardware, libscan, license, mytools_dialog, profile, providers, runner,
     scanshare, sharing, spend)
 
 SAVED_KEY_HINT = "A key is saved. Type a new one to replace it."
@@ -209,6 +209,19 @@ class SettingsDialog(QtWidgets.QDialog):
         tools_row.addWidget(tools_text, 1)
         tools_row.addWidget(tools_button, 0, QtCore.Qt.AlignTop)
 
+        assets_text = QtWidgets.QLabel(
+            "Folders of ready-made assets (buildings, trees, rocks, cars) "
+            "Copilot can find and bring into the scene. The assets never "
+            "leave this computer.")
+        assets_text.setObjectName("dim")
+        assets_text.setWordWrap(True)
+        assets_button = QtWidgets.QToolButton(text="Asset libraries…")
+        assets_button.setObjectName("plain")
+        assets_button.clicked.connect(self._show_assets)
+        assets_row = QtWidgets.QHBoxLayout()
+        assets_row.addWidget(assets_text, 1)
+        assets_row.addWidget(assets_button, 0, QtCore.Qt.AlignTop)
+
         machine_text = QtWidgets.QLabel(
             "Build sizes simulations to this computer's memory, stops before "
             "it runs out, and keeps to what your Houdini licence allows.")
@@ -298,6 +311,7 @@ class SettingsDialog(QtWidgets.QDialog):
         layout.addWidget(self.approve)
         layout.addLayout(profile_row)
         layout.addLayout(tools_row)
+        layout.addLayout(assets_row)
         layout.addLayout(machine_row)
         layout.addWidget(files_title)
         layout.addLayout(files_row)
@@ -501,6 +515,11 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _show_tools(self):
         dialog = mytools_dialog.MyToolsDialog(self.colors, self)
+        run = getattr(dialog, "exec", None) or dialog.exec_
+        run()
+
+    def _show_assets(self):
+        dialog = assetlibs_dialog.AssetLibrariesDialog(self.colors, self)
         run = getattr(dialog, "exec", None) or dialog.exec_
         run()
 

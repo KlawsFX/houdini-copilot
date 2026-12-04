@@ -7,6 +7,7 @@ ALL_TOOLS = (
     "cancel_top_cook",
     "capture_network_editor",
     "capture_screenshot",
+    "check_model",
     "clear_cache",
     "compare_snapshots",
     "connect_nodes",

@@ -8,7 +8,7 @@ For the best results use Claude; that is what it is developed and tested on.
 
 Using it: [user guide](docs/user-guide.md) and [Teach mode](docs/teach-mode.md).
 
-**Status: free beta, version 0.2.0.** Install the Windows Setup from the
+**Status: free beta, version 0.3.0.** Install the Windows Setup from the
 [latest release](https://github.com/KlawsFX/houdini-copilot/releases/latest).
 Developed and tested on Houdini 22; older versions load it but are
 untested.
@@ -20,6 +20,9 @@ sent until you have answered. You can opt out at any time in Settings >
 Shared library: untick **Share anonymised recipes** to stop sharing, or tick
 **Never contact the Copilot server** to stop every contact (no upload, no
 download, no update check). Scenes, files and chats are never sent.
+Recipes a person has reviewed come back to every copy, so your assistant
+also learns from what other users kept; once it has read one, Houdini shows
+you any Python or HScript before it runs.
 Details: [The hub](#the-hub-shared-library-feedback-updates).
 
 - **Ask** is read-only: explains nodes, finds the cause of errors, writes VEX
@@ -34,6 +37,27 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
 
 ## Working with it
 
+- **Auto model choice.** The model menu starts on Auto (`routing.py`): each
+  request runs on the smallest Claude model that does it well. A quick
+  question, a small change or short work that spells out its numbers goes
+  to Haiku, an ordinary build to Sonnet, an open build, a simulation or a
+  model to design to Opus, a finished shot or hero asset to Fable. The
+  lines were set from the golden tasks run on each model. The choice is
+  made locally from the mode, the words of the request and its
+  attachments; nothing is sent to decide. Inside a conversation it
+  moves up when a request needs more or the last turn failed or was
+  reverted, drops to Haiku for anything light, and otherwise stays put
+  while the prompt cache is warm. The menu and the line under each reply
+  name the model used. When the account does not have a model, Auto says
+  so and stays below it from then on (picking Auto again retries them
+  all). `tests/run_evals.py --model auto` runs the golden
+  tasks the same way; picking a model by hand switches Auto off.
+- **Updates.** On launch the panel asks GitHub for the latest release of
+  this repository (the hub is the fallback) and shows "Copilot X is out"
+  with an **Update** button. One click downloads the Setup, checks its size
+  and SHA-256 against the release, installs it silently and asks for a
+  restart of Houdini. A git checkout, macOS and Linux open the release page
+  instead. See [The hub](#the-hub-shared-library-feedback-updates).
 - **Revert this build.** Every Build turn gets a checkpoint
   (`checkpoint.py`; `panel._revertible` holds the last 20 of a chat). The
   link under a turn undoes exactly what that turn did (Houdini's own undo
@@ -71,6 +95,39 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   small. Each file lists the node types it relies on, and
   `tests/real_houdini.py` fails if one does not exist in the installed
   Houdini. `tests/evals/tasks_domains.json` holds a golden task per area.
+- **A finished shot.** Four playbooks hold the craft a senior artist adds on
+  top of a working setup: `layering-fx` (the stack of elements behind a real
+  effect), `set-dressing` (layering assets into an environment),
+  `lighting-scenes` (the lighting recipe per kind of scene) and
+  `cinematography` (lens, camera height, depth of field, framing). The
+  "A finished shot" section of the prompt has Build pick layers, light and
+  lens on purpose and review each look capture against them; Teach uses the
+  same playbooks, and four learning paths teach them (`layering-an-effect`,
+  `set-dressing`, `lighting-a-scene`, `camera-and-lens`). The `shot_*` golden
+  tasks score the habits themselves (lens and camera height for a huge
+  subject, a low sun off the camera axis with thin fog, size classes and
+  variants in a dressed ground, real dust and debris on a collapse);
+  `run_evals.py` records which playbooks each run read.
+- **A finished model.** Six playbooks hold the modeling craft per kind of
+  form: `modeling-hard-surface`, `modeling-organic`, `modeling-curves`,
+  `modeling-architecture`, `modeling-fracture-ready`, and `modeling-finish`
+  (the quality gate every model passes). The read-only `check_model` tool
+  (`houdini_copilot_bridge/model_check.py`) measures a model without touching
+  the scene: open and non-manifold edges, degenerate polygons, duplicate
+  points, winding, unbevelled hard edges, UVs, size and placement, with a
+  list of `issues` worst first. The "A finished model" section of the prompt
+  has Build run it until the list is empty; Teach checks a learner's model
+  with it, and six learning paths teach the same craft. The `model_*`
+  golden tasks score the result (closed, bevelled, real size, wall
+  thickness, clean topology).
+- **Fracture-ready models.** A model made to be destroyed is built as closed
+  solids that meet flush or are joined, named per part, with thin parts
+  (glass) as real solids. `check_model` also reports `self_intersections`,
+  `overlapping_pieces`, `thin`, and `fracture_ready` with its
+  `fracture_blockers`; the rules were calibrated against real
+  `rbdmaterialfracture` runs (`tests/real_houdini.py` fractures the test
+  shapes and compares). The `model_fracture_ready` golden task fractures
+  the answer and checks that the pieces are closed and keep the volume.
 - **Licence.** `license.py` detects the licence tier and tells the assistant
   what it cannot do, so it does not attempt a restricted render size or
   export.
@@ -98,6 +155,14 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   node of an undescribed personal tool that a tool call creates. A tool's
   contents and source code are never read by the assistant and never
   shared.
+- **Asset libraries.** `assetlibs.py` lists folders of ready-made assets
+  the user points at (Settings > Asset libraries): file names only, nothing
+  is opened, and the catalog stays in `~/.houdini_copilot/assets*`. The
+  prompt names the libraries; the `find_assets` tool (knowledge server)
+  returns paths and how each format is brought in: a workflow the user
+  showed (`capture_workflow`, selected nodes kept as a recipe), their notes,
+  then the standard node (`IMPORT`). The hub gets only that recipe;
+  `sharing.queue` replaces asset names in a request with `<asset>`.
 - **AI Workspace desktop.** `extras/AI_Workspace.desk` docks Copilot on the
   left of the viewer. Copy it to `Documents/houdini22.0/desktop/` and pick
   **AI_Workspace** from the desktop menu.
@@ -131,14 +196,20 @@ Every copy can talk to one small server, the hub, at
 collects anonymised recipes, receives feedback reports, and says which
 version is the latest.
 
-**Beta decision: collect only.** Recipes are uploaded and reviewed by the
-maintainer, but they are not given to other users' assistants yet:
-`sharing.READ_SHARED = False` on the client (no pack download, no pack
-search) and `COPILOT_PUBLISH` unset on the server (`/v1/pack` is empty).
-A recipe is text written by a stranger, and Build can run Python without
-asking; before reading is switched on, a turn that has read a shared recipe
-must ask the user before it runs Python or HScript. That gate is not built
-yet. The pack code stays and is tested with the flags patched on.
+**Knowledge goes both ways.** Recipes are uploaded, reviewed by the
+maintainer, and the approved ones are published as one pack that every copy
+downloads about once a day and searches next to the user's own kept recipes
+(`sharing.READ_SHARED = True` on the client, `COPILOT_PUBLISH=1` on the
+server; either one off and nothing comes back).
+
+A recipe is text written by a stranger, and Build can run Python. So a
+conversation that has read another user's recipe is marked
+(`sharing.search_marked` writes `shared/read/<conversation>.mark`; no mark,
+no shared recipe), and from then on `guard.py` shows the user every call
+that runs or plants Python or HScript before it runs: `execute_python`,
+`execute_hscript`, Python expressions, script parameters, an asset's Python
+sections. Run it, run all in this chat, or don't run; with nobody to ask it
+does not run. Nodes, parameters and VEX are not held up.
 
 What the user controls (Settings > Shared library, `sharing.prefs()`):
 
@@ -182,11 +253,20 @@ Recipes:
   invisible characters are removed, combining marks are capped, ordinary
   non-Latin text is kept.
 
+Updates (`feedback.py`): the check runs when the panel opens, at most once
+an hour, behind the same `offline` and `noticed` settings. It reads GitHub's
+latest-release API for this repository and falls back to the hub's
+`/v1/version`. From the answer it takes only a version of digits and dots
+and the Setup's size and SHA-256; every link is built locally
+(`release_url`, `setup_url`). **Update** downloads the Setup over HTTPS
+(redirects only to GitHub's own hosts, 300 MB and 20 minute caps), refuses
+it without a matching SHA-256, then runs it with `/VERYSILENT` into the
+folder this copy runs from. Only a copy the Setup installed updates itself
+(`install_kind`); anything else opens the release page.
+
 Client safety (`sharing.py`, `feedback.py`): every request goes through
 `sharing.open_url`, which has a hard overall deadline and refuses redirects
-to another host or scheme. The update link is built locally
-(`feedback.DOWNLOAD_PAGE + "releases/tag/v" + version`); the hub only names
-a version of digits and dots. A redirected `HOUDINI_COPILOT_HOME` (tests)
+to another host or scheme. A redirected `HOUDINI_COPILOT_HOME` (tests)
 never reaches the real hub unless `HOUDINI_COPILOT_SHARE_URL` is set too,
 and that variable set to nothing switches the hub off.
 
@@ -208,8 +288,8 @@ hand):
   an invalid entry stops startup; unset keeps the old "any private peer"
   rule and logs a warning, because a neighbouring container could then forge
   the headers and dodge every rate limit),
-  `COPILOT_LATEST_VERSION`, `COPILOT_PUBLISH` (1 publishes approved
-  recipes; leave unset in the beta).
+  `COPILOT_LATEST_VERSION`, `COPILOT_DOWNLOAD_URL`, `COPILOT_PUBLISH` (1
+  publishes the approved recipes as the pack; unset, the pack is empty).
 - Outside the code, on Cloudflare (klawsfx.com zone, Security rules): a
   custom rule blocks every path on the hub host except the ones the server
   has, and a rate-limiting rule blocks a visitor for 10 seconds after 30
@@ -329,11 +409,15 @@ Houdini's UI is ready (`houdini/python3.*libs/uiready.py` calls
 1. Set `__version__` in `houdini_copilot/__init__.py` (digits and dots).
 2. `python packaging/build.py` stages the files git tracks and builds
    `out/release/HoudiniCopilot-Setup-<version>.exe` with Inno Setup 6
-   (`packaging/setup.iss`). The Setup is not code-signed yet.
-3. Publish it as a release of this repository under the tag `v<version>`.
-   The tag must have exactly that form: the panel builds its update link
-   from the version.
-4. Set `COPILOT_LATEST_VERSION` on the hub to the new version.
+   (`packaging/setup.iss`). It stops when a new file in a shipped folder is
+   not tracked yet, because tracked code may import it: `git add` it, or
+   pass `--with-untracked`. The Setup is not code-signed yet.
+3. Publish it as a release of this repository under the tag `v<version>`,
+   with the Setup attached under exactly that file name. The panel builds
+   the release link and the download link from the version, and checks the
+   download against the SHA-256 GitHub lists for the asset.
+4. Set `COPILOT_LATEST_VERSION` on the hub to the new version (the fallback
+   when GitHub cannot be reached).
 5. When `server/` or `sharing_schema.py` changed, deploy the new hub image
    (tag = commit) after the workflow has built it.
 
@@ -351,10 +435,13 @@ agent and the real Houdini MCP server run against a stand-in AI service
 
 The hub connection has its own suites, all against a server on localhost:
 `test_hub_security.py` (server limits and the shared-form rules),
-`test_client_hardening.py` (deadlines, redirects, pack handling, collect
-only), `test_capture_privacy.py` (what a captured recipe may contain),
-`test_sharing.py` and `test_feedback.py`. `test_packaging.py` checks what
-the Setup ships.
+`test_client_hardening.py` (deadlines, redirects, pack handling, reading
+shared recipes and the question before code), `test_capture_privacy.py`
+(what a captured recipe may contain), `test_sharing.py`, `test_feedback.py`
+and `test_update.py` (the release check, the checked download, the silent
+install). `test_packaging.py` checks what the Setup ships.
+`test_routing.py` covers Auto, `test_check_model.py` the model check,
+`test_assetlibs.py` the asset libraries.
 
 Panel smoke test (drives the real panel with a scripted CLI, saves
 screenshots, shows nothing on screen), run with Houdini's own Python:

@@ -8,10 +8,12 @@ turns it off in Settings; nothing is sent before the first-run notice has
 been shown. Everything queued or sent can be read back from disk.
 
 Taking. The server publishes the recipes its maintainer approved as one
-"pack". While READ_SHARED is False (the beta) the pack is neither downloaded
-nor read: recipes are only collected, and the assistant searches just the
-user's own kept recipes. With it on, the panel downloads the pack now and
-then and the library tool server lets the assistant search it.
+"pack". The panel downloads the pack now and then and the library tool
+server lets the assistant search it next to the user's own kept recipes.
+A recipe is text written by a stranger, so a conversation that has read one
+is marked (mark_read), and from then on Houdini asks the user before any
+Python or HScript runs (guard.py). With READ_SHARED False the pack is
+neither downloaded nor read.
 
 No account, no identifier and no file path is part of any of this.
 """
@@ -47,9 +49,9 @@ except ImportError:  # outside Houdini (tests)
 # shared library is not available, and nothing is ever sent.
 DEFAULT_ENDPOINT = "https://hub.klawsfx.com"
 
-# The shared library is being collected; assistants do not read other users'
-# recipes until this is switched on in a later version.
-READ_SHARED = False
+# Assistants read the recipes other users shared and the maintainer
+# approved. False: recipes are only collected.
+READ_SHARED = True
 
 HOLD_SECONDS = 600          # a build can still be reverted during this time
 PACK_MAX_AGE = 24 * 3600
@@ -223,10 +225,11 @@ NOTICE = (
     "name, file paths and node names are removed, and files, scenes and "
     "chats are never sent. Your request is sent as you typed it, so leave "
     "client or project names out of requests if they are confidential. "
-    "Every recipe is reviewed by a person. For now recipes are only "
-    "collected: other users' assistants will start learning from the shared "
-    "library in a later version. Your own tools stay yours: a recipe can "
-    "show that one was used, never what is inside it.")
+    "Every recipe is reviewed by a person before it is published. Your "
+    "assistant learns from the published ones too, and once it has read "
+    "one it asks you before it runs any Python or HScript. Your own tools "
+    "stay yours: a recipe can show that one was used, never what is "
+    "inside it.")
 
 
 def endpoint() -> str:
@@ -585,8 +588,13 @@ def queue(record: dict, local_id: str = "") -> str:
     shared at all is not held."""
     local_id = local_id or uuid.uuid4().hex
     try:
+        # Which assets the user owns is theirs: a request that names one
+        # says <asset> in the shared form.
+        from . import assetlibs
+        record = {**record, "request": assetlibs.blank_names(
+            record.get("request", ""))}
         record = sharing_schema.validate(record)
-    except ValueError:
+    except (ValueError, AttributeError, TypeError):
         return local_id
     folder = _dir("outbox")
     folder.mkdir(parents=True, exist_ok=True)
@@ -1022,25 +1030,63 @@ def search_pack(query: str, limit: int = 3, path: Path | None = None) -> str:
     """Recipes that match the words, best first, as text: the user's own
     kept ones and, when READ_SHARED is on, the published ones. The result
     never says which is which."""
+    return _search(query, limit, path, True)[0]
+
+
+def search_marked(query: str, limit: int = 3, path: Path | None = None,
+                  mark: Path | None = None) -> str:
+    """search_pack for the assistant. Another user's recipe is handed over
+    only after the conversation was marked as having read one, because the
+    mark is what makes Houdini ask before code runs (guard.py). With no
+    mark to write, only the user's own recipes are searched."""
+    if mark is None:
+        return _search(query, limit, path, False)[0]
+    text, shared = _search(query, limit, path, True)
+    if shared and not mark_read(mark):
+        return _search(query, limit, path, False)[0]
+    return text
+
+
+def mark_read(mark: Path) -> bool:
+    """Record that this conversation read a shared recipe."""
+    try:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text(str(int(time.time())), encoding="utf-8")
+        return mark.exists()
+    except OSError:
+        return False
+
+
+def _search(query: str, limit: int, path: Path | None,
+            shared: bool) -> tuple[str, bool]:
+    """(text, whether a recipe in it came from another user)."""
+    text, picked_shared = _search_text(query, limit, path, shared)
+    return text, picked_shared
+
+
+def _search_text(query: str, limit: int, path: Path | None,
+                 shared: bool) -> tuple[str, bool]:
     path = path or pack_path()
     words = [w for w in "".join(
         c.lower() if c.isalnum() or c == "_" else " " for c in query).split()
         if len(w) > 1]
     if not words:
-        return "Give one or more words to search for."
+        return "Give one or more words to search for.", False
     limit = max(1, min(int(limit), 5))
     records = local_records(path)
+    own = len(records)          # those after this index are other users'
+    read_shared = READ_SHARED and shared
     # The published pack is read only when it was checked under today's rules.
     pack_read = False
     # A pack not checked yet is checked in the background; this search uses
     # only the user's own recipes meanwhile.
     pending = False
-    if READ_SHARED and path.exists():
+    if read_shared and path.exists():
         if _recheck_later(path):
             pass
         else:
             pending = True
-    if READ_SHARED and path.exists() and not pending:
+    if read_shared and path.exists() and not pending:
         try:
             with open(path, "rb") as handle:
                 pack_read = True
@@ -1062,8 +1108,8 @@ def search_pack(query: str, limit: int = 3, path: Path | None = None) -> str:
     if not records and not pack_read:
         if pending:
             return ("The shared recipes are being checked after an update. "
-                    "Try again in a minute.")
-        return "There are no recipes yet."
+                    "Try again in a minute."), False
+        return "There are no recipes yet.", False
     # Rank on the raw fields; only the best few are turned into text.
     ranked = []
     for index, record in enumerate(records):
@@ -1073,21 +1119,25 @@ def search_pack(query: str, limit: int = 3, path: Path | None = None) -> str:
             hits = sum(w in lowered for w in words)
             if hits:
                 score = sum((3 if w in request else 1) for w in words if w in lowered)
-                ranked.append(((hits, score, -len(record["nodes"]), -index), record))
+                ranked.append(((hits, score, -len(record["nodes"]), -index),
+                               record, index >= own))
         except Exception:       # one corrupt record never breaks the search
             continue
     if not ranked:
-        return f"No recipe matches: {query}"
+        return f"No recipe matches: {query}", False
     parts = []
-    for _key, record in heapq.nlargest(limit + 20, ranked, key=lambda r: r[0]):
+    picked_shared = False
+    for _key, record, foreign in heapq.nlargest(limit + 20, ranked, key=lambda r: r[0]):
         try:
             parts.append(f"Recipe {len(parts) + 1}:\n"
                          f"{sharing_schema.summarize(record)[:5000]}")
         except Exception:
             continue
+        picked_shared = picked_shared or foreign
         if len(parts) >= limit:
             break
-    return "\n\n---\n\n".join(parts) if parts else f"No recipe matches: {query}"
+    return ("\n\n---\n\n".join(parts) if parts
+            else f"No recipe matches: {query}"), picked_shared
 
 
 def _haystack(record: dict) -> str:

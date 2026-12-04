@@ -103,15 +103,16 @@ def volume_max(name):
     """Largest voxel value in displayed volumes or VDBs with this name."""
     best = 0.0
     for geo in shown():
-        fog = geo
-        if any(isinstance(p, hou.VDB) for p in geo.prims()):
-            verb = hou.sopNodeTypeCategory().nodeVerb("convertvdb")
-            verb.setParms({"conversion": "volume"})
-            fog = hou.Geometry()
-            verb.execute(fog, [geo])
-        for prim in fog.prims():
-            if isinstance(prim, hou.Volume) and prim.attribValue("name") == name:
-                best = max(best, prim.volumeMax())
+        for prim in geo.prims():
+            if not isinstance(prim, (hou.Volume, hou.VDB)):
+                continue
+            if prim.attribValue("name") != name:
+                continue
+            # The intrinsic reads a volume and a float VDB alike; a vector
+            # VDB reports no range, so it is skipped.
+            top = prim.intrinsicValue("volumemaxvalue")
+            if abs(top) < 1e30:
+                best = max(best, top)
     return best
 
 
@@ -132,7 +133,632 @@ def snapshot():
     return [paths, code]
 
 
+# ---------------------------------------------------------------------------
+# Model quality measurements. Everything displayed is merged and unpacked, then
+# measured with numpy (bulk reads, no Python loops over vertices), so a 200k
+# polygon model takes a second or two. Results are cached for one run_checks.
+# Windings follow Houdini: the geometric normal is the negative Newell normal.
+
+_CACHE = {}
+HARD_ANGLE = 60.0
+
+_TOPOLOGY_VEX = (
+    "int pr = vertexprim(0, @vtxnum);"
+    "i@__cm_pt = vertexpoint(0, @vtxnum);"
+    "i@__cm_pr = pr;"
+    "i@__cm_vi = vertexprimindex(0, @vtxnum);"
+    "i@__cm_pl = primintrinsic(0, \"typename\", pr) == \"Poly\""
+    " && primintrinsic(0, \"closed\", pr);")
+
+
+def _array(raw, count, width, kind):
+    import numpy as np
+    if count == 0:
+        return np.zeros((0, width))
+    item = len(raw) // (count * width)
+    dtype = {("f", 4): np.float32, ("f", 8): np.float64,
+             ("i", 4): np.int32, ("i", 8): np.int64}[(kind, item)]
+    return np.frombuffer(raw, dtype=dtype).reshape(count, width)
+
+
+def flat():
+    """One geometry with everything displayed merged, packed prims unpacked."""
+    if "flat" not in _CACHE:
+        geo = hou.Geometry()
+        for g in shown():
+            geo.merge(g)
+        for _ in range(3):
+            if not any("Packed" in n or n == "AlembicRef" for n in geo.primTypeNames()):
+                break
+            out = hou.Geometry()
+            hou.sopNodeTypeCategory().nodeVerb("unpack").execute(out, [geo])
+            geo = out
+        _CACHE["flat"] = geo
+    return _CACHE["flat"]
+
+
+def _components(np, n, lo, hi):
+    parent = np.arange(n)
+    while True:
+        a, b = parent[lo], parent[hi]
+        low, high = np.minimum(a, b), np.maximum(a, b)
+        moved = low != high
+        if not moved.any():
+            return parent
+        np.minimum.at(parent, high[moved], low[moved])
+        while True:
+            jumped = parent[parent]
+            if np.array_equal(jumped, parent):
+                break
+            parent = jumped
+
+
+class _Topo:
+    pass
+
+
+def topo():
+    """Arrays for the closed polygons of everything displayed."""
+    if "topo" in _CACHE:
+        return _CACHE["topo"]
+    import numpy as np
+    geo = flat()
+    t = _Topo()
+    t.npts = geo.intrinsicValue("pointcount")
+    nverts = geo.intrinsicValue("vertexcount")
+    t.P = np.zeros((t.npts, 3))
+    t.F = 0
+    t.uv = None
+    if nverts == 0:
+        _CACHE["topo"] = t
+        return t
+    verb = hou.sopNodeTypeCategory().nodeVerb("attribvop")
+    verb.setParms({"vexsrc": 3, "bindclass": 3, "vexsnippet": _TOPOLOGY_VEX})
+    out = hou.Geometry()
+    verb.execute(out, [geo])
+
+    def ints(name):
+        return _array(out.vertexIntAttribValuesAsString(name), nverts, 1, "i").ravel().astype(np.int64)
+
+    vpt, vpr, vvi, vpoly = ints("__cm_pt"), ints("__cm_pr"), ints("__cm_vi"), ints("__cm_pl").astype(bool)
+    t.P = _array(out.pointFloatAttribValuesAsString("P"), t.npts, 3, "f").astype(np.float64)
+    uv = None
+    for kind in ("vertex", "point"):
+        find = geo.findVertexAttrib if kind == "vertex" else geo.findPointAttrib
+        att = find("uv")
+        if att is not None and att.dataType() == hou.attribData.Float and att.size() >= 2:
+            w = att.size()
+            if kind == "vertex":
+                uv = _array(geo.vertexFloatAttribValuesAsString("uv"), nverts, w, "f")[:, :2]
+            else:
+                uv = _array(geo.pointFloatAttribValuesAsString("uv"), t.npts, w, "f")[vpt, :2]
+            break
+    pt, pr, vi = vpt[vpoly], vpr[vpoly], vvi[vpoly]
+    order = np.lexsort((vi, pr))
+    pt, pr = pt[order], pr[order]
+    V = len(pt)
+    t.has_uv = uv is not None
+    if V == 0:
+        _CACHE["topo"] = t
+        return t
+    uvp = np.asarray(uv, dtype=np.float64)[vpoly][order] if uv is not None else None
+    new = np.empty(V, dtype=bool)
+    new[0] = True
+    np.not_equal(pr[1:], pr[:-1], out=new[1:])
+    starts = np.flatnonzero(new)
+    fid = np.cumsum(new) - 1
+    F = len(starts)
+    counts = np.diff(np.append(starts, V))
+    nxt = np.arange(1, V + 1)
+    nxt[np.append(starts[1:] - 1, V - 1)] = starts
+    a, b = pt, pt[nxt]
+    repeat = a == b
+    Pa, Pb = t.P[a], t.P[b]
+    cross = np.cross(Pa, Pb)
+    A = -0.5 * np.stack([np.bincount(fid, cross[:, k], minlength=F) for k in range(3)], axis=1)
+    area = np.linalg.norm(A, axis=1)
+    used = np.zeros(t.npts, dtype=bool)
+    used[pt] = True
+    lo_b, hi_b = t.P[used].min(axis=0), t.P[used].max(axis=0)
+    diag = float(np.linalg.norm(hi_b - lo_b))
+    tol = max(diag * 1e-5, 1e-12)
+    distinct = counts - np.bincount(fid[repeat], minlength=F)
+    degen = (distinct < 3) | (area <= tol * tol)
+    Nf = A / np.where(area > 0, area, 1.0)[:, None]
+    C = np.stack([np.bincount(fid, Pa[:, k], minlength=F) for k in range(3)], axis=1) / counts[:, None]
+    keep = ~repeat
+    ea, eb, ef = a[keep], b[keep], fid[keep]
+    lo, hi = np.minimum(ea, eb), np.maximum(ea, eb)
+    key = lo * max(t.npts, 1) + hi
+    uniq, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    per = cnt[inv]
+    pair = np.flatnonzero(per == 2)
+    pair = pair[np.argsort(inv[pair], kind="stable")]
+    h1, h2 = pair[0::2], pair[1::2]
+    f1, f2 = ef[h1], ef[h2]
+    agree = ((ea[h1] < eb[h1]) != (ea[h2] < eb[h2])) | (f1 == f2)
+    dot = (Nf[f1] * Nf[f2]).sum(axis=1) * np.where(agree, 1.0, -1.0)
+    ulo, uhi = uniq // max(t.npts, 1), uniq % max(t.npts, 1)
+    root = _components(np, t.npts, ulo, uhi)
+    flabel = np.unique(root[pt[starts]], return_inverse=True)
+    labels, flabel = flabel[0], np.asarray(flabel[1]).ravel()
+    volume = np.bincount(flabel, (C * A).sum(axis=1) / 3.0, minlength=len(labels))
+    t.__dict__.update(
+        F=F, counts=counts, area=area, Nf=Nf, C=C, degen=degen, diag=diag, tol=tol,
+        pt=pt, fid=fid, starts=starts, uniq=uniq, cnt=cnt, agree=agree, dot=dot,
+        f1=f1, f2=f2, used=used, labels=labels, flabel=flabel, volume=volume,
+        uvp=uvp, nxt=nxt, ulo=ulo, uhi=uhi, root=root)
+    _CACHE["topo"] = t
+    return t
+
+
+def poly_count():
+    return topo().F
+
+
+def open_edges():
+    t = topo()
+    return int((t.cnt == 1).sum()) if t.F else 0
+
+
+def nonmanifold_edges():
+    t = topo()
+    return int((t.cnt > 2).sum()) if t.F else 0
+
+
+def degenerate_prims():
+    t = topo()
+    return int(t.degen.sum()) if t.F else 0
+
+
+def duplicate_points():
+    """Used points sitting on top of another point (within 1e-5 of the size)."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0
+    cells = np.round(t.P[t.used] / t.tol).astype(np.int64)
+    return int(len(cells) - len(np.unique(cells, axis=0)))
+
+
+def winding_errors():
+    """Edges shared by two polygons that face opposite ways."""
+    t = topo()
+    return int((~t.agree).sum()) if t.F else 0
+
+
+def inside_out():
+    """Closed pieces whose normals point inwards."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0
+    leaky = np.zeros(len(t.labels), dtype=bool)
+    bad = np.flatnonzero(t.cnt != 2)
+    if len(bad):
+        leaky[np.searchsorted(t.labels, t.root[t.ulo[bad]])] = True
+    return int((~leaky & (t.volume < -(t.diag ** 3) * 1e-9)).sum())
+
+
+def pieces():
+    t = topo()
+    return int(len(t.labels)) if t.F else 0
+
+
+def enclosed_volume():
+    """Volume of the closed polygons (outer surfaces count, inner ones subtract)."""
+    t = topo()
+    return abs(float(t.volume.sum())) if t.F else 0.0
+
+
+def genus():
+    """Handles (holes right through) summed over the pieces: pieces - chi / 2."""
+    t = topo()
+    if not t.F:
+        return 0
+    chi = int(t.used.sum()) - len(t.uniq) + t.F
+    return int(round(len(t.labels) - chi / 2.0))
+
+
+def _pair_angles():
+    import numpy as np
+    t = topo()
+    ok = ~t.degen[t.f1] & ~t.degen[t.f2] & (t.f1 != t.f2)
+    return np.degrees(np.arccos(np.clip(t.dot[ok], -1, 1))), len(t.uniq)
+
+
+def hard_edge_share(angle=HARD_ANGLE):
+    """Share of edges whose two faces meet at more than `angle` degrees: razor edges."""
+    t = topo()
+    if not t.F:
+        return 0.0
+    ang, n = _pair_angles()
+    return float((ang > angle).sum()) / max(n, 1)
+
+
+def edge_share(low, high):
+    """Share of edges whose faces meet between `low` and `high` degrees."""
+    t = topo()
+    if not t.F:
+        return 0.0
+    ang, n = _pair_angles()
+    return float(((ang >= low) & (ang < high)).sum()) / max(n, 1)
+
+
+def flat_area_share(groups=4, cell=2.0):
+    """Area share of the `groups` biggest sets of faces sharing one orientation
+    (within about `cell` degrees): a machined part has a few; a rock or a
+    smoothed blob has none."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0.0
+    good = ~t.degen
+    keys = np.round(t.Nf[good] * (57.3 / cell)).astype(np.int64)
+    _u, group = np.unique(keys, axis=0, return_inverse=True)
+    sums = np.bincount(np.asarray(group).ravel(), t.area[good])
+    return float(np.sort(sums)[::-1][:groups].sum() / sums.sum())
+
+
+def area_ratio():
+    """Largest polygon area over the median."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0.0
+    a = t.area[~t.degen]
+    return float(a.max() / np.median(a)) if len(a) else 0.0
+
+
+def quad_share():
+    t = topo()
+    return float((t.counts == 4).sum()) / t.F if t.F else 0.0
+
+
+def used_points():
+    t = topo()
+    return t.P[t.used] if t.F else t.P
+
+
+def size():
+    """[x, y, z] of the polygons (all displayed geometry, packed included)."""
+    return bbox()
+
+
+def min_y():
+    box = _box()
+    return float(box.minvec()[1]) if box is not None else 0.0
+
+
+def center_xz():
+    box = _box()
+    return [float(box.center()[0]), float(box.center()[2])] if box is not None else [0.0, 0.0]
+
+
+def uv_state():
+    """[has uv, share of uv area outside 0..1, summed uv area, share of faces flipped]"""
+    import numpy as np
+    t = topo()
+    if not t.F or not t.has_uv:
+        return [False, 1.0, 0.0, 0.0]
+    uv = t.uvp
+    ua, va = uv[:, 0], uv[:, 1]
+    s = ua * va[t.nxt] - ua[t.nxt] * va
+    uvarea = 0.5 * np.bincount(t.fid, s, minlength=t.F)
+    cu = np.bincount(t.fid, ua, minlength=t.F) / t.counts
+    cv = np.bincount(t.fid, va, minlength=t.F) / t.counts
+    out = (cu < -1e-6) | (cu > 1 + 1e-6) | (cv < -1e-6) | (cv > 1 + 1e-6)
+    total = float(np.abs(uvarea).sum())
+    ok = ~t.degen
+    return [True, float(np.abs(uvarea[out]).sum() / total) if total > 0 else 1.0, total,
+            float((uvarea[ok] > 1e-12).sum()) / max(int(ok.sum()), 1)]
+
+
+# --- shape descriptors -----------------------------------------------------
+
+def radius_spread():
+    """std / mean of the distance from the centre: 0 for a sphere."""
+    import numpy as np
+    p = used_points()
+    r = np.linalg.norm(p - p.mean(axis=0), axis=1)
+    return float(r.std() / r.mean())
+
+
+def roughness():
+    """How bumpy the surface is at the scale of its own polygons: the mean
+    angle between neighbouring faces (radians) over the angle a smooth sphere
+    of the same size and polygon size would show (edge length over radius).
+    About 1 for a smooth blob; several for pores, cracks and grain."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0.0
+    ang, _n = _pair_angles()
+    length = np.linalg.norm(t.P[t.ulo] - t.P[t.uhi], axis=1).mean()
+    s = bbox()
+    return float(np.radians(ang).mean() / (length / (0.5 * max(s)))) if length > 0 else 0.0
+
+
+def asymmetry():
+    """How different the shape is from its mirror image: the mean difference
+    of the radius (from the centre of its box, over 12 x 24 directions)
+    between the model and the model mirrored across the x or the z plane,
+    over the mean radius, whichever mirror fits better. 0 is symmetric."""
+    import numpy as np
+    p = used_points()
+    c = (p.min(axis=0) + p.max(axis=0)) / 2.0
+    d = p - c
+    best = None
+    for axis in (0, 2):
+        m = d.copy()
+        m[:, axis] = -m[:, axis]
+        maps = []
+        for q in (d, m):
+            r = np.linalg.norm(q, axis=1)
+            th = np.arccos(np.clip(q[:, 1] / np.maximum(r, 1e-12), -1, 1))
+            ph = np.arctan2(q[:, 2], q[:, 0]) + np.pi
+            k = np.minimum((th / np.pi * 12).astype(int), 11) * 24 + np.minimum((ph / (2 * np.pi) * 24).astype(int), 23)
+            cnt = np.bincount(k, minlength=288)
+            maps.append((cnt, np.bincount(k, r, minlength=288) / np.maximum(cnt, 1)))
+        both = (maps[0][0] > 0) & (maps[1][0] > 0)
+        value = float(np.abs(maps[0][1][both] - maps[1][1][both]).mean() / np.linalg.norm(d, axis=1).mean())
+        best = value if best is None else min(best, value)
+    return best
+
+
+def ring_divisions():
+    """Median number of points sharing one height and one distance from the
+    Y axis: the divisions of a surface of revolution."""
+    import numpy as np
+    p = used_points()
+    r = np.hypot(p[:, 0], p[:, 2])
+    keep = r > 0.005
+    key = np.stack([np.round(p[keep, 1], 4), np.round(r[keep], 4)], axis=1)
+    _u, counts = np.unique(key, axis=0, return_counts=True)
+    return float(np.median(counts)) if len(counts) else 0.0
+
+
+def revolve_error():
+    """Largest spread of the radius within one ring, over the radius: 0 for a
+    perfect surface of revolution about the Y axis."""
+    import numpy as np
+    p = used_points()
+    r = np.hypot(p[:, 0], p[:, 2])
+    keep = r > 0.005
+    y = np.round(p[keep, 1], 4)
+    rr = r[keep]
+    worst = 0.0
+    for v in np.unique(y)[:400]:
+        sel = rr[y == v]
+        # points on one ring differ little; inner and outer walls are two groups
+        sel = np.sort(sel)
+        gaps = np.flatnonzero(np.diff(sel) > 0.002)
+        for grp in np.split(sel, gaps + 1):
+            worst = max(worst, float((grp.max() - grp.min()) / max(grp.mean(), 1e-9)))
+    return worst
+
+
+def hull_ratio():
+    """Enclosed volume over the volume of the solid of revolution that wraps
+    the model (largest radius at each height): a solid is near 1, a thin
+    walled shell is far below."""
+    import numpy as np
+    p = used_points()
+    r = np.hypot(p[:, 0], p[:, 2])
+    lo, hi = p[:, 1].min(), p[:, 1].max()
+    n = 100
+    bins = np.minimum(((p[:, 1] - lo) / max(hi - lo, 1e-9) * n).astype(int), n - 1)
+    top = np.zeros(n)
+    np.maximum.at(top, bins, r)
+    seen = np.flatnonzero(np.bincount(bins, minlength=n) > 0)
+    top = np.interp(np.arange(n), seen, top[seen])
+    hull = float((np.pi * top ** 2).sum() * (hi - lo) / n)
+    return enclosed_volume() / hull if hull > 0 else 0.0
+
+
+def box_fill():
+    """Enclosed volume over the volume of the bounding box."""
+    s = bbox()
+    return enclosed_volume() / max(s[0] * s[1] * s[2], 1e-12)
+
+
+def roof_area(above):
+    """Area of up-facing slanted faces (15 to 75 degrees off vertical) whose
+    centre is higher than `above`."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0.0
+    sel = ~t.degen & (t.Nf[:, 1] > 0.26) & (t.Nf[:, 1] < 0.97) & (t.C[:, 1] > above)
+    return float(t.area[sel].sum())
+
+
+def packed_count():
+    return sum(g.countPrimType("PackedGeometry") + g.countPrimType("PackedDisk") for g in shown())
+
+
+def openings():
+    """Windows and doors: handles through the walls, or packed modules."""
+    return max(genus(), packed_count())
+
+
+
+# --- pieces, intersections and the fracture proof --------------------------
+
+def _piece_arrays():
+    """Per connected piece: bounding box lows and highs, whether it is closed,
+    and its volume."""
+    if "pieces" not in _CACHE:
+        import numpy as np
+        t = topo()
+        k = len(t.labels)
+        lab = t.flabel[t.fid]
+        pv = t.P[t.pt]
+        lo = np.full((k, 3), 1e30)
+        hi = np.full((k, 3), -1e30)
+        for axis in range(3):
+            np.minimum.at(lo[:, axis], lab, pv[:, axis])
+            np.maximum.at(hi[:, axis], lab, pv[:, axis])
+        leaky = np.zeros(k, dtype=bool)
+        bad = np.flatnonzero(t.cnt != 2)
+        if len(bad):
+            leaky[np.searchsorted(t.labels, t.root[t.ulo[bad]])] = True
+        _CACHE["pieces"] = (lo, hi, ~leaky, t.volume, lab)
+    return _CACHE["pieces"]
+
+
+def piece_duplicates():
+    """Points that sit on another point of the SAME piece (touching pieces
+    may share positions)."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0
+    lo, hi, closed, vol, lab = _piece_arrays()
+    used = np.flatnonzero(t.used)
+    owner = np.zeros(t.npts, dtype=np.int64)
+    owner[t.pt] = t.flabel[t.fid]
+    cells = np.round(t.P[used] / t.tol).astype(np.int64)
+    keyed = np.concatenate([cells, owner[used][:, None]], axis=1)
+    return int(len(keyed) - len(np.unique(keyed, axis=0)))
+
+
+def closed_piece_share():
+    t = topo()
+    if not t.F:
+        return 0.0
+    closed = _piece_arrays()[2]
+    return float(closed.sum()) / len(closed)
+
+
+def intersections(tol=0.0005):
+    """[polygons crossing inside one piece, crossings between different pieces].
+    Every piece is first pulled in by `tol` along its normals, so pieces that
+    only touch (flush faces, bricks in a bond) do not count."""
+    key = ("isect", tol)
+    if key in _CACHE:
+        return _CACHE[key]
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return [0, 0]
+    pn = np.stack([np.bincount(t.pt, t.Nf[t.fid, k] * t.area[t.fid], minlength=t.npts) for k in range(3)], axis=1)
+    length = np.linalg.norm(pn, axis=1)
+    pn = pn / np.where(length > 0, length, 1.0)[:, None]
+    shrunk = hou.Geometry(flat())
+    raw = shrunk.pointFloatAttribValuesAsString("P")
+    item = len(raw) // (t.npts * 3)
+    dtype = np.float32 if item == 4 else np.float64
+    shrunk.setPointFloatAttribValuesFromString("P", (t.P - pn * tol).astype(dtype).tobytes())
+    verb = hou.sopNodeTypeCategory().nodeVerb("intersectionanalysis")
+    verb.setParms({"useproxtol": 0})
+    out = hou.Geometry()
+    verb.execute(out, [shrunk])
+    count = out.intrinsicValue("pointcount")
+    result = [0, 0]
+    if count:
+        pts = _array(out.pointFloatAttribValuesAsString("P"), count, 3, "f").astype(np.float64)
+        lo, hi, _closed, _vol, _lab = _piece_arrays()
+        for i in range(0, count, 400):
+            p = pts[i:i + 400]
+            inside = ((p[:, None, :] >= lo[None] - 1e-6) & (p[:, None, :] <= hi[None] + 1e-6)).all(axis=2).sum(axis=1)
+            result[1] += int((inside >= 2).sum())
+            result[0] += int((inside < 2).sum())
+    _CACHE[key] = result
+    return result
+
+
+def self_intersections():
+    return intersections()[0]
+
+
+def interpenetrations():
+    return intersections()[1]
+
+
+def thin_solids(low=0.002, high=0.02):
+    """Closed pieces whose smallest dimension is between `low` and `high` metres."""
+    t = topo()
+    if not t.F:
+        return 0
+    lo, hi, closed, vol, _lab = _piece_arrays()
+    thin = (hi - lo).min(axis=1)
+    return int((closed & (thin >= low) & (thin <= high) & (vol > 0)).sum())
+
+
+def _prim_strings(name):
+    geo = flat()
+    if geo.findPrimAttrib(name) is None or geo.findPrimAttrib(name).dataType() != hou.attribData.String:
+        return []
+    return list(geo.primStringAttribValues(name))
+
+
+def labelled_parts():
+    """Distinct values of the `name`, `shop_materialpath` or `material` primitive
+    attribute, whichever tells most parts apart."""
+    return max(len(set(_prim_strings("name"))), len(set(_prim_strings("shop_materialpath"))),
+               len(set(_prim_strings("material"))))
+
+
+def parts():
+    """Distinct parts the model tells apart: labelled parts or displayed objects."""
+    return max(labelled_parts(), len(shown()))
+
+
+def looks_fractured():
+    """True if it already looks like fracture output: the names a fracture
+    gives its pieces (piece0, wall-0-3) or says outright. A wall laid from
+    hundreds of named bricks is a model, not a fracture, so counts say nothing."""
+    import re
+    names = set(_prim_strings("name"))
+    return any(re.search(r"frag|chunk|shard|fracture|piece_?\d|-\d+-\d+$", n, re.I)
+               for n in names)
+
+
+def fracture_proof():
+    """Run a real concrete fracture on everything displayed, in a scratch
+    object that is deleted afterwards, and measure it.
+    Returns [pieces before, pieces after, share of the new pieces that are
+    closed, volume after over volume before]."""
+    import os
+    import tempfile
+    t = topo()
+    if not t.F:
+        return [0, 0, 0.0, 0.0]
+    before = [pieces(), enclosed_volume()]
+    path = os.path.join(tempfile.gettempdir(), "copilot_fracture_proof.bgeo")
+    flat().saveToFile(path)
+    scratch = hou.node("/obj").createNode("geo", "__fracture_proof")
+    try:
+        src = scratch.createNode("file")
+        src.parm("file").set(path)
+        node = scratch.createNode("rbdmaterialfracture")
+        node.setInput(0, src)
+        out = node.geometry()
+        packed = sum(out.countPrimType(n) for n in ("PackedGeometry", "PackedFragment"))
+        saved = dict(_CACHE)
+        try:
+            _CACHE.clear()
+            geo = hou.Geometry()
+            hou.sopNodeTypeCategory().nodeVerb("unpack").execute(geo, [out])
+            _CACHE["flat"] = geo
+            after = pieces()
+            share = closed_piece_share()
+            volume = enclosed_volume()
+        finally:
+            _CACHE.clear()
+            _CACHE.update(saved)
+    finally:
+        scratch.destroy()
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return [before[0], max(packed, after), share, volume / before[1] if before[1] else 0.0]
+
+
 def run_checks(checks):
+    _CACHE.clear()
     out = []
     for check in checks:
         try:

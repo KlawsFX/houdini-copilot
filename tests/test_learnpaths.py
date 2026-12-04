@@ -20,7 +20,13 @@ os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())
 from houdini_copilot import learnpaths, runner  # noqa: E402
 
 SLUGS = {"houdini-basics", "vex-basics", "pyro-basics", "rbd-basics",
-         "vellum-basics", "solaris-karma-basics"}
+         "vellum-basics", "solaris-karma-basics",
+         # The craft of a finished shot, one path per look playbook.
+         "layering-an-effect", "set-dressing", "lighting-a-scene",
+         "camera-and-lens",
+         # Modeling to a finished standard, one path per modeling playbook.
+         "hard-surface-modeling", "organic-modeling", "curves-and-profiles",
+         "modeling-buildings", "finishing-a-model", "fracture-ready-models"}
 
 GOOD = """\
 ---
@@ -80,7 +86,7 @@ class Parsing(unittest.TestCase):
 
 
 class Shipped(unittest.TestCase):
-    def test_all_six_paths_exist(self):
+    def test_all_the_paths_exist(self):
         self.assertEqual({p["slug"] for p in learnpaths.all_paths()}, SLUGS)
 
     def test_every_path_is_well_formed(self):

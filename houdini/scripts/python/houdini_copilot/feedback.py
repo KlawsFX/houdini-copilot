@@ -10,18 +10,23 @@ before anything is sent (`preview`).
 
 The hub is the same optional endpoint the shared library uses
 (sharing.endpoint). Without one, `save_local` writes the report to a file the
-user can email. The update check asks the same hub for the latest version at
-most once a day. Nothing here raises to the caller.
+user can email. The update check asks GitHub's releases (the hub as the
+fallback) for the latest version at most once an hour, and a copy the Setup
+installed can download and run the new Setup itself. Nothing here raises to
+the caller except the download and install steps, which raise UpdateError.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import platform
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -41,7 +46,7 @@ MAX_TOOLS = 25
 MAX_TOOL_NAME = 80
 MAX_TOOL_ERROR = 300
 MAX_SHORT = 120                 # versions, names of engines, models, GPUs
-CHECK_EVERY = 24 * 3600
+CHECK_EVERY = 3600              # GitHub allows 60 anonymous calls an hour
 TIMEOUT = 20                    # overall deadline of the version check
 
 
@@ -265,6 +270,44 @@ def save_local(report: dict) -> Path:
 
 
 # ----------------------------------------------------------- update check
+#
+# The newest release is asked of GitHub, where the releases are public, with
+# the hub's /v1/version as the fallback when GitHub cannot be reached. The
+# request carries nothing about the user. Three things are read from GitHub's
+# answer: the version, and the size and SHA-256 of that version's Setup.
+# Every link is built here from the version, never taken from an answer.
+
+RELEASES_API = "https://api.github.com/repos/KlawsFX/houdini-copilot/releases/latest"
+DOWNLOAD_PAGE = "https://github.com/KlawsFX/houdini-copilot/"
+SETUP_NAME = "HoudiniCopilot-Setup-{}.exe"
+MAX_API_BYTES = 2 * 1024 * 1024     # GitHub's answer, release notes included
+MAX_SETUP_BYTES = 300 * 1024 * 1024
+DOWNLOAD_DEADLINE = 20 * 60         # seconds for the whole Setup download
+DOWNLOAD_TIMEOUT = 30               # one connect or one read
+# Where a release download may go: GitHub sends it on to its file servers.
+RELEASE_HOSTS = ("github.com", "objects.githubusercontent.com",
+                 "release-assets.githubusercontent.com")
+SETUP_FLAGS = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+_VERSION_TEXT = re.compile(r"[0-9]{1,4}(\.[0-9]{1,4}){1,3}", re.ASCII)
+_RELEASE_TAG = re.compile(r"releases/tag/v([0-9]{1,4}(?:\.[0-9]{1,4}){1,3})", re.ASCII)
+_SHA256 = re.compile(r"(?:sha256:)?([0-9a-f]{64})", re.ASCII)
+
+
+class UpdateError(Exception):
+    """A download or install that did not happen; the text is for the user."""
+
+
+def releases_api() -> str:
+    """GitHub's latest-release address, '' when it must not be asked.
+
+    HOUDINI_COPILOT_RELEASES_URL overrides it, and set to nothing switches
+    it off. A redirected Copilot folder (HOUDINI_COPILOT_HOME: tests and
+    sandboxes) never asks GitHub unless an address is given as well."""
+    value = os.environ.get("HOUDINI_COPILOT_RELEASES_URL")
+    if value is None:
+        value = "" if os.environ.get("HOUDINI_COPILOT_HOME") else RELEASES_API
+    return value.strip()
+
 
 def _cache_path() -> Path:
     return runner.WORK_DIR / "version.json"
@@ -278,16 +321,14 @@ def _read_cache() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-# The hub names a version, nothing else: the link is built here, so it can
-# only ever be the release page of that version (tag "v<version>") in the
-# official releases repository. The URL the hub sends is not read.
-DOWNLOAD_PAGE = "https://github.com/KlawsFX/houdini-copilot/"
-_VERSION_TEXT = re.compile(r"[0-9]{1,4}(\.[0-9]{1,4}){1,3}", re.ASCII)
-_RELEASE_TAG = re.compile(r"releases/tag/v([0-9]{1,4}(?:\.[0-9]{1,4}){1,3})", re.ASCII)
-
-
 def release_url(version: str) -> str:
     return DOWNLOAD_PAGE + "releases/tag/v" + version
+
+
+def setup_url(version: str) -> str:
+    """The Setup of `version` in the official releases."""
+    return (DOWNLOAD_PAGE + "releases/download/v" + version + "/"
+            + SETUP_NAME.format(version))
 
 
 def safe_download_url(url) -> str:
@@ -298,9 +339,22 @@ def safe_download_url(url) -> str:
     return url if found else ""
 
 
-def _info(version, url=None) -> dict | None:
+def _digest(value) -> str:
+    """The hex of 'sha256:<64 hex>' (or of the bare hex), else ''."""
+    if not isinstance(value, str):
+        return ""
+    found = _SHA256.fullmatch(value.strip().lower())
+    return found.group(1) if found else ""
+
+
+def _asset_size(value) -> int:
+    return value if type(value) is int and 0 < value <= MAX_SETUP_BYTES else 0
+
+
+def _info(version, url=None, size=None, sha256=None) -> dict | None:
     """{"version", "url"} for a plain dotted version ('v' allowed in front,
-    which is dropped); the link is built, `url` is ignored."""
+    which is dropped), plus "size" and "sha256" of its Setup when both are
+    sound. The link is built; `url` is ignored."""
     if not isinstance(version, str):
         return None
     text = version.strip()
@@ -308,42 +362,94 @@ def _info(version, url=None) -> dict | None:
         text = text[1:]
     if not _VERSION_TEXT.fullmatch(text):
         return None
-    return {"version": text, "url": release_url(text)}
+    info = {"version": text, "url": release_url(text)}
+    size, sha256 = _asset_size(size), _digest(sha256)
+    if size and sha256:
+        info.update(size=size, sha256=sha256)
+    return info
+
+
+def _from_github(body) -> dict | None:
+    """The release in GitHub's latest-release answer, or None."""
+    if not isinstance(body, dict) or body.get("draft") or body.get("prerelease"):
+        return None
+    tag = body.get("tag_name")
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        return None
+    info = _info(tag)
+    if info is None:
+        return None
+    wanted = SETUP_NAME.format(info["version"])
+    assets = body.get("assets")
+    for asset in assets if isinstance(assets, list) else []:
+        if isinstance(asset, dict) and asset.get("name") == wanted:
+            return _info(info["version"], size=asset.get("size"),
+                         sha256=asset.get("digest"))
+    return info
+
+
+def _ask(url: str, headers: dict, limit: int):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "houdini-copilot", **headers})
+    with sharing.open_url(request, timeout=TIMEOUT) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("the answer is too large")
+    return json.loads(data.decode("utf-8"))
+
+
+def _from_cache(data: dict) -> dict | None:
+    return _info(data.get("version"), size=data.get("size"),
+                 sha256=data.get("sha256"))
 
 
 def latest(force: bool = False) -> dict | None:
-    """{"version", "url"} of the newest release, asked of the hub at most
-    once a day. None without a hub, or when nothing is known."""
+    """{"version", "url"} of the newest release (with "size" and "sha256"
+    of its Setup when GitHub gave them). A check that worked is reused for
+    CHECK_EVERY; a failed one is not remembered, so the next launch asks
+    again. None when contact is off, before the first-run notice, or when
+    nothing is known."""
     try:
+        prefs = sharing.prefs()
         # A second guard behind the panel's: no request before the notice.
-        if not sharing.available() or not sharing.prefs()["noticed"]:
+        if prefs["offline"] or not prefs["noticed"]:
             return None
-        where = sharing.endpoint()
+        releases = releases_api()
+        hub = sharing.endpoint() if sharing.available() else ""
+        if not releases and not hub:
+            return None
         cache = _read_cache()
-        if cache.get("endpoint") != where:
+        if cache.get("endpoint") != hub or cache.get("releases", "") != releases:
             cache = {}
         checked = cache.get("checked")
         if (not force and isinstance(checked, (int, float))
                 and 0 <= time.time() - checked < CHECK_EVERY):
-            return _info(cache.get("version"), cache.get("url"))
+            return _from_cache(cache)
         found = None
-        try:
-            request = urllib.request.Request(
-                where + "/v1/version", headers={"User-Agent": "houdini-copilot"})
-            with sharing.open_url(request, timeout=TIMEOUT) as response:
-                body = json.loads(response.read(64 * 1024).decode("utf-8"))
-            if isinstance(body, dict):
-                found = _info(body.get("version"), body.get("url")) or {
-                    "version": "", "url": ""}
-        except Exception:
-            found = None
-        # A failed check is remembered too, so it is not retried all day.
-        kept = found if found is not None else {
-            "version": cache.get("version", ""), "url": cache.get("url", "")}
+        if releases:
+            try:
+                body = _ask(releases, {"Accept": "application/vnd.github+json",
+                                       "X-GitHub-Api-Version": "2022-11-28"},
+                            MAX_API_BYTES)
+                if isinstance(body, dict):
+                    found = _from_github(body) or {"version": ""}
+            except Exception:
+                found = None
+        if found is None and hub:
+            try:
+                body = _ask(hub + "/v1/version", {}, 64 * 1024)
+                if isinstance(body, dict):
+                    found = _info(body.get("version")) or {"version": ""}
+            except Exception:
+                found = None
+        if found is None:
+            return _from_cache(cache)     # the last answer, not renewed
         runner.WORK_DIR.mkdir(parents=True, exist_ok=True)
-        _cache_path().write_text(json.dumps(
-            {"endpoint": where, "checked": time.time(), **kept}), encoding="utf-8")
-        return _info(kept["version"], kept["url"])
+        _cache_path().write_text(json.dumps({
+            "endpoint": hub, "releases": releases, "checked": time.time(),
+            "version": found.get("version", ""), "size": found.get("size", 0),
+            "sha256": found.get("sha256", "")}), encoding="utf-8")
+        return _from_cache(found)
     except Exception:
         return None
 
@@ -383,3 +489,194 @@ def update_available(current: str | None = None) -> dict | None:
         return info if is_newer(info["version"], current or _version()) else None
     except Exception:
         return None
+
+
+# ------------------------------------------------------- one-click update
+#
+# Only a copy the Windows Setup installed updates itself: the Setup of the
+# new version is downloaded from the official releases, checked against the
+# size and SHA-256 GitHub published for it, and run silently over the same
+# folder. A developer checkout, or macOS and Linux, opens the release page.
+
+NO_DIGEST = ("This release has no checksum to check the download against, "
+             "so it was not installed.")
+BAD_DIGEST = ("The download did not match the release, so it was deleted "
+              "and nothing was installed.")
+
+
+def updates_dir() -> Path:
+    return runner.WORK_DIR / "updates"
+
+
+def install_kind(root=None, system: str | None = None) -> str:
+    """'setup' for a copy the Windows Setup installed, 'dev' for a git
+    checkout, 'other' for the rest (a zip copy, macOS, Linux)."""
+    try:
+        root = Path(root or runner.REPO_ROOT)
+        if (root / ".git").exists():
+            return "dev"
+        if (system or platform.system()) == "Windows" \
+                and (root / "unins000.exe").is_file():
+            return "setup"
+    except Exception:
+        pass
+    return "other"
+
+
+def allowed_url(url, hosts=RELEASE_HOSTS, schemes=("https",)) -> bool:
+    """`url` uses one of `schemes`, names one of `hosts` exactly, and has no
+    user name, password or odd port."""
+    if not isinstance(url, str) or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    scheme = parts.scheme.lower()
+    if scheme not in schemes or parts.username is not None or parts.password is not None:
+        return False
+    if (parts.hostname or "") not in hosts:
+        return False
+    return port is None or scheme != "https" or port == 443
+
+
+class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the release hosts, over the same rules."""
+
+    max_redirections = 5
+
+    def __init__(self, hosts, schemes):
+        super().__init__()
+        self.hosts, self.schemes = tuple(hosts), tuple(schemes)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if not allowed_url(target, self.hosts, self.schemes):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "redirect to another site refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def clean_downloads(keep: str = "", folder=None) -> None:
+    """Delete old Setups and half downloads; `keep` names a file to spare."""
+    folder = Path(folder or updates_dir())
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if keep and path.name == keep:
+            continue
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass                    # a Setup that is still running
+
+
+def download_setup(info, folder=None, progress=None, opener=None,
+                   hosts=RELEASE_HOSTS, schemes=("https",), url: str | None = None,
+                   cap: int = MAX_SETUP_BYTES,
+                   deadline: float = DOWNLOAD_DEADLINE) -> Path:
+    """Download the Setup of the release `info` (from latest()) and return
+    its path. It is checked against the published size and SHA-256 before it
+    is kept. Raises UpdateError with a sentence for the user; nothing is left
+    on disk then. `opener`, `url`, `hosts` and `schemes` are for tests."""
+    info = info if isinstance(info, dict) else {}
+    checked = _info(info.get("version"), size=info.get("size"),
+                    sha256=info.get("sha256"))
+    if checked is None:
+        raise UpdateError("The new version could not be read.")
+    if not checked.get("sha256"):
+        raise UpdateError(NO_DIGEST)
+    size, version = checked["size"], checked["version"]
+    if size > cap:
+        raise UpdateError("The new Setup is larger than expected, so it was "
+                          "not downloaded.")
+    url = url or setup_url(version)
+    if not allowed_url(url, hosts, schemes):
+        raise UpdateError("The download address is not an official release.")
+    folder = Path(folder or updates_dir())
+    name = SETUP_NAME.format(version)
+    final, part = folder / name, folder / (name + ".part")
+    opener = opener or urllib.request.build_opener(_ReleaseRedirect(hosts, schemes))
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "houdini-copilot", "Accept": "application/octet-stream"})
+    started = time.monotonic()
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        clean_downloads(folder=folder)
+        with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as response:
+            if not allowed_url(response.geturl(), hosts, schemes):
+                raise UpdateError("The download was sent to another site, so it "
+                                  "was stopped.")
+            length = (response.headers.get("Content-Length") or "").strip()
+            if length.isdigit() and int(length) != size:
+                raise UpdateError(BAD_DIGEST)
+            with open(part, "wb") as out:
+                while True:
+                    if time.monotonic() - started > deadline:
+                        raise UpdateError("The download took too long. Try "
+                                          "again later.")
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    done += len(chunk)
+                    if done > size or done > cap:
+                        raise UpdateError(BAD_DIGEST)
+                    digest.update(chunk)
+                    out.write(chunk)
+                    if progress is not None:
+                        progress(done, size)
+        if done != size or digest.hexdigest() != checked["sha256"]:
+            raise UpdateError(BAD_DIGEST)
+        os.replace(part, final)
+        return final
+    except UpdateError:
+        _remove(part)
+        raise
+    except Exception as exc:
+        _remove(part)
+        reason = getattr(exc, "reason", None) or exc
+        raise UpdateError(f"The download failed ({str(reason)[:120]}).") from None
+
+
+def _remove(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def setup_command(path, root=None) -> list:
+    """The command that installs the Setup at `path` silently over `root`
+    (default: this copy's folder)."""
+    return [str(path), *SETUP_FLAGS, f"/DIR={Path(root or runner.REPO_ROOT)}"]
+
+
+def _spawn(command: list):
+    """Start the Setup on its own, so it outlives Houdini closing."""
+    import subprocess
+    flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, close_fds=True,
+                   cwd=str(Path(command[0]).parent))
+    try:
+        return subprocess.Popen(command, creationflags=flags | 0x01000000,
+                                **options)      # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        return subprocess.Popen(command, creationflags=flags, **options)
+
+
+def launch_setup(path, root=None, launcher=None):
+    """Run the downloaded Setup silently over this copy; returns what the
+    launcher returns (a Popen by default). Raises UpdateError."""
+    command = setup_command(path, root)
+    try:
+        return (launcher or _spawn)(command)
+    except Exception as exc:
+        raise UpdateError(f"The Setup could not be started ({str(exc)[:120]}).") from None

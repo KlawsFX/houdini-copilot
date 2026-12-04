@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())
 
-from houdini_copilot import feedback, runner, sharing, sharing_schema  # noqa: E402
+from houdini_copilot import feedback, guard, runner, sharing, sharing_schema  # noqa: E402
+from houdini_copilot import policy as policy_module  # noqa: E402
 
 
 TAG = '"%s"' % ("ab12" * 8)      # the shape the server sends: 32 hex digits
@@ -684,18 +685,21 @@ class EtagShape(Base):
 
 
 class CollectOnly(unittest.TestCase):
-    """READ_SHARED is False in this beta: recipes go up, none come down."""
+    """With READ_SHARED switched off, recipes go up and none come down."""
 
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.pack = self.home / "shared" / "pack" / "pack.jsonl"
         for patch in (mock.patch.object(runner, "WORK_DIR", self.home),
                       mock.patch.object(runner, "SHARED_PACK", self.pack),
+                      mock.patch.object(sharing, "READ_SHARED", self.READING),
                       mock.patch.object(sharing, "pack_path", lambda: self.pack)):
             patch.start()
             self.addCleanup(patch.stop)
         self.addCleanup(os.environ.pop, "HOUDINI_COPILOT_SHARE_URL", None)
         sharing.set_prefs(noticed=True)
+
+    READING = False
 
     def plant(self):
         self.pack.parent.mkdir(parents=True, exist_ok=True)
@@ -703,9 +707,6 @@ class CollectOnly(unittest.TestCase):
             json.dumps(record("planted zorblax grid")) + "\n", encoding="utf-8")
         sharing._stamp_path(self.pack).write_text(sharing._rules(), encoding="utf-8")
         self.pack.with_suffix(".etag").write_text(TAG)
-
-    def test_the_flag_is_off(self):
-        self.assertFalse(sharing.READ_SHARED)
 
     def test_sync_makes_no_request_and_removes_an_old_pack(self):
         stand = Stand(lambda h, m: reply(h, 200, b"{}\n"))
@@ -758,9 +759,181 @@ class CollectOnly(unittest.TestCase):
         with mock.patch.object(sharing, "READ_SHARED", True):
             self.assertIn("other Copilot users shared", policy.shared_prompt())
 
-    def test_the_notice_says_recipes_are_only_collected(self):
-        self.assertIn("For now recipes are only collected", sharing.NOTICE)
-        self.assertNotIn("every user's assistant", sharing.NOTICE)
+class ReadShared(CollectOnly):
+    """Reading is on: published recipes reach the assistant, and a
+    conversation that read one is marked so Houdini asks before code runs."""
+
+    READING = True
+
+    # The collect-only cases do not apply with reading on.
+    test_sync_makes_no_request_and_removes_an_old_pack = None
+    test_a_planted_pack_is_never_searched = None
+    test_own_recipes_are_still_found = None
+    test_shared_ready_needs_an_own_recipe = None
+    test_the_prompt_matches_the_mode = None
+
+    def test_reading_is_what_ships(self):
+        import importlib
+        self.assertTrue(importlib.reload(sharing).READ_SHARED)
+
+    def test_the_notice_says_what_comes_back(self):
+        self.assertIn("reviewed by a person before it is published", sharing.NOTICE)
+        self.assertIn("asks you before it runs any Python or HScript", sharing.NOTICE)
+        self.assertNotIn("only collected", sharing.NOTICE)
+
+    def test_the_pack_counts_and_the_prompt_says_whose_recipes(self):
+        from houdini_copilot import policy
+        self.plant()
+        self.assertTrue(runner.shared_ready())
+        self.assertIn("other Copilot users shared", policy.shared_prompt())
+        self.assertIn("stranger", policy.shared_prompt())
+
+    def test_a_shared_recipe_marks_the_conversation(self):
+        self.plant()
+        mark = runner.shared_mark("0b1c-session")
+        self.assertEqual(mark.parent, self.home / "shared" / "read")
+        found = sharing.search_marked("zorblax", path=self.pack, mark=mark)
+        self.assertIn("zorblax", found)
+        self.assertTrue(mark.exists())
+
+    def test_an_own_recipe_marks_nothing(self):
+        self.plant()
+        sharing.keep(record("my own flurbix grid"))
+        mark = self.home / "shared" / "read" / "s.mark"
+        self.assertIn("flurbix", sharing.search_marked("flurbix", path=self.pack, mark=mark))
+        self.assertFalse(mark.exists())
+
+    def test_without_a_mark_only_own_recipes_are_searched(self):
+        self.plant()
+        sharing.keep(record("my own flurbix grid"))
+        self.assertIn("No recipe matches", sharing.search_marked("zorblax", path=self.pack))
+        self.assertNotIn("zorblax", sharing.search_marked("grid", path=self.pack, limit=5))
+        self.assertIn("flurbix", sharing.search_marked("flurbix grid", path=self.pack))
+        # A mark that cannot be written is the same as none.
+        blocker = self.home / "blocker"
+        blocker.write_text("a file, not a folder")
+        found = sharing.search_marked("grid", path=self.pack, limit=5,
+                                      mark=blocker / "s.mark")
+        self.assertNotIn("zorblax", found)
+        self.assertIn("flurbix", found)
+
+    def test_the_knowledge_server_is_told_the_conversation(self):
+        config = self.home / "mcp.json"
+        config.write_text(json.dumps({"mcpServers": {
+            policy_module.LIBRARY_SERVER: {"command": "x", "args": [], "env": {"A": "1"}},
+            policy_module.SERVER: {"command": "y", "args": []}}}))
+        mark = runner.bind_session(config, "abc-123/../evil")
+        self.assertEqual(mark.name, "abc-123evil.mark")
+        env = json.loads(config.read_text())["mcpServers"][policy_module.LIBRARY_SERVER]["env"]
+        self.assertEqual(env, {"A": "1", "HOUDINI_COPILOT_SHARED_MARK": str(mark)})
+        runner.bind_session(self.home / "missing.json", "s")      # never raises
+
+
+class AskBeforeCode(unittest.TestCase):
+    """Once a conversation read a shared recipe, the user decides what code
+    runs (guard.py)."""
+
+    def setUp(self):
+        self.mark = Path(tempfile.mkdtemp()) / "s.mark"
+        self.asked, self.answer, self.ran = [], "no", []
+        for patch in (mock.patch.object(guard, "_shared_mark", self.mark),
+                      mock.patch.object(guard, "_allowed", set()),
+                      mock.patch.object(guard, "ask", self.ask)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def ask(self, what, code):
+        self.asked.append((what, code))
+        return self.answer
+
+    def call(self, name, /, **params):
+        def handler(**given):
+            self.ran.append(name)
+            return "done"
+        return guard._gated(handler, name)(**params)
+
+    def test_nothing_is_asked_before_a_shared_recipe_was_read(self):
+        self.assertEqual(self.call("code.execute_python", code="print(1)"), "done")
+        self.assertEqual(self.asked, [])
+
+    def test_code_is_shown_and_a_no_stops_it(self):
+        self.mark.write_text("1")
+        with self.assertRaises(PermissionError) as caught:
+            self.call("code.execute_python", code="import os")
+        self.assertIn("did not allow", str(caught.exception))
+        self.assertEqual(self.asked, [("run this code", "import os")])
+        self.assertEqual(self.ran, [])
+        with self.assertRaises(PermissionError):
+            self.call("code.execute_hscript", command="opcf /obj")
+        self.assertEqual(self.asked[-1], ("run this HScript", "opcf /obj"))
+
+    def test_a_yes_runs_it_and_the_next_call_is_asked_again(self):
+        self.mark.write_text("1")
+        self.answer = "run"
+        self.call("code.execute_python", code="a = 1")
+        self.call("code.execute_python", code="b = 2")
+        self.assertEqual(len(self.asked), 2)
+        self.assertEqual(self.ran, ["code.execute_python"] * 2)
+
+    def test_run_all_is_for_this_conversation_only(self):
+        self.mark.write_text("1")
+        self.answer = "all"
+        self.call("code.execute_python", code="a = 1")
+        self.call("code.execute_python", code="b = 2")
+        self.assertEqual(len(self.asked), 1)
+        other = self.mark.with_name("other.mark")
+        other.write_text("1")
+        with mock.patch.object(guard, "_shared_mark", other):
+            self.call("code.execute_python", code="c = 3")
+        self.assertEqual(len(self.asked), 2)
+
+    def test_with_nobody_to_ask_nothing_runs(self):
+        self.mark.write_text("1")
+        self.answer = "none"
+        with self.assertRaises(PermissionError) as caught:
+            self.call("code.execute_python", code="a = 1")
+        self.assertIn("nobody is there", str(caught.exception))
+        self.assertEqual(self.ran, [])
+
+    def test_scripts_planted_through_other_tools_are_asked_about_too(self):
+        self.mark.write_text("1")
+        for command, params in (
+                ("parameters.set_parameter",
+                 {"node_path": "/obj/a/py", "parm_name": "python", "value": "import os"}),
+                ("parameters.set_parameters",
+                 {"node_path": "/out/r", "parms": {"prerender": "import os"}}),
+                ("parameters.set_expression", {"node_path": "/obj/a", "parm_name": "tx",
+                                               "expression": "hou.frame()", "language": "python"}),
+                ("hda.set_hda_section_content", {"node_path": "/obj/a", "content": "x = 1",
+                                                 "section_name": "PythonModule"}),
+                ("graph.build_network", {"parent": "/obj", "nodes": [
+                    {"type": "python", "parms": {"python": "import os"}}]})):
+            before = len(self.asked)
+            with self.assertRaises(PermissionError, msg=command):
+                self.call(command, **params)
+            self.assertEqual(len(self.asked), before + 1, command)
+
+    def test_ordinary_building_is_never_asked_about(self):
+        self.mark.write_text("1")
+        for command, params in (
+                ("nodes.create_node", {"parent": "/obj", "node_type": "python",
+                                       "name": "pythonscript1"}),
+                ("parameters.set_parameter",
+                 {"node_path": "/obj/a/w", "parm_name": "snippet", "value": "@P.y = 0;"}),
+                ("parameters.set_expression", {"node_path": "/obj/a", "parm_name": "tx",
+                                               "expression": "$F", "language": "hscript"}),
+                ("vex.set_wrangle_code", {"node_path": "/obj/a/w", "code": "@Cd = 1;"}),
+                ("hda.set_hda_section_content", {"node_path": "/obj/a", "content": "text",
+                                                 "section_name": "Help"}),
+                ("geometry.get_geometry_info", {"node_path": "/obj/a"})):
+            self.assertEqual(self.call(command, **params), "done", command)
+        self.assertEqual(self.asked, [])
+
+    def test_test_rigs_are_let_through(self):
+        self.mark.write_text("1")
+        with guard.trusted():
+            self.assertEqual(self.call("code.execute_python", code="a = 1"), "done")
+        self.assertEqual(self.asked, [])
 
 
 if __name__ == "__main__":

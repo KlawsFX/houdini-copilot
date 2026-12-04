@@ -605,7 +605,7 @@ class VersionTests(_Base):
         feedback.latest(force=True)
         self.assertEqual(feedback.update_available()["version"], "999.0.0")
 
-    def test_the_check_runs_once_a_day(self):
+    def test_the_check_runs_once_an_hour(self):
         self.serve("0.5.0", "https://example.com/a")
         self.assertEqual(feedback.latest()["version"], "0.5.0")
         os.environ["COPILOT_LATEST_VERSION"] = "0.6.0"      # server answers anew
@@ -617,7 +617,7 @@ class VersionTests(_Base):
         data["checked"] = time.time() - feedback.CHECK_EVERY - 5
         cache.write_text(json.dumps(data), encoding="utf-8")
         os.environ["COPILOT_LATEST_VERSION"] = "0.7.0"
-        self.assertEqual(feedback.latest()["version"], "0.7.0")   # a day later
+        self.assertEqual(feedback.latest()["version"], "0.7.0")   # an hour later
 
     def test_a_cache_from_another_hub_is_ignored(self):
         self.serve("0.5.0", "")
@@ -625,18 +625,18 @@ class VersionTests(_Base):
         self.serve("0.8.0", "")                     # a different port
         self.assertEqual(feedback.latest()["version"], "0.8.0")
 
-    def test_a_failed_check_keeps_the_last_answer_and_waits(self):
+    def test_a_failed_check_keeps_the_last_answer_and_asks_again(self):
         self.serve("0.5.0", "")
         feedback.latest()
         cache = self.home / "version.json"
         data = json.loads(cache.read_text("utf-8"))
         data["checked"] = 0
-        cache.write_text(json.dumps(data), encoding="utf-8")
         os.environ["HOUDINI_COPILOT_SHARE_URL"] = "http://127.0.0.1:9"
         data["endpoint"] = "http://127.0.0.1:9"
         cache.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(feedback.latest()["version"], "0.5.0")
-        self.assertGreater(json.loads(cache.read_text("utf-8"))["checked"], 1)
+        # Not remembered as a check: the next launch asks again.
+        self.assertEqual(json.loads(cache.read_text("utf-8"))["checked"], 0)
 
     def test_no_version_set_means_no_update(self):
         self.serve("", "")

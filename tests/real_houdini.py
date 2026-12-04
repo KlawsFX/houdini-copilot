@@ -311,7 +311,9 @@ class RealHoudini(unittest.TestCase):
         for book in books:
             self.assertTrue(book["nodes"], book["slug"] + " lists no nodes")
             words = len(book["body"].split())
-            self.assertTrue(120 <= words <= 700, f"{book['slug']}: {words} words")
+            # A workflow fits in 700 words; the playbooks that are a table of
+            # recipes per scene or shot (lighting-scenes, cinematography) get 1000.
+            self.assertTrue(120 <= words <= 1000, f"{book['slug']}: {words} words")
 
     def test_a_pyro_preset_builds_a_setup_that_burns(self):
         built = data(houdini.execute("workflow.setup_pyro_sim", {
@@ -625,6 +627,239 @@ class RealHoudini(unittest.TestCase):
         self.assertTrue(nodes["/obj/tidy/bad"]["errors"])
         self.assertEqual(report["error_nodes"], ["/obj/tidy/bad"])
         self.assertFalse(report["healthy"])
+
+    def test_geometry_info_reads_what_is_inside_a_volume(self):
+        # An empty dust volume and a full one have the same counts: only the
+        # value range tells them apart.
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "fog"}))
+        data(houdini.execute("graph.build_network", {
+            "parent_path": "/obj/fog", "nodes": [
+                {"type": "sphere", "name": "ball"},
+                {"type": "isooffset", "name": "volume", "inputs": ["ball"]},
+                {"type": "vdbfrompolygons", "name": "vdb", "inputs": ["ball"]},
+                {"type": "merge", "name": "both", "inputs": ["ball", "volume", "vdb"]}]}))
+        info = data(houdini.execute("geometry.get_geometry_info", {
+            "node_path": "/obj/fog/both"}))
+        kinds = {v["kind"]: v for v in info["volumes"]}
+        self.assertEqual(sorted(kinds), ["vdb", "volume"])
+        self.assertEqual(kinds["volume"]["max"], 1.0)
+        self.assertGreater(kinds["volume"]["voxels"], 0)
+        self.assertEqual(kinds["vdb"]["name"], "surface")
+        self.assertLess(kinds["vdb"]["min"], 0)        # a signed distance field
+        self.assertGreater(kinds["vdb"]["voxels"], 0)
+        plain = data(houdini.execute("geometry.get_geometry_info", {
+            "node_path": "/obj/fog/ball"}))
+        self.assertNotIn("volumes", plain)
+
+    def test_check_model_measures_known_shapes(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "shapes"}))
+        data(houdini.execute("graph.build_network", {
+            "parent_path": "/obj/shapes", "nodes": [
+                {"type": "box", "name": "box"},
+                {"type": "blast", "name": "open", "inputs": ["box"],
+                 "parms": {"group": "0"}},
+                {"type": "reverse", "name": "inside_out", "inputs": ["box"]},
+                {"type": "sphere", "name": "tri_sphere",
+                 "parms": {"type": 1, "freq": 6}},
+                {"type": "polybevel::3.0", "name": "bevelled", "inputs": ["box"],
+                 "parms": {"offset": 0.05}},
+                {"type": "uvunwrap", "name": "uvs", "inputs": ["bevelled"]},
+                {"type": "grid", "name": "grid"}]}))
+        # Two points doubled (a seam left unfused) and three faces on one edge.
+        value("g = hou.node('/obj/shapes')\n"
+              "dup = g.createNode('python', 'doubled')\n"
+              "dup.setInput(0, g.node('box'))\n"
+              "dup.parm('python').set('''geo = hou.pwd().geometry()\n"
+              "f = geo.prim(1)\n"
+              "pts = [v.point() for v in f.vertices()]\n"
+              "for i in (0, 3):\n"
+              "    p = geo.createPoint()\n"
+              "    p.setPosition(pts[i].position())\n"
+              "    pts[i] = p\n"
+              "poly = geo.createPolygon()\n"
+              "for p in pts:\n"
+              "    poly.addVertex(p)\n"
+              "geo.deletePrims([f])\n''')\n"
+              "t = g.createNode('python', 'tjunction')\n"
+              "t.parm('python').set('''geo = hou.pwd().geometry()\n"
+              "P = [(0,0,0),(0,1,0),(1,0,0),(1,1,0),(-1,0,0),(-1,1,0),(0,0,1),(0,1,1)]\n"
+              "pts = [geo.createPoint() for p in P]\n"
+              "for p, x in zip(pts, P):\n"
+              "    p.setPosition(x)\n"
+              "for ids in ((0,1,3,2),(0,4,5,1),(0,1,7,6)):\n"
+              "    poly = geo.createPolygon()\n"
+              "    for i in ids:\n"
+              "        poly.addVertex(pts[i])\n''')", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/shapes/{name}"}))
+
+        box = check("box")
+        self.assertEqual((box["quads"], box["open_edges"], box["closed"],
+                          box["inside_out"], box["hard_edges"], box["pieces"]),
+                         (6, 0, True, 0, 12, 1))
+        self.assertIsNone(box["uv"])
+        self.assertTrue(box["issues"][0].startswith("12 hard edges"))
+        self.assertFalse(box["clean"])
+        self.assertEqual(check("open")["open_edges"], 4)
+        self.assertEqual(check("inside_out")["inside_out"], 1)
+        sphere = check("tri_sphere")
+        self.assertEqual((sphere["tris"], sphere["quads"], sphere["closed"],
+                          sphere["hard_edges"]), (sphere["polys"], 0, True, 0))
+        bevelled = check("bevelled")
+        self.assertEqual((bevelled["hard_edges"], bevelled["closed"],
+                          bevelled["degenerate_prims"]), (0, True, 0))
+        uvs = check("uvs")
+        self.assertEqual((uvs["uv"], uvs["uv_flipped"], uvs["uv_zero"]),
+                         ("vertex", 0, 0))
+        self.assertEqual(uvs["issues"], [])
+        self.assertTrue(uvs["clean"])
+        doubled = check("doubled")
+        self.assertEqual(doubled["duplicate_points"], 2)
+        # The face's three edges touching a copy, and the neighbours' three.
+        self.assertEqual(doubled["open_edges"], 6)
+        self.assertIn("fuse", doubled["issues"][0])
+        tee = check("tjunction")
+        self.assertEqual(tee["nonmanifold_edges"], 1)
+        self.assertTrue(tee["issues"][0].startswith("1 non-manifold edge"))
+        grid = check("grid")
+        self.assertEqual((grid["closed"], grid["open_edges"], grid["size"][1]),
+                         (False, 36, 0.0))
+        self.assertIn("pieces", grid)
+        self.assertFalse([key for key in box if key in ("P", "points_list")])
+
+    def test_check_model_says_what_a_fracture_needs_and_the_fracture_agrees(self):
+        value("g = hou.node('/obj').createNode('geo', 'solids')\n"
+              "def box(name, t=(0, 0, 0), s=(1, 1, 1)):\n"
+              "    b = g.createNode('box', name)\n"
+              "    b.parmTuple('t').set(t)\n"
+              "    b.parmTuple('size').set(s)\n"
+              "    return b\n"
+              "def merge(name, *nodes):\n"
+              "    m = g.createNode('merge', name)\n"
+              "    for i, n in enumerate(nodes):\n"
+              "        m.setInput(i, n)\n"
+              "    return m\n"
+              "box('box')\n"
+              "merge('apart', box('a1'), box('a2', (3, 0, 0)))\n"
+              "merge('touching', box('t1'), box('t2', (1, .3, .2)))\n"
+              "merge('overlap', box('o1'), box('o2', (.5, .3, .2)))\n"
+              "merge('nested', box('n1'), box('n2', s=(.3, .3, .3)))\n"
+              "u = g.createNode('boolean::2.0', 'union')\n"
+              "u.setInput(0, box('u1'))\n"
+              "u.setInput(1, box('u2', (.5, .3, .2)))\n"
+              "bv = g.createNode('polybevel::3.0', 'bevelled_union')\n"
+              "bv.setInput(0, u)\n"
+              "bv.parm('offset').set(0.03)\n"
+              "box('skin', s=(1, 1, 0.001))\n"
+              "c = g.createNode('python', 'figure8')\n"
+              "c.parm('python').set('''import math\n"
+              "geo = hou.pwd().geometry()\n"
+              "poly = geo.createPolygon()\n"
+              "poly.setIsClosed(False)\n"
+              "for i in range(121):\n"
+              "    t = -0.6 + (math.pi + 1.2) * i / 120\n"
+              "    p = geo.createPoint()\n"
+              "    p.setPosition((math.sin(t), 0, math.sin(t) * math.cos(t)))\n"
+              "    poly.addVertex(p)\n''')\n"
+              "sw = g.createNode('sweep::2.0', 'crossing_tube')\n"
+              "sw.setInput(0, c)\n"
+              "sw.parm('surfaceshape').set('tube')\n"
+              "sw.parm('radius').set(0.08)\n"
+              "sw.parm('endcaptype').set('single')", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/solids/{name}"}))
+
+        def row(r):
+            return (r["self_intersections"], r["overlapping_pieces"],
+                    r["fracture_ready"], r["fracture_blockers"])
+
+        self.assertEqual(row(check("box")), (0, 0, True, []))
+        self.assertEqual(row(check("apart")), (0, 0, True, []))
+        self.assertEqual(row(check("touching")), (0, 0, True, []))
+        self.assertEqual(row(check("bevelled_union")), (0, 0, True, []))
+        overlap = check("overlap")
+        self.assertEqual(row(overlap), (6, 1, False, ["self_intersections",
+                                                      "overlapping_pieces"]))
+        self.assertTrue(overlap["issues"][0].startswith("6 polygons cutting"))
+        self.assertFalse(overlap["clean"])
+        self.assertEqual(row(check("nested")), (0, 1, False, ["overlapping_pieces"]))
+        tube = check("crossing_tube")
+        self.assertGreater(tube["self_intersections"], 0)
+        self.assertEqual(tube["pieces"], 1)
+        self.assertFalse(tube["fracture_ready"])
+        skin = check("skin")
+        self.assertEqual((skin["thin"], skin["fracture_ready"]), (1, True))
+        self.assertLess(len(json.dumps(overlap)), 2500)
+
+        # The real fracture: what check_model calls ready fractures into
+        # closed pieces that keep the volume; overlapping solids do not.
+        fractured = value(
+            "def volume(geo):\n"
+            "    v = 0.0\n"
+            "    for pr in geo.prims():\n"
+            "        p = [x.point().position() for x in pr.vertices()]\n"
+            "        for i in range(1, len(p) - 1):\n"
+            "            v -= p[0].dot(p[i].cross(p[i + 1])) / 6.0\n"
+            "    return v\n"
+            "seen = {}\n"
+            "for name in ('box', 'bevelled_union', 'overlap', 'nested'):\n"
+            "    src = hou.node('/obj/solids/' + name)\n"
+            "    f = src.parent().createNode('rbdmaterialfracture', name + '_frac')\n"
+            "    f.setInput(0, src)\n"
+            "    out = f.geometry(0)\n"
+            "    seen[name] = [len(set(out.primStringAttribValues('name'))),"
+            " round(volume(out) / volume(src.geometry()), 3)]",
+            "seen")
+        for name in ("box", "bevelled_union", "overlap", "nested"):
+            frac = check(f"{name}_frac")
+            pieces, kept = fractured[name]
+            if name in ("box", "bevelled_union"):
+                self.assertGreater(pieces, 5, name)
+                self.assertEqual((frac["open_edges"], frac["nonmanifold_edges"]),
+                                 (0, 0), name)
+                self.assertAlmostEqual(kept, 1.0, delta=0.03, msg=name)
+                # Its pieces touch face to face: still fracture ready.
+                self.assertTrue(frac["fracture_ready"], name)
+            else:
+                self.assertGreater(frac["open_edges"], 0, name)
+
+    def test_check_model_changes_nothing_and_is_fast(self):
+        value("g = hou.node('/obj').createNode('geo', 'dense')\n"
+              "s = g.createNode('sphere', 'ball')\n"
+              "s.parm('type').set(2)\n"
+              "s.parm('rows').set(400)\n"
+              "s.parm('cols').set(500)\n"
+              "s.setDisplayFlag(True)\n"
+              "s.setSelected(True, clear_all_selected=True)\n"
+              "s.cook(force=True)", "1")
+        state = ("import hashlib\n"
+                 "s = hou.node('/obj/dense/ball')\n"
+                 "geo = s.geometry()\n"
+                 "seen = [len(hou.node('/').allSubChildren()),"
+                 " [n.path() for n in hou.selectedNodes()],"
+                 " s.isDisplayFlagSet(), s.isGenericFlagSet(hou.nodeFlag.Render),"
+                 " s.parm('rows').eval(), geo.intrinsicValue('vertexcount'),"
+                 " sorted(a.name() for a in geo.vertexAttribs() + geo.pointAttribs()"
+                 " + geo.primAttribs() + geo.globalAttribs()),"
+                 " hashlib.md5(geo.pointFloatAttribValuesAsString('P')).hexdigest(),"
+                 " s.needsToCook(), hou.hipFile.hasUnsavedChanges()]")
+        before = value(state, "seen")
+        import time
+        started = time.time()
+        report = data(houdini.execute("geometry.check_model",
+                                      {"node_path": "/obj/dense/ball"}))
+        seconds = time.time() - started
+        self.assertEqual(value(state, "seen"), before)
+        self.assertGreaterEqual(report["polys"], 199_000)
+        self.assertEqual((report["open_edges"], report["pieces"]), (0, 1))
+        self.assertLess(seconds, 3.0)
+        self.assertLess(len(json.dumps(report)), 2000)
 
 
 if __name__ == "__main__":

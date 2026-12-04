@@ -8,7 +8,7 @@ nodes: Sop/flipcontainer, Sop/flipboundary, Sop/flipcollide, Sop/flipsource, Sop
 Use the SOP FLIP nodes. A DOP network is only needed for custom microsolvers. Stay within the hardware limits and draft coarse.
 
 1. `flipcontainer` defines the domain and the physics (gravity, viscosity, surface tension). Its three outputs are sources, container and collisions. Wire all three through each following node.
-2. Add fluid. For a tank, turn on Enable Waterline (dowaterline) on the solver. For a pour, add `flipboundary` with a closed object on input 4 and set Boundary (boundarytype) to Velocity or Pressure. `flipsource` turns a closed object into initial particles.
+2. Add fluid. For a tank, turn on Enable Waterline (dowaterline) on the solver. For a pour, add `flipboundary` with a closed object on input 4 and set Boundary (boundarytype) to Velocity or Pressure. `flipsource` adds no fluid on its own: it turns a closed object into a `surface` volume to wire into that same input 4.
 3. `flipcollide` goes before the solver. Put the obstacle on input 4.
 4. `flipsolver` takes the three outputs on inputs 1 to 3. Its outputs are fluid particles, container and collisions.
 5. `filecache`, optionally after `fluidcompress`, caches the particles. Cache before surfacing.

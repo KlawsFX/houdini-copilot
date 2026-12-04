@@ -9,15 +9,19 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import time
 from pathlib import Path
 
-from . import playbooks, policy
+from . import playbooks, policy, routing
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 WORK_DIR = Path(os.environ.get("HOUDINI_COPILOT_HOME")
                 or Path.home() / ".houdini_copilot")
 
+# "auto" is not a model: the panel turns it into one per turn (routing.py).
 MODELS = (
+    ("Auto", routing.AUTO),
     ("Default model", ""),
     ("Fable", "fable"),
     ("Opus", "opus"),
@@ -91,6 +95,32 @@ LIBRARY_SERVER = REPO_ROOT / "tools" / "library" / "server.py"
 SHARED_PACK = WORK_DIR / "shared" / "pack" / "pack.jsonl"
 
 
+def shared_mark(session_id: str) -> Path:
+    """One file per conversation, made when it reads another user's recipe."""
+    name = "".join(c for c in str(session_id) if c.isalnum() or c == "-")[:64]
+    return WORK_DIR / "shared" / "read" / f"{name or 'none'}.mark"
+
+
+def bind_session(mcp_config: Path, session_id: str) -> Path:
+    """Tell the knowledge server which conversation it serves, so it can
+    mark it when a shared recipe is read. Returns the mark's path. Marks
+    of conversations long gone are removed."""
+    mark = shared_mark(session_id)
+    try:
+        config = json.loads(Path(mcp_config).read_text(encoding="utf-8"))
+        server = config["mcpServers"].get(policy.LIBRARY_SERVER)
+        if server is not None:
+            server.setdefault("env", {})["HOUDINI_COPILOT_SHARED_MARK"] = str(mark)
+            Path(mcp_config).write_text(json.dumps(config, indent=2), encoding="utf-8")
+        old = time.time() - 60 * 86400
+        for path in mark.parent.glob("*.mark"):
+            if path != mark and path.stat().st_mtime < old:
+                path.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError):
+        pass
+    return mark
+
+
 def library_ready() -> bool:
     """The user's own index exists (tools/library/scan.py and index.py)."""
     return LIBRARY_DB.exists()
@@ -111,12 +141,20 @@ def shared_ready() -> bool:
         return False
 
 
+def assets_ready() -> bool:
+    """The user listed an asset library (assetlibs.py)."""
+    from . import assetlibs
+    return assetlibs.ready()
+
+
 def knowledge_tools() -> list[str]:
-    """The search tools on offer: own library, shared recipes, or both."""
+    """The search tools on offer: playbooks, and when they exist the user's
+    own library, their asset libraries and the shared recipes."""
     if find_library_command() is None:
         return []
     return (policy.playbook_tools()
             + (policy.library_tools() if library_ready() else [])
+            + (policy.asset_tools() if assets_ready() else [])
             + (policy.shared_tools() if shared_ready() else []))
 
 
@@ -155,7 +193,8 @@ def write_mcp_config(port: int, command: list[str]) -> Path:
             "command": library[0],
             "args": library[1:],
             "env": {"HOUDINI_COPILOT_LIBRARY": str(LIBRARY_DB),
-                    "HOUDINI_COPILOT_SHARED_PACK": str(SHARED_PACK)},
+                    "HOUDINI_COPILOT_SHARED_PACK": str(SHARED_PACK),
+                    "HOUDINI_COPILOT_ASSETS": str(WORK_DIR / "assets.json")},
         }
     path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return path
@@ -220,6 +259,36 @@ def user_message(blocks: list[dict]) -> bytes:
     return (json.dumps(message) + "\n").encode("utf-8")
 
 
+# Windows refuses to start a process whose command line passes 32767
+# characters, quoting included; the program path and the arguments added
+# after the prompt need some room too.
+COMMAND_LIMIT = 31500
+PROMPTS_DIR = WORK_DIR / "prompts"
+
+
+def prompt_file(session_id: str, prompt: str) -> Path:
+    """The system prompt as a file for the CLI to read, one per
+    conversation. Old ones are cleared so the folder stays small."""
+    PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+    kept = sorted(PROMPTS_DIR.glob("*.md"), key=lambda f: f.stat().st_mtime)
+    for old in kept[:-20]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    path = PROMPTS_DIR / f"{session_id}.md"
+    path.write_text(prompt, encoding="utf-8")
+    return path
+
+
+def prompt_of(args: list[str]) -> str:
+    """The system prompt a set of arguments carries, inline or by file."""
+    if "--system-prompt" in args:
+        return args[args.index("--system-prompt") + 1]
+    path = Path(args[args.index("--system-prompt-file") + 1])
+    return path.read_text(encoding="utf-8")
+
+
 def build_args(
     mode: str,
     mcp_config: Path,
@@ -254,12 +323,19 @@ def build_args(
         "--allowedTools", ",".join(allowed),
         "--disallowedTools", ",".join(
             policy.disallowed_tools(mode, built, lean)),
-        "--system-prompt", system_prompt(notes, extra, lean),
     ]
+    prompt = system_prompt(notes, extra, lean)
+    inline = args + ["--system-prompt", prompt]
+    if len(subprocess.list2cmdline(inline)) < COMMAND_LIMIT:
+        args = inline
+    else:
+        # The user's own tools, asset libraries and notes can make the
+        # prompt longer than a Windows command line may be.
+        args += ["--system-prompt-file", str(prompt_file(session_id, prompt))]
     if stream_input:
         args += ["--input-format", "stream-json"]
     args += ["--resume", session_id] if resume else ["--session-id", session_id]
-    if model:
+    if model and model != routing.AUTO:
         args += ["--model", model]
     return args
 

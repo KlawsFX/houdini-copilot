@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT / "tools" / "library"))
 # The tests must behave the same whether or not this machine has a library.
 os.environ["HOUDINI_COPILOT_LIBRARY"] = str(
     Path(tempfile.gettempdir()) / "copilot-no-library" / "library.db")
+# ...and whatever recipes or asset libraries the user's own Copilot folder holds.
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())
 
 import fake_houdini  # noqa: E402
 import index as library_index  # noqa: E402
@@ -41,7 +43,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_read_only_names_do_not_mutate(self):
         verbs = ("get_", "list_", "find_", "search_", "explain_", "verify_",
-                 "validate_", "sample_", "inspect_", "capture_", "log_",
+                 "validate_", "sample_", "inspect_", "capture_", "log_", "check_",
                  "more_tools", "use_read_tool")
         for name in policy.READ_ONLY:
             self.assertTrue(name.startswith(verbs), name)
@@ -294,10 +296,29 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(later[later.index("--resume") + 1], "sid")
         self.assertEqual(later[later.index("--model") + 1], "opus")
         self.assertLess(len(" ".join(first)), 30000)  # Windows command limit
+        self.assertIn("--system-prompt", first)
         teach = runner.build_args(policy.TEACH, Path("m.json"), "sid", False)
         self.assertEqual(teach[teach.index("--allowedTools") + 1],
                          first[first.index("--allowedTools") + 1])
         self.assertLess(len(" ".join(teach)), 30000)
+
+    def test_a_long_prompt_goes_through_a_file(self):
+        # The user's own tools and asset libraries are appended to the prompt
+        # and can take it past what Windows accepts on a command line.
+        extra = "## The user's asset libraries\n" + "- a rock\n" * 2000
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(runner, "PROMPTS_DIR", Path(folder)):
+            args = runner.build_args(policy.BUILD, Path("m.json"), "sid", False,
+                                     extra=extra)
+            self.assertNotIn("--system-prompt", args)
+            path = Path(args[args.index("--system-prompt-file") + 1])
+            self.assertEqual(path.read_text(encoding="utf-8"),
+                             runner.system_prompt("", extra, True))
+            self.assertLess(len(" ".join(args)), 30000)
+            # Old prompt files do not pile up.
+            for number in range(30):
+                runner.prompt_file(f"s{number}", "x")
+            self.assertLessEqual(len(list(Path(folder).glob("*.md"))), 21)
 
     def test_clean_env(self):
         env = runner.clean_env({"PATH": "x", "PYTHONHOME": "y", "ClaudeCode": "1"})
@@ -714,7 +735,7 @@ class LibraryTests(unittest.TestCase):
                 allowed = args[args.index("--allowedTools") + 1].split(",")
                 for name in policy.LIBRARY_TOOLS:
                     self.assertIn(f"mcp__library__{name}", allowed)
-                self.assertIn("The user's library", args[args.index("--system-prompt") + 1])
+                self.assertIn("The user's library", runner.prompt_of(args))
             ask = runner.build_args(policy.ASK, Path("m.json"), "sid", False)
             self.assertNotIn("mcp__houdini__create_node",
                              ask[ask.index("--allowedTools") + 1].split(","))

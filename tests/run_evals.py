@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import headless  # noqa: E402
-from houdini_copilot import policy, runner  # noqa: E402
+from houdini_copilot import policy, routing, runner  # noqa: E402
 
 EVALS = ROOT / "tests" / "evals"
 OUT = ROOT / "out" / "evals"
@@ -77,7 +77,12 @@ def turn(houdini, mode: str, prompt: str, model: str, notes: str, timeout: float
     names = {e["id"]: e["name"] for e in events if e["kind"] == "tool_start"}
     out = {"tools": [[names.get(e["id"], "?").split("__")[-1], bool(e["is_error"])]
                      for e in events if e["kind"] == "tool_end"],
-           "result": next((e for e in events if e["kind"] == "result"), None)}
+           "result": next((e for e in events if e["kind"] == "result"), None),
+           # Which playbooks the model read: a failed look task usually
+           # starts with one it skipped.
+           "playbooks": [str(e["input"].get("topic") or "") for e in events
+                         if e["kind"] == "tool_start"
+                         and e["name"].endswith("houdini_playbook")]}
     if out["result"] is None:
         out["problem"] = done.stderr.decode("utf-8", "replace")[-300:] or "no result from the CLI"
     return out
@@ -118,6 +123,8 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
         task = dict(task, reply_has=(), reply_lacks=(), uses=())
     else:
         prompt = task["prompt"]
+        if model == routing.AUTO:    # as the panel does on a first message
+            model = routing.pick(mode, prompt).model
         if mode == policy.BUILD and not task.get("plan_first"):
             # Build asks before large builds; a golden task has nobody to answer.
             prompt += "\n\nBuild it now. Do not show a plan first or ask anything."
@@ -153,12 +160,15 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
     except Exception as exc:
         checks.append(["Houdini answered the checks", False, str(exc)[:200]])
     return {
-        "id": task["id"], "mode": mode, "passed": all(c[1] for c in checks),
+        "id": task["id"], "mode": mode, "model": model,
+        "passed": all(c[1] for c in checks),
         "checks": checks, "seconds": round(time.time() - started),
         "tool_calls": len(out["tools"]), "tool_errors": sum(1 for _, bad in out["tools"] if bad),
         "turns": result["turns"] if result else 0,
         "cost_usd": round(result["cost_usd"], 4) if result else 0.0,
-        "reply": " ".join(reply.split())[:600],
+        "tools": [name for name, _ in out["tools"]],
+        "playbooks": out.get("playbooks", []),
+        "reply": " ".join(reply.split())[:1500],
     }
 
 
@@ -233,7 +243,9 @@ def write_report(folder: Path, model: str, results: list[dict], before: dict,
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--model", default="sonnet")
+    parser.add_argument("--model", default="sonnet",
+                        help="a Claude model alias, or auto: the model the panel's "
+                             "Auto would pick for each task")
     parser.add_argument("--only", help="comma-separated task ids")
     parser.add_argument("--slow", action="store_true", help="include the simulation tasks")
     parser.add_argument("--repeat", type=int, default=1, help="run every task this many times")
@@ -261,7 +273,8 @@ def main() -> None:
                  and (args.library or args.self_check or not t.get("library"))]
     if args.list or not tasks:
         for task in tasks:
-            print(f"{task['id']:22} {task['mode']:6} {'slow ' if task.get('slow') else ''}"
+            auto = routing.pick(task["mode"], task["prompt"]).model
+            print(f"{task['id']:22} {task['mode']:6} {auto:7}{'slow ' if task.get('slow') else ''}"
                   f"{task['prompt'][:70]}")
         return
     if args.self_check:
@@ -285,15 +298,24 @@ def main() -> None:
     folder.mkdir(parents=True)
     before = previous_run(args.model)
     results = []
-    with headless.Houdini() as houdini:
-        for task in tasks:
-            for attempt in range(args.repeat):
-                suffix = f"-{attempt + 1}" if args.repeat > 1 else ""
-                item = run_task(houdini, task, args.model, notes,
-                                folder / f"{task['id']}{suffix}.hip")
-                results.append(item)
-                print(f"{'PASS' if item['passed'] else 'FAIL'}  {task['id']}{suffix}  "
-                      f"{item['seconds']}s  {item['tool_calls']} tool calls", flush=True)
+    try:
+        with headless.Houdini() as houdini:
+            for task in tasks:
+                for attempt in range(args.repeat):
+                    suffix = f"-{attempt + 1}" if args.repeat > 1 else ""
+                    item = run_task(houdini, task, args.model, notes,
+                                    folder / f"{task['id']}{suffix}.hip")
+                    results.append(item)
+                    # Kept as it goes: a run that dies keeps what it measured.
+                    with open(folder / "results.jsonl", "a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(item) + "\n")
+                    print(f"{'PASS' if item['passed'] else 'FAIL'}  {task['id']}{suffix}  "
+                          f"{item['seconds']}s  {item['tool_calls']} tool calls  "
+                          f"{item['model']}  ${item['cost_usd']:.2f}", flush=True)
+    except Exception as exc:        # Houdini went away: report what there is
+        print(f"the run stopped early: {str(exc)[:200]}", flush=True)
+        if not results:
+            raise
     images = render_previews(folder)
     print()
     print(write_report(folder, args.model, results, before, images))

@@ -272,6 +272,16 @@ begin
   end;
 end;
 
+function GetCustomSetupExitCode: Integer;
+{ A silent run (the panel's Update button) has no Finished page to show a
+  failed setup step, so it is reported as exit code 10 instead of 0. }
+begin
+  if SetupFailed then
+    Result := 10
+  else
+    Result := 0;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
