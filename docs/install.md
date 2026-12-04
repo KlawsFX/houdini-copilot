@@ -41,9 +41,20 @@ another drive) or cancel.
 
 ### Update
 
-Run the newer Setup. It uses the same install folder, replaces the program
-files (files that no longer ship are removed), keeps `.venv` when its packages
-are still fine, and runs `install.py` again.
+When a newer version is out, the panel shows a line at the top with an
+**Update** button. Click it and Copilot downloads the new Setup from the
+official GitHub release, checks its size and checksum, and runs it silently
+over the same folder. Restart Houdini when it says the new version is
+installed. If the download does not match the release, it is deleted and the
+release page opens instead. The button waits while Copilot is answering.
+
+You can also run the newer Setup yourself. It uses the same install folder,
+replaces the program files (files that no longer ship are removed), keeps
+`.venv` when its packages are still fine, and runs `install.py` again.
+
+The check asks GitHub for the latest release when the panel opens, at most
+once an hour, and sends nothing about you. Settings > "Never contact the
+Copilot server" turns it off.
 
 ### Uninstall
 
@@ -53,7 +64,8 @@ package file that Setup wrote, then deletes the install folder including
 delete that folder by hand if you want them gone. Restart Houdini afterwards.
 
 Silent install, for scripts: `HoudiniCopilot-Setup-<version>.exe /VERYSILENT
-/SUPPRESSMSGBOXES /DIR=C:\someolder`. The result is in `install.log`.
+/SUPPRESSMSGBOXES /DIR=C:\some\folder`. The result is in `install.log`. A
+silent run whose setup step failed ends with exit code 10.
 
 ## Install from the zip (developers)
 
@@ -106,7 +118,9 @@ Options:
 ## Update (zip route)
 
 Replace this folder with the new version, then run the installer again. It
-only changes what is out of date. Use `python install.py --force` to reinstall
+only changes what is out of date. In a git checkout, or on macOS and Linux,
+the panel's Update button opens the release page instead of installing.
+Use `python install.py --force` to reinstall
 the venv packages.
 
 ## Uninstall (zip route)

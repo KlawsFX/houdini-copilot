@@ -38,6 +38,8 @@ All of Houdini, in every mode:
 | Animation | keyframes and channels, constraints, KineFX rigs and motion |
 | Look | USD and Solaris layout, lights, MaterialX and Karma materials, textures in Copernicus |
 | Rendering | Karma CPU and XPU, faster and cleaner renders, AOVs and render passes |
+| The finished model | hard-surface, organic, curve-based and architectural modeling to a clean, bevelled, closed, UV-ready standard, measured by a model check |
+| The finished shot | layering effects and assets so they read as real, the lighting that suits each kind of scene, which lens and camera position to use |
 | Pipeline | caches, Alembic, USD and FBX export, PDG and TOP networks |
 
 For each area the assistant has a playbook: the standard workflow, the
@@ -209,9 +211,16 @@ Copilot gets better when its users share what worked. When this is available
 in your copy, an empty chat shows a one-time notice, and Settings has a
 **Shared library** section.
 
-For now recipes are only collected. Other users' assistants will start
-learning from the shared library in a later version; today your assistant
-searches only the recipes of your own kept builds.
+It works both ways. Recipes you share are reviewed by a person, and the
+published ones are downloaded to every copy about once a day, so your
+assistant searches what other users kept next to your own kept builds.
+
+A shared recipe is text written by someone you do not know. Once your
+assistant has read one in a chat, Houdini shows you every piece of Python or
+HScript before it runs, for the rest of that chat, with three answers:
+**Run it**, **Run all in this chat**, or **Don't run**. Read the code and
+run it only if it does what you asked for. Nodes, parameters and VEX are
+never held up. A new chat starts clean.
 
 - **What is shared:** when you keep a network that Build made, an anonymised
   recipe of it: node types, wiring, the settings that were changed, VEX and
@@ -306,6 +315,40 @@ What you can rely on:
 
 Descriptions are stored on your computer, in `~/.houdini_copilot/tools.json`.
 
+## Your asset libraries
+
+If you keep folders of ready-made assets (buildings, trees, rocks, cars,
+props), tell Copilot where they are and it will use them instead of
+modelling a stand-in.
+
+1. Open Settings > **Asset libraries** and press **Add a folder**. Copilot
+   lists the asset files it finds by name: USD, FBX, Alembic, OBJ, bgeo,
+   glTF, VDB and digital assets. It opens none of them.
+2. Give the library a name and write notes on how its assets are used: units
+   and up axis, where the materials are, what the folders mean.
+3. Optional: show your own way of bringing an asset in. Load one asset of
+   the library into the scene the way you like it, select those nodes and
+   press **Learn from selected nodes**. Copilot builds the same network for
+   the other assets. **Forget** goes back to Houdini's standard nodes.
+
+Then just ask: "line the road with oak trees from my library", "which cars
+do I have?". Press **Scan again** after you add files to a folder.
+
+What you can rely on:
+
+- **The assets stay where they are.** Copilot loads a file from its folder.
+  It does not copy, move, rename or change anything in a library.
+- **The assets are never uploaded.** The files, their names, the folder
+  names and your notes stay on this computer and are not sent to the Copilot
+  hub.
+- **Only the workflow is shared, and only if you share recipes.** A workflow
+  you showed, or a build that used an asset, is shared like any other
+  recipe: node types, wiring and settings, with no file path. An asset's
+  name in your request is replaced by `<asset>`.
+
+The list is stored on your computer, in `~/.houdini_copilot/assets.json`
+and `~/.houdini_copilot/assets/`.
+
 ## The Tools menu
 
 The four-tile button at the top right of the panel opens these.
@@ -319,8 +362,13 @@ the AI, and one Ctrl+Z removes it again. **Delete** forgets a recipe.
 
 ### Learning paths
 
-Six short courses for Teach: Houdini basics, VEX basics, Pyro basics, RBD
-basics, Vellum basics, and Solaris and Karma basics. Each has five to seven
+Sixteen short courses for Teach. Six cover the tools: Houdini basics, VEX
+basics, Pyro basics, RBD basics, Vellum basics, and Solaris and Karma
+basics. Four cover the craft that makes a result look finished: Layering an
+effect, Set dressing, Lighting a scene, and Camera and lens. Six cover
+modeling to a finished standard: Hard-surface modeling, Organic modeling,
+Curves and profiles, Modeling buildings, Fracture-ready models, and
+Finishing a model. Each has five to seven
 lessons, and every lesson is a small project you build while the mentor
 guides you. Pick a lesson and press **Start lesson**. When the mentor has
 checked your scene and the lesson's goal is met, the lesson is ticked off
@@ -360,8 +408,14 @@ and the names of the last tools and errors. No message text, file, scene,
 path or name is included. When the report cannot be sent (no internet) it
 is saved to a file you can email.
 
-When a newer Copilot is out, the empty chat says so and the Tools menu has
-an entry that opens the download page.
+### Updates
+
+When a newer Copilot is out, a line at the top of the panel says so, with an
+**Update** button. The Tools menu has the same entry. If you installed with
+the Windows Setup, one click downloads the new version, checks it, and
+installs it in the background. Restart Houdini when the line says it is
+installed. Otherwise the button opens the release page. Update waits while
+Copilot is answering.
 
 ## Right-click a node
 
@@ -428,8 +482,16 @@ Long chats cost more per message: start a new chat when you change topic.
   change topic; answers get slower and vaguer in a very long chat.
 - The clock button lists your recent chats. The last chat from the past 24
   hours reopens with the panel.
-- The model menu next to Send picks the model for the next message. The
-  default is fine for most work; pick a larger model for hard builds.
+- The model menu next to Send picks the Claude model for the next message.
+  It starts on **Auto**, which sends each request to the smallest model that
+  does it well: a quick question, a small change or short work that spells
+  out its numbers to Haiku, an ordinary build to Sonnet, an open build, a
+  simulation or a model to design to Opus, and a finished shot or a hero
+  asset to Fable. If a turn goes wrong or you revert it, the next
+  one runs a model higher. If your account does not have a model, Auto says
+  so and stays below it; pick Auto again to retry them all. The menu shows the model in use, for example
+  "Auto (Sonnet)", and so does the line under each reply. Nothing is sent
+  anywhere to decide. Pick a model yourself and every message uses it.
 - **Stop** (the Send button while it works) ends the current turn.
 
 ## When something goes wrong

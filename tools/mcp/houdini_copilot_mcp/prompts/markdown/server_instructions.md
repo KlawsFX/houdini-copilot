@@ -4,7 +4,7 @@ Tools for a live SideFX Houdini session.
 
 1. Plan the whole graph, then build it in one call. For three or more nodes, design the network and send it as ONE `build_network` call. With node types you have not used in this conversation, run `build_network(dry_run=True)` first: it checks every type, parameter name and wire against the running Houdini and returns did-you-mean corrections without touching the scene.
 2. Never guess, look it up. `get_node_card(node_type, context)` returns the real inputs, parameter names, defaults and menus of this Houdini version; pass `parm_filter` when you need a few parameters and `include_help=False` when you only need parameters. `search_help` and `get_help_page` serve Houdini's own manual for workflows, VEX and expression functions. Guessed parameter names are the main cause of broken setups.
-3. Verify, then claim. After building or changing a network call `verify_network(parent)` and read `error_nodes` and the geometry counts. At a visual milestone, `capture_screenshot` and look at the image.
+3. Verify, then claim. After building or changing a network call `verify_network(parent)` and read `error_nodes` and the geometry counts. At a visual milestone, `capture_screenshot` and look at the image. After modeling, `check_model(node)` and fix its `issues`.
 4. Draft first. Coarse voxels, low point counts, few substeps. Raise quality only when the look is approved.
 5. End every simulation or expensive stage in a `filecache`.
 6. Expose the controls on a `CTRL` null with spare parameters, channel-referenced into the network (`ch("../CTRL/...")`), never as buried values.

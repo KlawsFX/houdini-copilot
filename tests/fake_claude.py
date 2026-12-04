@@ -59,6 +59,16 @@ def main() -> None:
           "tools": ["mcp__houdini__get_selection"],
           "mcp_servers": [{"name": "houdini", "status": "connected"}]})
 
+    picked = sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else ""
+    if os.environ.get("FAKE_CLAUDE_NO_MODELS") and picked in (
+            os.environ["FAKE_CLAUDE_NO_MODELS"].split(",")):
+        message = ("There's an issue with the selected model (%s). It may not "
+                   "exist or you may not have access to it." % picked)
+        emit({"type": "result", "subtype": "success", "is_error": True,
+              "result": message, "session_id": session, "duration_ms": 40,
+              "num_turns": 1, "total_cost_usd": 0})
+        return
+
     if scenario == "signed_out":
         message = "Failed to authenticate: OAuth session expired and could not be refreshed"
         emit({"type": "assistant", "message": {"model": "<synthetic>", "content": [

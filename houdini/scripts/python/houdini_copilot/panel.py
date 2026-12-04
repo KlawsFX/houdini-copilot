@@ -24,11 +24,11 @@ except ImportError:  # Houdini 20.5 and older
 from pathlib import Path
 
 from . import (
-    animate, attach, batchqueue_dialog, bridge, checkpoint, context, errorwatch,
+    animate, assetlibs, attach, batchqueue_dialog, bridge, checkpoint, context, errorwatch,
     feedback,
     feedback_dialog, guard, hardware, health, history, icons, learnpaths,
     learnpaths_dialog, license, markdown, mytools, policy, profile,
-    projectnotes, providers, recipes_dialog, runner, scanshare,
+    projectnotes, providers, recipes_dialog, routing, runner, scanshare,
     settings_dialog, sharing,
     spend, teach, voice)
 
@@ -227,6 +227,16 @@ class _BridgeCheck(QtCore.QObject):
         self.done.emit(ticket, health)
 
 
+class _Updater(QtCore.QObject):
+    """Carries the update check, download and install back from their worker
+    threads: the panel's widgets are only touched by the slots."""
+
+    found = QtCore.Signal(object)           # latest() info, newer than this
+    progress = QtCore.Signal(int, int)      # bytes done, bytes in all
+    downloaded = QtCore.Signal(object, str)  # Setup path or None, error text
+    finished = QtCore.Signal(int)           # the Setup's exit code
+
+
 class PromptEdit(QtWidgets.QPlainTextEdit):
     """Multi-line input that grows with its text and sends on Enter."""
 
@@ -268,6 +278,31 @@ class PromptEdit(QtWidgets.QPlainTextEdit):
         self.textChanged.connect(self._fit)
         self._fit()
 
+    def take_focus(self):
+        """Put the keyboard in this box now. Houdini gives a pane's first
+        click to the pane itself and keeps the keyboard where it was, so
+        the click that lands here has to claim it."""
+        window = self.window()
+        if window is not None and not window.isActiveWindow():
+            window.activateWindow()
+        if not self.hasFocus():
+            self.setFocus(QtCore.Qt.MouseFocusReason)
+
+    def _keep_focus(self):
+        if self.underMouse():
+            self.take_focus()
+
+    def mousePressEvent(self, event):
+        self.take_focus()
+        super().mousePressEvent(event)
+        # Houdini may hand the keyboard back to the pane once the press has
+        # been handled: claim it again when the event loop is idle.
+        QtCore.QTimer.singleShot(0, self._keep_focus)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.take_focus()
+
     def keyPressEvent(self, event):
         enter = event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter)
         if enter and not (event.modifiers() & QtCore.Qt.ShiftModifier):
@@ -303,6 +338,13 @@ class CopilotPanel(QtWidgets.QWidget):
         self._errorwatch = None
         self._lesson = None             # (path slug, lesson index) being taught
         self._update = None             # {"version", "url"} when one is out
+        self._update_stage = ""         # "", found, downloading, ready, installing, installed, failed
+        self._update_file = None        # the downloaded Setup, once checked
+        self._updater = _Updater(self)
+        self._updater.found.connect(self._on_update_found)
+        self._updater.progress.connect(self._on_update_progress)
+        self._updater.downloaded.connect(self._on_update_downloaded)
+        self._updater.finished.connect(self._on_update_finished)
         self._queue = None              # the overnight queue window
         self.items: list[dict] = []
         self.proc = None
@@ -311,6 +353,8 @@ class CopilotPanel(QtWidgets.QWidget):
         self.session_live = False
         self.session_built = False      # this conversation has had a Build turn
         self.session_lean = True        # it began with the rare tools unlisted
+        self._route = None              # how the last Auto turn went (routing.after)
+        self._routed = ""               # the model Auto picked last, for the label
         self._tools: dict[str, dict] = {}
         self._stream_item = None
         self._stderr = b""
@@ -346,7 +390,16 @@ class CopilotPanel(QtWidgets.QWidget):
             self.mode if self.mode != ANIMATE
             else settings.get("chat_mode") if settings.get("chat_mode")
             in policy.CHAT_MODES else policy.ASK)
-        self.model = settings.get("model", "")   # Claude model alias
+        # Claude model alias. Auto until the user picks one themselves.
+        self.model_picked = bool(settings.get("model_picked") or settings.get("model"))
+        self.model = settings.get("model", "") if self.model_picked else routing.AUTO
+        # The strongest model Auto may pick: lowered when the account turns
+        # out not to have one.
+        try:
+            self.auto_ceiling = max(routing.LIGHT, min(
+                int(settings.get("auto_ceiling", routing.TOP)), routing.TOP))
+        except (TypeError, ValueError):
+            self.auto_ceiling = routing.TOP
         self.engine = providers.active()
         self.approve_builds = providers.load()["approve_builds"]
 
@@ -596,6 +649,30 @@ class CopilotPanel(QtWidgets.QWidget):
         self.status_label.setObjectName("dim")
         self.status_label.setWordWrap(True)
 
+        # A newer Copilot: one quiet line under the header, with its button.
+        self.update_bar = QtWidgets.QFrame()
+        self.update_bar.setObjectName("update")
+        update_row = QtWidgets.QHBoxLayout(self.update_bar)
+        update_row.setContentsMargins(10, 4, 4, 4)
+        update_row.setSpacing(6)
+        self.update_label = QtWidgets.QLabel()
+        self.update_label.setWordWrap(True)
+        self.update_label.setMinimumWidth(40)
+        self.update_button = QtWidgets.QToolButton(text="Update")
+        self.update_button.setObjectName("pillfill")
+        self.update_button.setCursor(pointer)
+        self.update_button.clicked.connect(self._start_update)
+        self.update_dismiss = QtWidgets.QToolButton(text="×")
+        self.update_dismiss.setObjectName("ghost")
+        self.update_dismiss.setCursor(pointer)
+        self.update_dismiss.setToolTip("Hide until Houdini starts again. "
+                                       "The Tools menu still has it.")
+        self.update_dismiss.clicked.connect(self.update_bar.hide)
+        update_row.addWidget(self.update_label, 1)
+        update_row.addWidget(self.update_button)
+        update_row.addWidget(self.update_dismiss)
+        self.update_bar.hide()
+
         chat_page = QtWidgets.QWidget()
         chat_layout = QtWidgets.QVBoxLayout(chat_page)
         chat_layout.setContentsMargins(0, 0, 0, 0)
@@ -620,14 +697,16 @@ class CopilotPanel(QtWidgets.QWidget):
         layout.setContentsMargins(12, 10, 12, 8)
         layout.setSpacing(8)
         layout.addLayout(header)
+        layout.addWidget(self.update_bar)
         layout.addWidget(self.stack, 1)
         layout.addWidget(self.status_label)
 
     def eventFilter(self, watched, event):
         if (watched is self.composer
                 and event.type() == QtCore.QEvent.MouseButtonPress):
-            self.input.setFocus(QtCore.Qt.MouseFocusReason)
+            self.input.take_focus()
             self.input.moveCursor(QtGui.QTextCursor.End)
+            QtCore.QTimer.singleShot(0, self.input.take_focus)
             return True
         # The composer frame lights up while the message box has focus.
         if watched is self.input and event.type() in (
@@ -731,6 +810,11 @@ class CopilotPanel(QtWidgets.QWidget):
                 background: {c['user_bg']}; border-left: 3px solid {c['accent']};
                 padding: 6px 10px; color: {c['text']};
             }}
+            QFrame#update {{
+                background: {c['user_bg']}; border: none;
+                border-left: 3px solid {c['accent']};
+            }}
+            QFrame#update QLabel {{ color: {c['text']}; background: transparent; }}
             QPushButton#send {{
                 {send_style} border-radius: 8px; padding: 5px 16px;
                 font-weight: 600; min-width: 44px;
@@ -792,7 +876,9 @@ class CopilotPanel(QtWidgets.QWidget):
             runner.WORK_DIR.mkdir(parents=True, exist_ok=True)
             self._settings_path().write_text(
                 json.dumps({"mode": self.mode, "chat_mode": self.chat_mode,
-                            "model": self.model}),
+                            "model": self.model,
+                            "model_picked": self.model_picked,
+                            "auto_ceiling": self.auto_ceiling}),
                 encoding="utf-8")
         except OSError:
             pass
@@ -827,6 +913,8 @@ class CopilotPanel(QtWidgets.QWidget):
         if engine.is_claude:
             label = next((label for label, value in runner.MODELS
                           if value == self.model and value), "")
+            if self.model == routing.AUTO and self._routed:
+                label += f" ({self._routed})"
             text = "Claude" + (f" · {label}" if label else "")
         else:
             text = f"{engine.short_label} · {engine.model or 'no model'}"
@@ -838,7 +926,10 @@ class CopilotPanel(QtWidgets.QWidget):
         engine = self.engine
         if engine.is_claude:
             for label, value in runner.MODELS:
-                action = menu.addAction("Claude default" if not value else label)
+                action = menu.addAction(
+                    "Claude default" if not value
+                    else "Auto: the right model for each request"
+                    if value == routing.AUTO else label)
                 action.setCheckable(True)
                 action.setChecked(value == self.model)
                 action.triggered.connect(
@@ -860,6 +951,10 @@ class CopilotPanel(QtWidgets.QWidget):
 
     def _set_claude_model(self, value: str):
         self.model = value
+        self.model_picked = True
+        self._routed = ""
+        if value == routing.AUTO:
+            self.auto_ceiling = routing.TOP     # picked again: try them all
         self._save_settings()
         self._on_tick()
 
@@ -1004,7 +1099,7 @@ class CopilotPanel(QtWidgets.QWidget):
             notice += (
                 f'<p style="margin-top:0; margin-bottom:16px; color:{c["dim"]}; '
                 f'font-size:small;">Copilot {html.escape(str(update["version"]))} '
-                'is out. Get it from the Tools menu.</p>')
+                'is out. Click Update at the top, or use the Tools menu.</p>')
         if untested_houdini():
             notice += (
                 f'<p style="margin-top:0; margin-bottom:16px; color:{c["dim"]}; '
@@ -1230,6 +1325,7 @@ class CopilotPanel(QtWidgets.QWidget):
             "session_live": self.session_live, "mode": self.chat_mode,
             "session_built": self.session_built,
             "session_lean": self.session_lean,
+            "route": self._route,
             "engine": self.engine.id,
             "hip": self._hip_name(), "items": self.items,
         })
@@ -1247,6 +1343,9 @@ class CopilotPanel(QtWidgets.QWidget):
         # A chat saved before the rare tools were hidden had them listed,
         # and keeps them (policy.disallowed_tools).
         self.session_lean = bool(record.get("session_lean"))
+        route = record.get("route")
+        self._route = route if isinstance(route, dict) else None
+        self._routed = ""
         self._revertible = []
         self._reverted_note = False
         self._revert_seq = max(
@@ -1293,6 +1392,8 @@ class CopilotPanel(QtWidgets.QWidget):
             item["text"] = message
             sharing.discard(item.pop("share_id", ""))  # a reverted build is not shared
         self._reverted_note = True
+        if self._route:
+            self._route["failed"] = True    # Auto answers with a stronger model
         self._save_chat()
         self._render()
 
@@ -1408,7 +1509,7 @@ class CopilotPanel(QtWidgets.QWidget):
         ]
         if self._update:
             entries.append((f"Get version {self._update['version']}\u2026",
-                            self._open_update, False))
+                            self._start_update, False))
         return entries
 
     def _exec(self, dialog) -> int:
@@ -1544,14 +1645,144 @@ class CopilotPanel(QtWidgets.QWidget):
             scanshare.queue_scanned, sharing.flush, sharing.sync_pack)
 
     def _check_update(self):
-        """Runs off the UI thread: is a newer Copilot out?"""
-        self._update = feedback.update_available()
+        """Runs off the UI thread: is a newer Copilot out? The answer goes
+        back to the UI thread as a signal."""
+        if self._update_stage in ("", "found"):
+            feedback.clean_downloads()      # Setups of earlier updates
+        found = feedback.update_available()
+        if found:
+            self._updater.found.emit(found)
+
+    def _on_update_found(self, info):
+        if not isinstance(info, dict) or not info.get("version"):
+            return
+        if self._update_stage not in ("", "found"):
+            return                          # an update is already under way
+        known = self._update_stage == "found" and self._update \
+            and self._update.get("version") == info["version"]
+        self._update = info
+        if known:
+            return                          # shown already (or hidden by the user)
+        self._update_stage = "found"
+        self._show_update(f"Copilot {info['version']} is out.", "Update")
+        if not self.items:
+            self._render()                  # the empty chat mentions it too
+
+    def _show_update(self, text: str, button: str = "", enabled: bool = True):
+        self.update_label.setText(text)
+        self.update_button.setText(button or "Update")
+        self.update_button.setVisible(bool(button))
+        self.update_button.setEnabled(enabled)
+        self.update_bar.show()
 
     def _open_update(self):
         # Checked again here: only the official download page is ever opened.
         url = feedback.safe_download_url((self._update or {}).get("url", ""))
         if url:
             QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+
+    def _start_update(self):
+        """The Update button: install the new version when the Setup put
+        this copy here, otherwise open its release page."""
+        info = self._update
+        if not info:
+            return
+        if self._update_stage == "failed":
+            self._open_update()
+            return
+        if self._update_stage in ("downloading", "installing", "installed"):
+            return
+        if feedback.install_kind() != "setup":
+            self._open_update()
+            return
+        if self.busy:
+            self.status_label.setText(
+                "Copilot is still working. Click Update when the answer is done.")
+            return
+        if self._update_stage == "ready" and self._update_file:
+            self._run_setup()
+            return
+        self._update_stage = "downloading"
+        self._show_update(f"Downloading Copilot {info['version']}…",
+                          "Update", enabled=False)
+        updater = self._updater
+
+        def work():
+            try:
+                path = feedback.download_setup(
+                    info, progress=lambda done, total: updater.progress.emit(
+                        int(done * 100 / max(total, 1)), 100))
+                updater.downloaded.emit(str(path), "")
+            except feedback.UpdateError as exc:
+                updater.downloaded.emit(None, str(exc))
+            except Exception as exc:        # never lost: the page still opens
+                updater.downloaded.emit(None, f"The download failed ({exc}).")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_update_progress(self, done: int, total: int):
+        if self._update_stage == "downloading" and self._update:
+            self.update_label.setText(
+                f"Downloading Copilot {self._update['version']}… "
+                f"{done * 100 // max(total, 1)}%")
+
+    def _on_update_downloaded(self, path, error: str):
+        version = (self._update or {}).get("version", "")
+        if not path:
+            self._update_stage = "failed"
+            self._show_update(f"{error} The release page opens instead.",
+                              "Open page")
+            self.status_label.setText(error)
+            self._open_update()
+            return
+        self._update_file = path
+        self._update_stage = "ready"
+        if self.busy:
+            self._show_update(f"Copilot {version} is downloaded. Click Install "
+                              "when the answer is done.", "Install")
+            return
+        self._run_setup()
+
+    def _run_setup(self):
+        version = (self._update or {}).get("version", "")
+        try:
+            process = feedback.launch_setup(self._update_file)
+        except feedback.UpdateError as exc:
+            self._update_stage = "failed"
+            self._show_update(f"{exc} The release page opens instead.", "Open page")
+            self._open_update()
+            return
+        self._update_stage = "installing"
+        text = f"Version {version} is installing. Restart Houdini when it is done."
+        self._show_update(text)
+        self.status_label.setText(text)
+        wait = getattr(process, "wait", None)
+        if wait is None:
+            return
+        updater = self._updater
+
+        def watch():
+            try:
+                code = wait()
+            except Exception:
+                code = -1
+            updater.finished.emit(code if isinstance(code, int) else -1)
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _on_update_finished(self, code: int):
+        version = (self._update or {}).get("version", "")
+        if code == 0:
+            self._update_stage = "installed"
+            text = f"Version {version} is installed. Restart Houdini to use it."
+            self._show_update(text)
+        else:
+            self._update_stage = "failed"
+            text = (f"Version {version} did not install (code {code}). See "
+                    f"{runner.REPO_ROOT / 'install.log'}, or get it from the "
+                    "release page.")
+            self._show_update(text, "Open page")
+        self.status_label.setText(text)
 
     # ------------------------------------------------- a node went red
 
@@ -1698,7 +1929,9 @@ class CopilotPanel(QtWidgets.QWidget):
             # description, the rest are named so Houdini refuses them.
             personal = mytools.installed()
             guard.set_blocked(mytools.blocked(personal))
-            own_tools = mytools.prompt_section(personal)
+            own_tools = "\n".join(part for part in (
+                mytools.prompt_section(personal),
+                assetlibs.prompt_section()) if part)
             config = runner.write_mcp_config(port, mcp)
         except CopilotError as exc:
             self._add("error", text=str(exc))
@@ -1747,12 +1980,22 @@ class CopilotPanel(QtWidgets.QWidget):
         blocks = [{"type": "text", "text": "\n\n".join(parts)}]
         for item in references:
             blocks.extend(item.blocks)
+        model, route = self.model, None
+        if engine.is_claude and model == routing.AUTO:
+            images = sum(1 for item in references if any(
+                block.get("type") == "image" for block in item.blocks))
+            route = routing.pick(
+                self.chat_mode, text, images, len(references) - images,
+                self._route, self.session_live, bool(engine.key),
+                ceiling=self.auto_ceiling)
+            model, self._routed = route.model, route.label
         self._turn = {
             "command": command, "engine": engine, "config": config,
             "text": text, "ok": False, "tools_mode": tools_mode,
             "own_tools": own_tools,
             "mode": self.chat_mode,
-            "model": self.model, "notes": runner.read_notes(), "blocks": blocks,
+            "model": model, "route": route, "tool_errors": 0,
+            "notes": runner.read_notes(), "blocks": blocks,
             # Plain text unless a block needs structure (image, PDF).
             "stream": any(block["type"] != "text" for block in blocks),
             "retried": False,
@@ -1780,6 +2023,9 @@ class CopilotPanel(QtWidgets.QWidget):
             self.session_id = str(uuid.uuid4())
             self.session_built = False
             self.session_lean = True
+        # The knowledge server marks this conversation when it reads another
+        # user's recipe; from then on Houdini asks before code runs.
+        guard.watch_shared(runner.bind_session(turn["config"], self.session_id))
         env = {}
         if engine.is_claude:
             args = turn["command"][1:] + runner.build_args(
@@ -1913,6 +2159,8 @@ class CopilotPanel(QtWidgets.QWidget):
         self.chat_id = str(uuid.uuid4())
         self.session_live = False
         self.session_id = ""
+        self._route = None
+        self._routed = ""
         self.attachments = []
         self._queued_send = None
         self._refresh_chips()
@@ -1984,6 +2232,8 @@ class CopilotPanel(QtWidgets.QWidget):
             if item is not None:
                 item["state"] = "error" if event["is_error"] else "ok"
                 if event["is_error"]:
+                    if self._turn:
+                        self._turn["tool_errors"] = self._turn.get("tool_errors", 0) + 1
                     item["error"] = (
                         "The lookup failed." if item["name"] == KNOWLEDGE_LABEL
                         else runner.clean_error(event["text"]))
@@ -2013,10 +2263,12 @@ class CopilotPanel(QtWidgets.QWidget):
                     message += "\n\n" + (
                         runner.LOGIN_HINT if self._turn["engine"].id == "claude"
                         else "Check the API key in Settings.")
+                self._routed_turn(False, message)
                 self._add("error", text=message)
             else:
                 self.session_live = True
                 self._turn["ok"] = True
+                self._routed_turn(True)
                 if not self._turn_text and event["text"].strip():
                     self._add("assistant", text=event["text"], final=True)
                 self._lesson_finished(event["text"])
@@ -2035,9 +2287,29 @@ class CopilotPanel(QtWidgets.QWidget):
         elif kind == "raw":
             self._stderr += (event["text"] + "\n").encode("utf-8", "replace")
 
+    def _routed_turn(self, ok: bool, error: str = ""):
+        """Remember how an Auto turn went: the next pick builds on it."""
+        route = (self._turn or {}).get("route")
+        if (route is not None and not ok and route.tier > routing.LIGHT
+                and routing.unavailable(error)):
+            # This account cannot use that model: Auto stays below it.
+            self.auto_ceiling = route.tier - 1
+            self._route, self._routed = None, ""
+            self._save_settings()
+            self._add("note", text=(
+                f"{route.label} is not available on this account, so Auto will "
+                f"use {routing.LABELS[self.auto_ceiling]} at most. Send the "
+                "message again."))
+            return
+        if route is not None:
+            self._route = routing.after(route, ok, self._turn.get("tool_errors", 0))
+
     def _turn_summary(self, event: dict) -> str:
         seconds = (event["duration_ms"] / 1000.0) or (time.time() - self._started_at)
         parts = [f"{seconds:.0f}s"]
+        route = (self._turn or {}).get("route")
+        if route is not None:
+            parts.insert(0, route.label)     # which model Auto ran it on
         if self._turn_tools:
             parts.append("1 tool call" if self._turn_tools == 1
                          else f"{self._turn_tools} tool calls")

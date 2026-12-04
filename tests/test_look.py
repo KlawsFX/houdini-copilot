@@ -127,6 +127,57 @@ class Realism(unittest.TestCase):
                       "labs::tree_trunk_generator", "`look` on"):
             self.assertIn(words, prompt)
 
+    def test_a_shot_is_layers_light_and_lens_and_each_has_a_playbook(self):
+        prompt = policy.SYSTEM_PROMPT
+        section = prompt[prompt.index("## A finished shot"):
+                         prompt.index("## A finished model")]
+        for words in ("- Layers.", "- Light.", "- Lens.", "In TEACH"):
+            self.assertIn(words, section)
+        slugs = {book["slug"] for book in playbooks.all_playbooks()}
+        for slug in ("layering-fx", "set-dressing", "lighting-scenes",
+                     "cinematography"):
+            self.assertIn(f"`{slug}`", section)
+            self.assertIn(slug, slugs)
+            # Asked for by name, each one comes back and not a neighbour.
+            title = next(b["title"] for b in playbooks.all_playbooks()
+                         if b["slug"] == slug)
+            self.assertTrue(playbooks.get(slug).startswith(f"# {title}"))
+
+    def test_a_model_has_a_playbook_per_kind_and_a_gate(self):
+        prompt = policy.SYSTEM_PROMPT
+        section = prompt[prompt.index("## A finished model"):
+                         prompt.index("## Lighting, materials and rendering")]
+        for words in ("three passes", "- Edges.", "- The gate.", "- For destruction"):
+            self.assertIn(words, section)
+        # In Teach the gate is the lesson: the learner's own report.
+        self.assertIn("For a model they made, run check_model", prompt)
+        # The gate is a tool the model can call in every mode.
+        self.assertIn("`check_model`", section)
+        # The kinds are named once, in the playbook list, to keep the
+        # prompt under the Windows command-line limit.
+        self.assertIn("`modeling-*`", section)
+        self.assertIn("`modeling-finish`", section)
+        # A model made to be destroyed has its own playbook and its own answer.
+        self.assertIn("`modeling-fracture-ready`", section)
+        self.assertIn("`fracture_ready`", section)
+        self.assertIn("check_model", policy.READ_ONLY)
+        self.assertNotIn("check_model", policy.HIDDEN)
+        slugs = {book["slug"] for book in playbooks.all_playbooks()}
+        for slug in ("modeling-hard-surface", "modeling-organic",
+                     "modeling-curves", "modeling-architecture",
+                     "modeling-finish", "modeling-fracture-ready"):
+            self.assertIn(slug, slugs)
+            title = next(b["title"] for b in playbooks.all_playbooks()
+                         if b["slug"] == slug)
+            self.assertTrue(playbooks.get(slug).startswith(f"# {title}"))
+            # Every kind of model ends at the same gate.
+            self.assertIn("check_model", playbooks.get(slug), slug)
+
+    def test_the_look_playbooks_stay_short(self):
+        for book in playbooks.all_playbooks():
+            self.assertLessEqual(len(book["when"]), 190, book["slug"])
+            self.assertLessEqual(len(book["body"]), 6500, book["slug"])
+
     def test_the_terrain_playbook_has_the_recipe(self):
         text = playbooks.get("terrain")
         self.assertIn("## A realistic landscape", text)

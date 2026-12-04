@@ -127,7 +127,48 @@ def _get_geometry_info(*, node_path: str) -> dict[str, Any]:
     }
     if prim_sample_note:
         result["prim_type_breakdown_note"] = prim_sample_note
+    volumes = _volume_summary(geo, total_prims)
+    if volumes:
+        result["volumes"] = volumes
     return result
+
+
+def _volume_summary(geo, total_prims: int, limit: int = 12) -> list[dict]:
+    """Name, voxel count and value range of each volume or VDB, so smoke,
+    dust and SDFs can be checked without code: an empty or all-zero volume
+    looks the same as a full one in the counts. Reads intrinsics only."""
+    if total_prims <= 20_000:
+        numbers = range(total_prims)
+    else:       # volumes sit at the ends of a merge; do not walk a huge mesh
+        numbers = list(range(200)) + list(range(total_prims - 200, total_prims))
+    found: list[dict] = []
+    for number in numbers:
+        prim = geo.prim(number)
+        kind = prim.type().name()
+        if kind not in ("Volume", "VDB"):
+            continue
+        entry: dict[str, Any] = {"prim": number, "kind": kind.lower()}
+        try:
+            entry["name"] = prim.attribValue("name")
+        except hou.OperationFailed:
+            pass
+        try:
+            if kind == "VDB":
+                entry["voxels"] = prim.intrinsicValue("activevoxelcount")
+            else:
+                res = prim.resolution()
+                entry["voxels"] = res[0] * res[1] * res[2]
+            entry["voxel_size"] = round(prim.intrinsicValue("voxelsize")[0], 5)
+            low = prim.intrinsicValue("volumeminvalue")
+            high = prim.intrinsicValue("volumemaxvalue")
+            if abs(low) < 1e30 and abs(high) < 1e30:   # a vector VDB has no range
+                entry["min"], entry["max"] = round(low, 5), round(high, 5)
+        except (hou.OperationFailed, KeyError, TypeError):
+            pass
+        found.append(entry)
+        if len(found) >= limit:
+            break
+    return found
 
 register_handler("geometry.get_geometry_info", _get_geometry_info)
 
@@ -506,6 +547,182 @@ def _get_bounding_box(*, node_path: str) -> dict[str, Any]:
     }
 
 register_handler("geometry.get_bounding_box", _get_bounding_box)
+
+
+###### geometry.check_model
+
+# Every vertex: its point, primitive, place in it, and whether the
+# primitive is a closed polygon. Run as a verb on a copy, never a node.
+_TOPOLOGY_VEX = (
+    "int pr = vertexprim(0, @vtxnum);"
+    "i@__cm_pt = vertexpoint(0, @vtxnum);"
+    "i@__cm_pr = pr;"
+    "i@__cm_vi = vertexprimindex(0, @vtxnum);"
+    "i@__cm_pl = primintrinsic(0, \"typename\", pr) == \"Poly\""
+    " && primintrinsic(0, \"closed\", pr);")
+
+# Primitive type names grouped into the kinds the report names.
+_PRIM_KINDS = {
+    "PolySoup": "polysoup", "Volume": "volume", "VDB": "volume",
+    "NURBCurve": "curve", "BezierCurve": "curve",
+    "Mesh": "surface", "NURBMesh": "surface", "BezierMesh": "surface",
+    "Part": "particles", "MetaBall": "metaball", "MetaSQuad": "metaball",
+    "Sphere": "quadric", "Tube": "quadric", "Circle": "quadric",
+    "Tetrahedron": "tet", "Hexahedron": "hex",
+}
+
+
+def _as_array(np, raw: bytes, count: int, width: int, kind: str):
+    """A flat buffer from an ...AsString call as a (count, width) array; the
+    element size (4 or 8 bytes) follows from the length."""
+    if count == 0:
+        return np.zeros((0, width), dtype=np.float64 if kind == "f" else np.int64)
+    item = len(raw) // (count * width)
+    dtype = {("f", 4): np.float32, ("f", 8): np.float64,
+             ("i", 4): np.int32, ("i", 8): np.int64}[(kind, item)]
+    return np.frombuffer(raw, dtype=dtype).reshape(count, width)
+
+
+# Keep the closed polygons, each remembering its primitive number, for the
+# self-intersection test on a triangulated copy.
+_POLYS_VEX = (
+    "if (primintrinsic(0, \"typename\", @primnum) != \"Poly\""
+    " || !primintrinsic(0, \"closed\", @primnum))"
+    " removeprim(0, @primnum, 1);"
+    "i@__cm_src = @primnum;")
+
+
+def _self_hits(np, geo: hou.Geometry):
+    """Intersection Analysis on a triangulated copy of the closed polygons:
+    the triangles at every intersection point, the primitive each triangle
+    came from, and where the points are."""
+    category = hou.sopNodeTypeCategory()
+    polys = hou.Geometry()
+    verb = category.nodeVerb("attribvop")
+    verb.setParms({"vexsrc": 3, "bindclass": 1, "vexsnippet": _POLYS_VEX})
+    verb.execute(polys, [hou.Geometry(geo)])
+    tris = hou.Geometry()
+    verb = category.nodeVerb("divide")
+    verb.setParms({"convex": 1, "usemaxsides": 1, "numsides": 3})
+    verb.execute(tris, [polys])
+    hits = hou.Geometry()
+    verb = category.nodeVerb("intersectionanalysis")
+    verb.setParms({"useproxtol": 0, "useprimnumattrib": 1,
+                   "useinputnumattrib": 0, "useprimuvwattrib": 0,
+                   "useptnumattrib": 0, "outputsegs": 0})
+    verb.execute(hits, [tris])
+    found = hits.intrinsicValue("pointcount")
+    if not found:
+        return [], None, None
+    ntris = tris.intrinsicValue("primitivecount")
+    src = _as_array(np, tris.primIntAttribValuesAsString("__cm_src"),
+                    ntris, 1, "i").ravel()
+    where = _as_array(np, hits.pointFloatAttribValuesAsString("P"), found, 3, "f")
+    return hits.pointIntListAttribValues("sourceprim"), src, where
+
+
+def _attrib_class(geo: hou.Geometry, name: str) -> str | None:
+    for label, find in (("vertex", geo.findVertexAttrib),
+                        ("point", geo.findPointAttrib),
+                        ("prim", geo.findPrimAttrib),
+                        ("detail", geo.findGlobalAttrib)):
+        if find(name) is not None:
+            return label
+    return None
+
+
+def _check_model(*, node_path: str) -> dict[str, Any]:
+    """Measure the quality of a SOP node's polygon model. Read-only: the
+    analysis runs on a copy of the cooked geometry, through a verb."""
+    import numpy as np
+    from houdini_copilot_bridge import model_check
+
+    geo = _get_sop_geo(node_path)
+    npts = geo.intrinsicValue("pointcount")
+    nprims = geo.intrinsicValue("primitivecount")
+    nverts = geo.intrinsicValue("vertexcount")
+
+    other: dict[str, int] = {}
+    for name in geo.primTypeNames():
+        if name == "Poly":
+            continue
+        found = geo.countPrimType(name)
+        if found:
+            kind = ("packed" if name.startswith("Packed") or name == "AlembicRef"
+                    else _PRIM_KINDS.get(name, name.lower()))
+            other[kind] = other.get(kind, 0) + found
+
+    if nverts:
+        copy = hou.Geometry(geo)
+        verb = hou.sopNodeTypeCategory().nodeVerb("attribvop")
+        verb.setParms({"vexsrc": 3, "bindclass": 3,
+                       "vexsnippet": _TOPOLOGY_VEX})
+        topo = hou.Geometry()
+        verb.execute(topo, [copy])
+
+        def ints(name):
+            return _as_array(np, topo.vertexIntAttribValuesAsString(name),
+                             nverts, 1, "i").ravel()
+
+        vpt, vpr, vvi, vpoly = (ints("__cm_pt"), ints("__cm_pr"),
+                                ints("__cm_vi"), ints("__cm_pl"))
+        P = _as_array(np, topo.pointFloatAttribValuesAsString("P"), npts, 3, "f")
+    else:
+        vpt = vpr = vvi = vpoly = np.zeros(0, dtype=np.int64)
+        P = np.zeros((npts, 3))
+        if npts:
+            P = _as_array(np, geo.pointFloatAttribValuesAsString("P"), npts, 3, "f")
+
+    uv_class = _attrib_class(geo, "uv")
+    uv = None
+    if nverts and uv_class in ("vertex", "point"):
+        attrib = (geo.findVertexAttrib("uv") if uv_class == "vertex"
+                  else geo.findPointAttrib("uv"))
+        if attrib.dataType() == hou.attribData.Float and attrib.size() >= 2:
+            width = attrib.size()
+            if uv_class == "vertex":
+                uv = _as_array(np, geo.vertexFloatAttribValuesAsString("uv"),
+                               nverts, width, "f")[:, :2]
+            else:
+                uv = _as_array(np, geo.pointFloatAttribValuesAsString("uv"),
+                               npts, width, "f")[vpt, :2]
+
+    hits = hit_map = hit_points = None
+    poly_verts = int(np.count_nonzero(vpoly))
+    poly_count = int(np.count_nonzero(vpoly.astype(bool) & (vvi == 0)))
+    triangles = poly_verts - 2 * poly_count
+    if poly_count and triangles <= model_check.INTERSECT_CAP:
+        hits, hit_map, hit_points = _self_hits(np, geo)
+
+    bbox = geo.boundingBox()
+    report: dict[str, Any] = {"node_path": node_path, "points": npts,
+                              "prims": nprims}
+    report.update(model_check.analyze(
+        P, vpt, vpr, vvi, vpoly, uv=uv,
+        bbox=(list(bbox.minvec()), list(bbox.maxvec())),
+        hits=hits, hit_map=hit_map, hit_points=hit_points))
+    if poly_count and hits is None and report["polys"] <= model_check.CAP:
+        report["skipped"].append(
+            f"self_intersections: over {model_check.INTERSECT_CAP:,} triangles")
+    curves = int(geo.countPrimType("Poly")) - report["polys"]
+    if curves:
+        other["curve"] = other.get("curve", 0) + curves
+    report["other"] = other
+    if other:
+        kinds = ", ".join(f"{v} {k}" for k, v in sorted(other.items()))
+        report["skipped"].append(f"only polygons were checked, not {kinds}")
+    report["N"] = _attrib_class(geo, "N")
+    report["uv"] = uv_class
+    report.update(model_check.placement(bbox.minvec(), bbox.maxvec())
+                  if nprims or npts else {"size": [0, 0, 0], "min_y": 0,
+                                          "origin": [0.5, 0.5, 0.5]})
+    report["fracture_ready"], report["fracture_blockers"] = (
+        model_check.fracture(report))
+    report["issues"] = model_check.issues(report)
+    report["clean"] = not report["issues"]
+    return report
+
+register_handler("geometry.check_model", _check_model)
 
 
 ###### geometry.get_attribute_info

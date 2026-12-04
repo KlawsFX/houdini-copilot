@@ -42,7 +42,7 @@ def value(code: str, expression: str):
 class RealLearnPaths(unittest.TestCase):
     def test_every_node_a_path_names_exists_in_this_houdini(self):
         paths = learnpaths.all_paths()
-        self.assertEqual(len(paths), 6, [p["slug"] for p in paths])
+        self.assertEqual(len(paths), 16, [p["slug"] for p in paths])
         wanted = sorted({node for path in paths for node in path["nodes"]})
         missing = value(
             "names = " + repr(wanted) + "\n"

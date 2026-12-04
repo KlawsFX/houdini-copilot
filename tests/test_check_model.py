@@ -1,0 +1,322 @@
+"""check_model measures a model and says what to fix, worst first. It is a
+read-only tool shown in every mode. No Houdini: the measurements are run on
+small hand-made arrays (when numpy is installed; Houdini always has it, and
+`hython -m unittest tests.test_check_model` runs them all), and the tool is
+called through a fake bridge.
+
+    .venv/Scripts/python.exe -m unittest tests.test_check_model -v
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
+sys.path.insert(0, str(ROOT / "tools" / "mcp"))
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())
+
+from houdini_copilot import policy  # noqa: E402
+from houdini_copilot_bridge import model_check  # noqa: E402
+
+try:
+    import numpy  # noqa: F401
+    HAVE_NUMPY = True
+except ImportError:
+    HAVE_NUMPY = False
+
+TOOL = "mcp__houdini__check_model"
+
+# Houdini's own box: its points and the point order of its six faces.
+BOX_P = [(-.5, -.5, -.5), (.5, -.5, -.5), (.5, -.5, .5), (-.5, -.5, .5),
+         (-.5, .5, -.5), (.5, .5, -.5), (.5, .5, .5), (-.5, .5, .5)]
+BOX_F = [[1, 5, 4, 0], [2, 6, 5, 1], [3, 7, 6, 2], [0, 4, 7, 3],
+         [2, 1, 0, 3], [5, 6, 7, 4]]
+
+
+def arrays(faces, closed=None):
+    """Per-vertex point, prim, index and closed-polygon flag."""
+    vpt, vpr, vvi, vpoly = [], [], [], []
+    for prim, face in enumerate(faces):
+        for index, point in enumerate(face):
+            vpt.append(point)
+            vpr.append(prim)
+            vvi.append(index)
+            vpoly.append(1 if closed is None or closed[prim] else 0)
+    return vpt, vpr, vvi, vpoly
+
+
+def boxes(first, second, size=1.0):
+    """Two of Houdini's boxes, the second moved (and scaled)."""
+    moved = [tuple(c * size + o for c, o in zip(p, second)) for p in BOX_P]
+    placed = [tuple(c + o for c, o in zip(p, first)) for p in BOX_P]
+    return placed + moved, BOX_F + [[i + 8 for i in f] for f in BOX_F]
+
+
+def fracture(report):
+    return model_check.fracture(report)
+
+
+def check(points, faces, **kwargs):
+    report = model_check.analyze(points, *arrays(faces, kwargs.pop("closed", None)),
+                                 **kwargs)
+    report["issues"] = model_check.issues(report)
+    return report
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy is not installed (Houdini has it)")
+class Measurements(unittest.TestCase):
+    def test_a_closed_box(self):
+        r = check(BOX_P, BOX_F)
+        self.assertEqual((r["polys"], r["quads"], r["tris"], r["ngons"]), (6, 6, 0, 0))
+        self.assertEqual((r["edges"], r["open_edges"], r["closed"]), (12, 0, True))
+        self.assertEqual((r["nonmanifold_edges"], r["inside_out"],
+                          r["inconsistent_winding"], r["pieces"]), (0, 0, 0, 1))
+        self.assertEqual((r["hard_edges"], r["hard_edge_share"]), (12, 1.0))
+        self.assertEqual((r["degenerate_prims"], r["duplicate_points"],
+                          r["unused_points"]), (0, 0, 0))
+        self.assertIsNone(r["uv_flipped"])
+
+    def test_a_box_without_one_face_is_open(self):
+        r = check(BOX_P, BOX_F[:5])
+        self.assertEqual((r["open_edges"], r["closed"], r["inside_out"]), (4, False, 0))
+        self.assertTrue(r["issues"][0].startswith("4 open edges"))
+        self.assertIn("polyfill", r["issues"][0])
+        self.assertLessEqual(len(r["examples"]["open_edges"]), model_check.EXAMPLES)
+
+    def test_a_reversed_box_is_inside_out(self):
+        r = check(BOX_P, [face[::-1] for face in BOX_F])
+        self.assertEqual((r["inside_out"], r["inconsistent_winding"]), (1, 0))
+        self.assertTrue(r["issues"][0].startswith("1 closed piece inside out"))
+
+    def test_one_flipped_face_is_inconsistent_winding(self):
+        faces = [BOX_F[0][::-1]] + BOX_F[1:]
+        r = check(BOX_P, faces)
+        self.assertEqual(r["inconsistent_winding"], 4)
+        self.assertEqual(r["examples"]["inconsistent_winding"][:1], [0])
+
+    def test_two_duplicated_points_and_two_unused_ones(self):
+        points = BOX_P + [BOX_P[1], BOX_P[2], (9, 9, 9), (8, 8, 8)]
+        faces = [list(f) for f in BOX_F]
+        faces[1] = [9, 6, 5, 8]      # its own copies of points 1 and 2
+        r = check(points, faces)
+        self.assertEqual(r["duplicate_points"], 2)
+        self.assertEqual(r["unused_points"], 2)
+        self.assertEqual(sorted(r["examples"]["unused_points"]), [10, 11])
+        self.assertGreater(r["open_edges"], 0)
+
+    def test_three_faces_on_one_edge_are_non_manifold(self):
+        points = [(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0), (-1, 0, 0),
+                  (-1, 1, 0), (0, 0, 1), (0, 1, 1)]
+        r = check(points, [[0, 1, 3, 2], [0, 4, 5, 1], [0, 1, 7, 6]])
+        self.assertEqual(r["nonmanifold_edges"], 1)
+        self.assertTrue(r["issues"][0].startswith("1 non-manifold edge:"))
+
+    def test_degenerate_faces(self):
+        points = BOX_P + [(3, 0, 0), (4, 0, 0), (5, 0, 0)]
+        r = check(points, BOX_F + [[8, 9, 10], [8, 9, 9]])
+        self.assertEqual(r["degenerate_prims"], 2)   # zero area, two points
+        self.assertEqual(sorted(r["examples"]["degenerate_prims"]), [6, 7])
+
+    def test_ngons_and_curves(self):
+        points = [(0, 0, 0), (1, 0, 0), (2, 0, 1), (1, 0, 2), (0, 0, 2)]
+        r = check(points, [[0, 1, 2, 3, 4], [0, 1]], closed=[1, 0])
+        self.assertEqual((r["polys"], r["ngons"], r["open_edges"]), (1, 1, 5))
+
+    def test_uvs_flipped_zero_and_outside(self):
+        faces = [[0, 1, 2, 3], [4, 5, 6, 7]]
+        points = [(0, 0, 0), (0, 0, 1), (1, 0, 1), (1, 0, 0)] * 2
+        uv = [(0, 0), (0, .5), (.5, .5), (.5, 0),          # Houdini's winding
+              (2, 2), (3, 2), (3, 3), (2, 3)]              # mirrored, outside
+        r = check(points, faces, uv=uv)
+        self.assertEqual((r["uv_flipped"], r["uv_zero"]), (1, 0))
+        self.assertAlmostEqual(r["uv_outside"], 0.8)
+        r = check(points, faces, uv=[(0, 0)] * 8)
+        self.assertEqual(r["uv_zero"], 2)
+
+    def test_above_the_cap_only_counts_are_made(self):
+        r = check(BOX_P, BOX_F, cap=5)
+        self.assertEqual((r["polys"], r["quads"]), (6, 6))
+        self.assertIsNone(r["open_edges"])
+        self.assertIsNone(r["hard_edges"])
+        self.assertIn("only counts", r["skipped"][0])
+        self.assertNotIn("open edges", " ".join(r["issues"]))
+
+    def test_crossing_faces_are_self_intersections_and_overlapping_pieces(self):
+        points, faces = boxes((0, 0, 0), (.5, .3, .2))
+        # Box one's +x and +y faces (prims 1 and 5) meet box two's -z face (6).
+        r = check(points, faces, hits=[(1, 5, 6)])
+        self.assertEqual((r["self_intersections"], r["overlapping_pieces"]), (3, 1))
+        self.assertEqual(fracture(r), (False, ["self_intersections",
+                                               "overlapping_pieces"]))
+        self.assertTrue(r["issues"][0].startswith("3 polygons cutting through"))
+        self.assertIn("boolean", r["issues"][0])
+
+    def test_hits_on_a_triangulated_copy_are_mapped_back(self):
+        points, faces = boxes((0, 0, 0), (.5, .3, .2))
+        triangle_to_prim = [p for p in range(12) for _ in (0, 1)]
+        r = check(points, faces, hits=[(2, 10, 12)], hit_map=triangle_to_prim)
+        self.assertEqual(r["self_intersections"], 3)
+        self.assertEqual(sorted(r["examples"]["self_intersections"]), [1, 5, 6])
+
+    def test_flush_contact_is_not_an_overlap(self):
+        points, faces = boxes((0, 0, 0), (1, .3, .2))
+        # Box one's +x face (1) and box two's -x face (9) share a plane.
+        r = check(points, faces, hits=[(1, 5, 9), (1, 9)])
+        self.assertEqual((r["self_intersections"], r["overlapping_pieces"]), (0, 0))
+        # Box two's +z and +y faces (8, 11) meet box one's +x face at the
+        # end of their shared edge: they stay on one side of it, a touch.
+        r = check(points, faces, hits=[(1, 8, 11)])
+        self.assertEqual((r["self_intersections"], r["overlapping_pieces"]), (0, 0))
+        self.assertEqual(fracture(r), (True, []))
+
+    def test_a_box_inside_another_overlaps_without_crossing(self):
+        points, faces = boxes((0, 0, 0), (0, 0, 0), size=0.3)
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["self_intersections"], r["overlapping_pieces"]), (0, 1))
+        points, faces = boxes((0, 0, 0), (3, 0, 0))
+        self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 0)
+
+    def test_coplanar_shifted_boxes_overlap(self):
+        points, faces = boxes((0, 0, 0), (.5, 0, 0))
+        self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 1)
+
+    def test_unmeasured_intersections_leave_fracture_open(self):
+        r = check(BOX_P, BOX_F)
+        self.assertIsNone(r["self_intersections"])
+        self.assertIsNone(r["overlapping_pieces"])
+        self.assertEqual(fracture(r), (None, []))
+        self.assertEqual(fracture(check(BOX_P, BOX_F, hits=[])), (True, []))
+
+    def test_a_skin_is_thin(self):
+        skin = [(x, y, z * 0.001) for x, y, z in BOX_P]
+        r = check(skin, BOX_F, hits=[])
+        self.assertEqual(r["thin"], 1)
+        self.assertEqual(fracture(r), (True, []))      # thin does not block
+        self.assertEqual(check(BOX_P, BOX_F, hits=[])["thin"], 0)
+
+    def test_two_pieces(self):
+        moved = [(x + 3, y, z) for x, y, z in BOX_P]
+        faces = BOX_F + [[i + 8 for i in f][::-1] for f in BOX_F]
+        r = check(BOX_P + moved, faces)
+        self.assertEqual((r["pieces"], r["inside_out"]), (2, 1))
+
+
+class Issues(unittest.TestCase):
+    CLEAN = {"points": 24, "prims": 26, "polys": 26, "tris": 8, "quads": 18,
+             "ngons": 0, "open_edges": 0, "nonmanifold_edges": 0,
+             "degenerate_prims": 0, "duplicate_points": 0, "unused_points": 0,
+             "inconsistent_winding": 0, "inside_out": 0, "hard_edges": 0,
+             "hard_edge_share": 0.0, "uv": "vertex", "uv_flipped": 0,
+             "uv_zero": 0, "uv_outside": 0.0}
+
+    def test_a_clean_model_has_no_issues(self):
+        self.assertEqual(model_check.issues(dict(self.CLEAN)), [])
+
+    def test_worst_first_with_counts_and_the_fixing_node(self):
+        r = dict(self.CLEAN, open_edges=412, nonmanifold_edges=2, ngons=1,
+                 hard_edges=30, hard_edge_share=0.25, uv=None, unused_points=3)
+        found = model_check.issues(r)
+        self.assertEqual([s.split(" ")[0] for s in found],
+                         ["2", "412", "30", "1", "no", "3"])
+        self.assertEqual(found[1], "412 open edges: the mesh is not closed "
+                                   "(polyfill, or fuse then clean)")
+        self.assertIn("25% of edges", found[2])
+        self.assertIn("polybevel", found[2])
+        self.assertTrue(found[3].startswith("1 n-gon "))
+
+    def test_cuts_and_overlaps_rank_right_after_non_manifold_edges(self):
+        found = model_check.issues(dict(
+            self.CLEAN, nonmanifold_edges=1, self_intersections=40,
+            overlapping_pieces=2, inside_out=1, thin=1))
+        self.assertEqual([s.split(" ")[0] for s in found], ["1", "40", "2", "1", "1"])
+        self.assertIn("vdbfrompolygons then convertvdb", found[1])
+        self.assertIn("boolean union", found[2])
+        self.assertIn("thinner than 0.5%", found[4])
+
+    def test_what_blocks_a_fracture(self):
+        ready = dict(self.CLEAN, self_intersections=0, overlapping_pieces=0)
+        self.assertEqual(model_check.fracture(ready), (True, []))
+        # Looks and texturing do not block a fracture, nor do duplicates.
+        self.assertEqual(model_check.fracture(dict(
+            ready, hard_edges=12, ngons=3, uv=None, duplicate_points=4,
+            thin=1, unused_points=2)), (True, []))
+        self.assertEqual(model_check.fracture(dict(
+            ready, open_edges=4, inside_out=1, overlapping_pieces=1)),
+            (False, ["open_edges", "inside_out", "overlapping_pieces"]))
+        self.assertEqual(model_check.fracture(dict(ready, self_intersections=None)),
+                         (None, []))
+        self.assertEqual(model_check.fracture(dict(
+            ready, self_intersections=None, open_edges=2)), (False, ["open_edges"]))
+        self.assertEqual(model_check.fracture({"polys": 0}), (False, ["polys"]))
+
+    def test_small_uv_spill_is_ignored(self):
+        self.assertEqual(model_check.issues(dict(self.CLEAN, uv_outside=0.004)), [])
+        self.assertIn("uvlayout",
+                      model_check.issues(dict(self.CLEAN, uv_outside=0.2))[0])
+
+    def test_nothing_to_check(self):
+        self.assertIn("1 packed", model_check.issues(
+            {"polys": 0, "prims": 1, "other": {"packed": 1}})[0])
+        self.assertIn("no geometry", model_check.issues({"polys": 0, "prims": 0})[0])
+
+    def test_placement(self):
+        self.assertEqual(model_check.placement((-1, 0, -2), (1, 3, 2)),
+                         {"size": [2.0, 3.0, 4.0], "min_y": 0.0,
+                          "origin": [0.5, 0.0, 0.5]})
+        self.assertEqual(model_check.placement((0, 0, 0), (1, 0, 1))["origin"],
+                         [0.0, 0.5, 0.0])
+
+
+class Wiring(unittest.TestCase):
+    def test_it_is_a_read_only_tool_shown_in_every_mode(self):
+        self.assertIn("check_model", policy.ALL_TOOLS)
+        self.assertIn("check_model", policy.READ_ONLY)
+        self.assertNotIn("check_model", policy.HIDDEN)
+        for mode in policy.CHAT_MODES:
+            self.assertIn(TOOL, policy.allowed_tools(mode), mode)
+            for built in (False, True):
+                self.assertNotIn(TOOL, policy.disallowed_tools(mode, built), mode)
+            everyday, _rest = policy.ordered_tools(mode)
+            self.assertIn(TOOL, everyday[:100], mode)
+
+    def test_the_prompts_point_at_it(self):
+        self.assertIn("check_model", policy.SYSTEM_PROMPT)
+
+    def test_the_tool_calls_the_bridge_command(self):
+        try:
+            from houdini_copilot_mcp import server
+            from houdini_copilot_mcp.tools import geometry
+        except ImportError as error:   # the mcp package is not installed
+            self.skipTest(str(error))
+        self.assertIn("check_model", server.mcp.instructions)
+        listed = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+        summary = listed["check_model"].description.split("\n\nArgs:")[0]
+        self.assertLessEqual(len(summary.splitlines()), 3)
+        self.assertEqual(listed["check_model"].inputSchema["required"], ["node_path"])
+
+        calls = []
+
+        class Bridge:
+            async def execute(self, command, params=None):
+                calls.append((command, params))
+                return {"clean": True}
+
+        saved = geometry._get_bridge
+        geometry._get_bridge = lambda ctx: Bridge()
+        try:
+            content = asyncio.run(server.mcp.call_tool(
+                "check_model", {"node_path": "/obj/geo1/OUT"}))
+        finally:
+            geometry._get_bridge = saved
+        self.assertEqual(calls, [("geometry.check_model", {"node_path": "/obj/geo1/OUT"})])
+        self.assertEqual(content[0].text, '{"clean":true}')
+
+
+if __name__ == "__main__":
+    unittest.main()

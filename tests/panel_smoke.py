@@ -109,6 +109,13 @@ states = [i["state"] for i in panel.items if i["kind"] == "tool"]
 assert states == ["ok", "ok", "error", "ok", "ok"], states
 assert panel.session_live and panel.send_button.text() == "Send"
 assert panel.input.toPlainText() == ""
+# Auto, the choice until the user picks a model, ran an ordinary build on
+# the standard model and says so.
+call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+assert call["argv"][call["argv"].index("--model") + 1] == "sonnet", call["argv"]
+assert panel.model_button.text() == "Claude · Auto (Sonnet)", panel.model_button.text()
+assert panel.items[-1]["text"].startswith("Sonnet"), panel.items[-1]["text"]
+assert panel._route == {"tier": 1, "at": panel._route["at"], "failed": False}
 
 # 3. A follow-up in Ask mode resumes the same conversation.
 os.environ["FAKE_CLAUDE_SCRIPT"] = "ask"
@@ -116,6 +123,11 @@ panel.set_mode(policy.ASK)
 panel.input.setPlainText("What does mountain1 do?")
 panel.send()
 wait_idle()
+# A quick question drops to the light model, in the same conversation.
+call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+assert call["argv"][call["argv"].index("--model") + 1] == "haiku", call["argv"]
+assert "--resume" in call["argv"]
+assert panel.model_button.text() == "Claude · Auto (Haiku)", panel.model_button.text()
 bar = panel.view.verticalScrollBar()
 bar.setValue(bar.maximum())
 shot("5_ask_answer")
@@ -325,6 +337,62 @@ tools_dialog._save()
 tools_dialog.deleteLater()
 assert _mytools.described() == {}                      # a stub description is not enough
 _mytools.save({})
+
+# Asset libraries: a folder is listed by file name and Copilot is told of it.
+from houdini_copilot import assetlibs as _assetlibs  # noqa: E402
+from houdini_copilot import assetlibs_dialog as _assetlibs_dialog  # noqa: E402
+
+asset_root = OUT / "home" / "Nature Pack"
+for rel in ("oak/oak_tree_01.fbx", "oak/oak_tree_02.fbx", "pine/PineTall03.usd"):
+    (asset_root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (asset_root / rel).write_bytes(b"x")
+assets_dialog = _assetlibs_dialog.AssetLibrariesDialog(panel._colors(), panel)
+assets_dialog.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
+assets_dialog.show()
+pump(0.1)
+assert assets_dialog.list.count() == 0 and not assets_dialog.rescan_button.isEnabled()
+assets_dialog._scan(str(asset_root))
+for _ in range(100):
+    pump(0.05)
+    if assets_dialog._thread is None:
+        break
+assert assets_dialog.list.count() == 1, assets_dialog.status.text()
+assert "3 assets listed" in assets_dialog.status.text(), assets_dialog.status.text()
+assets_dialog.notes.setPlainText("Centimetres: scale by 0.01.")
+assets_dialog.grab().save(str(OUT / "5h_asset_libraries.png"))
+assets_dialog.accept()
+assets_dialog.deleteLater()
+(asset_lib,) = _assetlibs.load().values()
+assert asset_lib["notes"] == "Centimetres: scale by 0.01." and asset_lib["count"] == 3
+os.environ["FAKE_CLAUDE_SCRIPT"] = "ask"
+panel.input.setPlainText("Which trees do I have?")
+panel.send()
+wait_idle()
+call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+system = call["argv"][call["argv"].index("--system-prompt") + 1]
+assert "## The user's asset libraries" in system and "Nature Pack: 3 assets" in system
+assert str(asset_root.parent.name) + "/Nature Pack" not in system.replace("\\", "/")
+allowed = call["argv"][call["argv"].index("--allowedTools") + 1]
+assert "mcp__library__find_assets" in allowed, allowed
+for _lib_id in list(_assetlibs.load()):
+    _assetlibs.remove(_lib_id)
+panel.new_chat()
+
+# One click in the message box, or anywhere in the composer, is enough to type.
+_claimed = []
+_take = panel.input.take_focus
+panel.input.take_focus = lambda: (_claimed.append(1), _take())[1]
+panel.new_button.setFocus()
+for _target in (panel.input.viewport(), panel.composer):
+    _claimed.clear()
+    for _kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonRelease):
+        _point = QtCore.QPointF(5, 5)
+        QtWidgets.QApplication.sendEvent(_target, QtGui.QMouseEvent(
+            _kind, _point, _target.mapToGlobal(_point.toPoint()),
+            QtCore.Qt.LeftButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier))
+    pump(0.05)
+    assert _claimed, _target
+del panel.input.take_focus
 assert "simulation" in _hardware.report().lower()
 
 # The memory watchdog stops a Build turn and says why.
@@ -358,6 +426,29 @@ shot("6_signed_out")
 assert kinds() == ["user", "error"], kinds()
 assert "claude auth login" in panel.items[-1]["text"]
 assert not panel.session_live
+
+# 4b. An account without the strongest models: Auto steps down, not up.
+panel.new_chat()
+panel.set_mode(policy.BUILD)
+os.environ["FAKE_CLAUDE_SCRIPT"] = "build"
+os.environ["FAKE_CLAUDE_NO_MODELS"] = "fable,opus"
+for expected in ("fable", "opus", "sonnet"):
+    panel.input.setPlainText("Model a house that looks real")
+    panel.send()
+    wait_idle()
+    call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+    assert call["argv"][call["argv"].index("--model") + 1] == expected, call["argv"]
+del os.environ["FAKE_CLAUDE_NO_MODELS"]
+shot("6b_auto_steps_down")
+notes = [i["text"] for i in panel.items if i["kind"] == "note"]
+assert any("Fable is not available" in n and "Opus at most" in n for n in notes), notes
+assert any("Opus is not available" in n and "Sonnet at most" in n for n in notes), notes
+assert panel.session_live and panel.auto_ceiling == 1, panel.auto_ceiling
+assert panel._load_settings()["auto_ceiling"] == 1
+panel._set_claude_model("auto")          # picking Auto again tries them all
+assert panel.auto_ceiling == 3
+panel.new_chat()
+panel.set_mode(policy.ASK)
 
 # 5. Stop kills a running turn.
 os.environ["FAKE_CLAUDE_SCRIPT"] = "build"
@@ -458,7 +549,15 @@ assert run["env"]["PYTHONHOME"] is None
 # Going back keeps the chat mode that was active before.
 panel.set_mode("ask")
 assert panel.stack.currentIndex() == 0 and panel.new_button.isVisible()
+assert panel.model_button.text().startswith("Claude · Auto"), panel.model_button.text()
+# A model the user picks stays picked, and Auto is no longer in play.
+panel._set_claude_model("opus")
+assert panel.model_button.text() == "Claude · Opus", panel.model_button.text()
+assert json.loads(panel._settings_path().read_text("utf-8"))["model_picked"] is True
+panel._set_claude_model("")
 assert panel.model_button.text() == "Claude", panel.model_button.text()
+assert panel._load_settings()["model"] == "" and panel._load_settings()["model_picked"]
+panel._set_claude_model("auto")
 
 # 8. References: an image and a text file go to the CLI as structured input.
 from houdini_copilot import history, runner  # noqa: E402
@@ -853,5 +952,100 @@ finally:
     QtWidgets.QMessageBox.question = real_question
     sharing.discard = real_discard
     panel_module.CopilotPanel._share = real_share
+
+# A newer Copilot found in the background shows the banner and its button;
+# Update installs it for a Setup copy, refuses while busy, and opens the
+# release page for a checkout or when the download cannot be trusted.
+import threading  # noqa: E402
+
+from houdini_copilot import feedback  # noqa: E402
+
+fb_real = {name: getattr(feedback, name) for name in (
+    "update_available", "install_kind", "download_setup", "launch_setup")}
+real_open_url = QtGui.QDesktopServices.openUrl
+opened, launched = [], []
+FOUND = {**feedback._info("9.1.0"), "size": 10, "sha256": "a" * 64}
+
+
+class FakeSetup:
+    def wait(self):
+        time.sleep(0.2)
+        return 0
+
+
+def wait_stage(stage, timeout=10.0):
+    end = time.time() + timeout
+    while panel._update_stage != stage:
+        assert time.time() < end, (panel._update_stage, stage)
+        pump(0.05)
+
+
+try:
+    QtGui.QDesktopServices.openUrl = staticmethod(lambda url: opened.append(url.toString()))
+    feedback.update_available = lambda current=None: dict(FOUND)
+    panel.new_chat()
+    assert not panel.update_bar.isVisible()
+    worker = threading.Thread(target=panel._check_update)
+    worker.start()
+    worker.join(5)
+    wait_stage("found")
+    pump(0.2)
+    assert panel.update_bar.isVisible(), "the update banner is hidden"
+    assert panel.update_button.isVisible() and panel.update_button.isEnabled()
+    assert panel.update_button.text() == "Update", panel.update_button.text()
+    assert "Copilot 9.1.0 is out." in panel.update_label.text(), panel.update_label.text()
+    assert "Click Update" in panel.view.toPlainText()
+    assert any(label == "Get version 9.1.0…"
+               for label, _h, _i in panel._tool_entries())
+    shot("update_banner")
+
+    # A git checkout keeps opening the release page.
+    feedback.install_kind = lambda *a, **k: "dev"
+    panel.update_button.click()
+    assert opened == [FOUND["url"]] and panel._update_stage == "found", opened
+
+    # A Setup copy: refused while a turn runs.
+    feedback.install_kind = lambda *a, **k: "setup"
+    panel._pending = object()
+    panel.update_button.click()
+    panel._pending = None
+    assert panel._update_stage == "found", panel._update_stage
+    assert "still working" in panel.status_label.text(), panel.status_label.text()
+
+    # A download that fails its check opens the page and says so.
+    def bad_download(info, progress=None, **kw):
+        raise feedback.UpdateError(feedback.BAD_DIGEST)
+    feedback.download_setup = bad_download
+    opened.clear()
+    panel.update_button.click()
+    wait_stage("failed")
+    assert opened == [FOUND["url"]], opened
+    assert panel.update_button.text() == "Open page"
+    assert "did not match" in panel.update_label.text(), panel.update_label.text()
+
+    # One click: download with progress, start the Setup, report it installed.
+    def good_download(info, progress=None, **kw):
+        assert info["sha256"] == FOUND["sha256"]
+        progress(5, 10)
+        progress(10, 10)
+        return OUT / "HoudiniCopilot-Setup-9.1.0.exe"
+    feedback.download_setup = good_download
+    feedback.launch_setup = lambda path, root=None, launcher=None: (
+        launched.append(str(path)) or FakeSetup())
+    panel._update_stage = "found"
+    panel.update_button.click()
+    wait_stage("installing")
+    assert launched == [str(OUT / "HoudiniCopilot-Setup-9.1.0.exe")], launched
+    assert "Version 9.1.0 is installing. Restart Houdini when it is done." \
+        == panel.update_label.text(), panel.update_label.text()
+    assert not panel.update_button.isVisible()
+    wait_stage("installed")
+    assert panel.update_label.text() == \
+        "Version 9.1.0 is installed. Restart Houdini to use it.", panel.update_label.text()
+    shot("update_installed")
+finally:
+    for name, value in fb_real.items():
+        setattr(feedback, name, value)
+    QtGui.QDesktopServices.openUrl = real_open_url
 
 print("panel smoke test passed; screenshots in", OUT)

@@ -15,7 +15,8 @@ from houdini_copilot_mcp.server import mcp, _get_bridge
 
 @mcp.tool()
 async def get_geometry_info(ctx: Context, node_path: str) -> dict:
-    """Get geometry summary for a SOP node.
+    """Get geometry summary for a SOP node. Volumes and VDBs are listed
+    with their name, voxel count and value range (min, max).
 
     Args:
         node_path: Node path.
@@ -217,6 +218,24 @@ async def get_bounding_box(ctx: Context, node_path: str) -> dict:
     bridge = _get_bridge(ctx)
     return await bridge.execute(
         "geometry.get_bounding_box",
+        {
+            "node_path": node_path,
+        },
+    )
+
+
+@mcp.tool()
+async def check_model(ctx: Context, node_path: str) -> dict:
+    """Quality report of a SOP's polygon model: open, non-manifold and hard
+    edges, self-intersections, winding, UVs, size, fracture readiness. `issues`
+    lists what to fix, worst first, with the fixing node. Run after modeling.
+
+    Args:
+        node_path: Node path.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "geometry.check_model",
         {
             "node_path": node_path,
         },
