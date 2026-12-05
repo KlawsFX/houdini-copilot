@@ -12,6 +12,11 @@ exactly the panel's arguments; Houdini is a windowless hython on its own port.
 Needs a signed-in CLI and uses your quota. Results, a report and each task's
 scene and preview images go to out/evals/<run>/; out/evals/history.jsonl keeps every run so a
 task that used to pass and now fails is called out.
+
+A turn that never really ran (an account limit, no result from the CLI, a CLI
+error before any tool call) is marked skipped, not failed: it says nothing
+about the copilot, so it stays out of pass rates and regressions. --repeat N
+runs every task N times, each in a fresh scene, and reports passes out of runs.
 """
 
 from __future__ import annotations
@@ -37,7 +42,7 @@ sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import headless  # noqa: E402
-from houdini_copilot import policy, routing, runner  # noqa: E402
+from houdini_copilot import playbooks, policy, routing, runner  # noqa: E402
 
 EVALS = ROOT / "tests" / "evals"
 OUT = ROOT / "out" / "evals"
@@ -71,7 +76,8 @@ def turn(houdini, mode: str, prompt: str, model: str, notes: str, timeout: float
             cwd=str(runner.WORK_DIR), env=runner.clean_env(dict(os.environ)), timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
-        return {"tools": [], "result": None, "problem": f"timed out after {timeout:.0f}s"}
+        return {"tools": [], "result": None, "problem": f"timed out after {timeout:.0f}s",
+                "timed_out": True}
     parser = runner.StreamParser()
     events = parser.feed(done.stdout) + parser.flush()
     names = {e["id"]: e["name"] for e in events if e["kind"] == "tool_start"}
@@ -89,6 +95,29 @@ def turn(houdini, mode: str, prompt: str, model: str, notes: str, timeout: float
 
 
 EVAL_TMP = (Path(tempfile.gettempdir()) / "copilot_evals").as_posix()
+
+# A short reply like these means the account stopped the turn, not the work:
+# "You've hit your session limit · resets 2:30pm".
+LIMIT_REPLY = re.compile(
+    r"hit your (\w+ )?limit|(session|usage|weekly|rate) limit|limit reached"
+    r"|credit balance is too low|overloaded_error|resets \d", re.I)
+
+
+def infra_problem(out: dict) -> str:
+    """Why this turn says nothing about the copilot's quality, or "" when it
+    really ran. A timeout is a real failure: the model was working."""
+    if out.get("timed_out"):
+        return ""
+    result = out.get("result")
+    reply = (result or {}).get("text") or ""
+    if len(reply) < 300 and LIMIT_REPLY.search(reply):
+        return "account limit: " + " ".join(reply.split())[:120]
+    if not out.get("tools"):
+        if result is None:
+            return "no result from the CLI: " + (out.get("problem") or "")[-120:].strip()
+        if result.get("is_error"):
+            return "the CLI reported an error before any tool call"
+    return ""
 
 
 def load_tasks() -> list[dict]:
@@ -115,6 +144,7 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
         run_python(houdini, source(task["setup"]))
     before = in_houdini(houdini, "snapshot()")
     started = time.time()
+    hinted: list[str] = []
     if self_check:  # the reference solution stands in for the model
         if task["solution"]:
             run_python(houdini, source(task["solution"]))
@@ -125,13 +155,17 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
         prompt = task["prompt"]
         if model == routing.AUTO:    # as the panel does on a first message
             model = routing.pick(mode, prompt).model
+        # The [playbooks] line the panel adds after [hardware] (panel.py).
+        hint, hinted = playbooks.hint_block(mode, prompt)
+        extra = "\n\n".join(part for part in (task.get("hardware", ""), hint) if part)
         if mode == policy.BUILD and not task.get("plan_first"):
             # Build asks before large builds; a golden task has nobody to answer.
             prompt += "\n\nBuild it now. Do not show a plan first or ask anything."
         out = turn(houdini, mode, prompt, model, notes,
-                   1500 if task.get("slow") else 700, task.get("hardware", ""))
+                   1500 if task.get("slow") else 700, extra)
     result = out["result"]
     reply = result["text"] if result else ""
+    infra = "" if self_check else infra_problem(out)
     checks = [["the turn finished", bool(result) and not result["is_error"],
                out.get("problem", "")]]
     used = {name for name, _ in out["tools"]}
@@ -161,13 +195,15 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
         checks.append(["Houdini answered the checks", False, str(exc)[:200]])
     return {
         "id": task["id"], "mode": mode, "model": model,
-        "passed": all(c[1] for c in checks),
+        "passed": all(c[1] for c in checks) and not infra,
+        "infra": infra,
         "checks": checks, "seconds": round(time.time() - started),
         "tool_calls": len(out["tools"]), "tool_errors": sum(1 for _, bad in out["tools"] if bad),
         "turns": result["turns"] if result else 0,
         "cost_usd": round(result["cost_usd"], 4) if result else 0.0,
         "tools": [name for name, _ in out["tools"]],
         "playbooks": out.get("playbooks", []),
+        "hinted": hinted,
         "reply": " ".join(reply.split())[:1500],
     }
 
@@ -189,38 +225,96 @@ def render_previews(folder: Path) -> list[str]:
     return sorted(p.name for p in folder.glob("*.jpg"))
 
 
+def tally(results: list[dict]) -> dict[str, dict]:
+    """Per task, in run order: passes, real runs and skipped runs (the turn
+    never ran, see infra_problem) with why."""
+    out: dict[str, dict] = {}
+    for item in results:
+        row = out.setdefault(item["id"], {"passed": 0, "runs": 0, "skipped": []})
+        if item.get("infra"):
+            row["skipped"].append(item["infra"])
+        else:
+            row["runs"] += 1
+            row["passed"] += bool(item["passed"])
+    return out
+
+
+def history_entry(run: str, model: str, results: list[dict]) -> dict:
+    """One history.jsonl line. `tasks` keeps its old meaning, every real run
+    passed, so older lines and newer ones read the same; a task that was only
+    skipped is null there. `runs` (passes and runs, written only when a task
+    ran more than once) and `skipped` are added beside it."""
+    rows = tally(results)
+    entry = {"run": run, "model": model,
+             "tasks": {t: (r["passed"] == r["runs"] if r["runs"] else None)
+                       for t, r in rows.items()}}
+    if any(r["runs"] > 1 for r in rows.values()):
+        entry["runs"] = {t: [r["passed"], r["runs"]] for t, r in rows.items() if r["runs"]}
+    skipped = {t: r["skipped"][0] for t, r in rows.items() if r["skipped"] and not r["runs"]}
+    if skipped:
+        entry["skipped"] = skipped
+    return entry
+
+
+def previous_results(lines, model: str) -> dict:
+    """Each task's latest real result for this model (True: every run
+    passed). A run where the task was skipped is passed over."""
+    latest: dict[str, bool] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        entry = json.loads(line)
+        if entry.get("model") != model:
+            continue
+        for task, passed in entry.get("tasks", {}).items():
+            if passed is not None:
+                latest[task] = bool(passed)
+    return latest
+
+
 def previous_run(model: str) -> dict:
     history = OUT / "history.jsonl"
     if not history.exists():
         return {}
-    runs = [json.loads(line) for line in history.read_text(encoding="utf-8").splitlines() if line]
-    runs = [r for r in runs if r["model"] == model]
-    return runs[-1]["tasks"] if runs else {}
+    return previous_results(history.read_text(encoding="utf-8").splitlines(), model)
 
 
 def write_report(folder: Path, model: str, results: list[dict], before: dict,
                  images: list[str]) -> str:
-    by_task: dict[str, list[dict]] = {}
-    for item in results:
-        by_task.setdefault(item["id"], []).append(item)
-    passed = sum(all(r["passed"] for r in runs) for runs in by_task.values())
+    rows = tally(results)
+    ran = {t: r for t, r in rows.items() if r["runs"]}
+    passed = sum(r["passed"] == r["runs"] for r in ran.values())
+    skipped = [t for t, r in rows.items() if r["skipped"]]
+    real = [r for r in results if not r.get("infra")]
     lines = [f"# Copilot evals: {model}, {time.strftime('%Y-%m-%d %H:%M')}", "",
-             f"{passed} of {len(by_task)} tasks passed, "
+             f"{passed} of {len(ran)} tasks passed, "
              f"{sum(r['seconds'] for r in results) / 60:.0f} min, "
-             f"${sum(r['cost_usd'] for r in results):.2f} API-equivalent", "",
-             "| Task | Result | Time | Tool calls (errors) | Change |", "|---|---|---|---|---|"]
-    for task_id, runs in by_task.items():
-        good = sum(r["passed"] for r in runs)
-        state = "PASS" if good == len(runs) else "FAIL"
-        if len(runs) > 1:
-            state += f" {good}/{len(runs)}"
+             f"${sum(r['cost_usd'] for r in results):.2f} API-equivalent", ""]
+    if any(r["runs"] > 1 for r in ran.values()):
+        lines[-2] += (f"; {sum(r['passed'] for r in ran.values())} of "
+                      f"{sum(r['runs'] for r in ran.values())} runs passed")
+    if skipped:
+        lines[-2] += (f". {len(skipped)} skipped: the turn never really ran "
+                      f"(not counted, see below)")
+    lines += ["| Task | Result | Time | Tool calls (errors) | Change |", "|---|---|---|---|---|"]
+    for task_id, row in rows.items():
+        runs = [r for r in real if r["id"] == task_id]
+        if not runs:
+            lines.append(f"| {task_id} | SKIPPED | | | |")
+            continue
+        good, total = row["passed"], row["runs"]
+        state = "PASS" if good == total else "FAIL"
+        if total > 1:
+            state += f" {good}/{total}"
+        if row["skipped"]:
+            state += f" (+{len(row['skipped'])} skipped)"
         was = before.get(task_id)
-        change = "" if was is None else ("" if was == (good == len(runs))
+        change = "" if was is None else ("" if was == (good == total)
                                          else ("fixed" if not was else "REGRESSED"))
         lines.append(f"| {task_id} | {state} | {sum(r['seconds'] for r in runs) // len(runs)}s "
                      f"| {sum(r['tool_calls'] for r in runs) // len(runs)} "
                      f"({sum(r['tool_errors'] for r in runs)}) | {change} |")
-    failed = [r for r in results if not r["passed"]]
+    failed = [r for r in real if not r["passed"]]
     if failed:
         lines += ["", "## Failures", ""]
         for item in failed:
@@ -228,15 +322,17 @@ def write_report(folder: Path, model: str, results: list[dict], before: dict,
             lines += [f"- {name}{': ' + detail if detail else ''}"
                       for name, ok, detail in item["checks"] if not ok]
             lines += [f"- reply: {item['reply'][:300]}", ""]
+    infra = [r for r in results if r.get("infra")]
+    if infra:
+        lines += ["", "## Skipped (not counted)", ""]
+        lines += [f"- {item['id']}: {item['infra']}" for item in infra]
     text = "\n".join(lines)
     previews = ["", "## Previews", ""] + [f"![{name}]({name})" for name in images]
     (folder / "report.md").write_text(
         "\n".join(lines + (previews if images else [])), encoding="utf-8")
     (folder / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     with open(OUT / "history.jsonl", "a", encoding="utf-8") as handle:
-        handle.write(json.dumps({
-            "run": folder.name, "model": model,
-            "tasks": {t: all(r["passed"] for r in runs) for t, runs in by_task.items()}}) + "\n")
+        handle.write(json.dumps(history_entry(folder.name, model, results)) + "\n")
     return text
 
 
@@ -248,7 +344,8 @@ def main() -> None:
                              "Auto would pick for each task")
     parser.add_argument("--only", help="comma-separated task ids")
     parser.add_argument("--slow", action="store_true", help="include the simulation tasks")
-    parser.add_argument("--repeat", type=int, default=1, help="run every task this many times")
+    parser.add_argument("--repeat", type=int, default=1, help="run every task this many times, each in a fresh scene; "
+                             "the report gives passes out of runs")
     parser.add_argument("--notes", action="store_true",
                         help="include your assistant notes, as the panel does")
     parser.add_argument("--library", action="store_true",
@@ -259,6 +356,8 @@ def main() -> None:
     parser.add_argument("--self-check", action="store_true",
                         help="no model: run each task's reference solution through its checks")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be 1 or more")
 
     if args.preview:
         images = render_previews(Path(args.preview).resolve())
@@ -309,9 +408,11 @@ def main() -> None:
                     # Kept as it goes: a run that dies keeps what it measured.
                     with open(folder / "results.jsonl", "a", encoding="utf-8") as handle:
                         handle.write(json.dumps(item) + "\n")
-                    print(f"{'PASS' if item['passed'] else 'FAIL'}  {task['id']}{suffix}  "
+                    state = "SKIP" if item["infra"] else ("PASS" if item["passed"] else "FAIL")
+                    print(f"{state}  {task['id']}{suffix}  "
                           f"{item['seconds']}s  {item['tool_calls']} tool calls  "
-                          f"{item['model']}  ${item['cost_usd']:.2f}", flush=True)
+                          f"{item['model']}  ${item['cost_usd']:.2f}"
+                          f"{'  (' + item['infra'] + ')' if item['infra'] else ''}", flush=True)
     except Exception as exc:        # Houdini went away: report what there is
         print(f"the run stopped early: {str(exc)[:200]}", flush=True)
         if not results:
@@ -321,7 +422,8 @@ def main() -> None:
     print(write_report(folder, args.model, results, before, images))
     print(f"\n{len(images)} preview images")
     print(f"\nreport and scenes: {folder}")
-    sys.exit(0 if all(r["passed"] for r in results) else 1)
+    real = [r for r in results if not r["infra"]]
+    sys.exit(0 if real and all(r["passed"] for r in real) else 1)
 
 
 if __name__ == "__main__":

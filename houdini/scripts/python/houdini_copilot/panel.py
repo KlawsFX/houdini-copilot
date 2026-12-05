@@ -27,7 +27,7 @@ from . import (
     animate, assetlibs, attach, batchqueue_dialog, bridge, checkpoint, context, errorwatch,
     feedback,
     feedback_dialog, guard, hardware, health, history, icons, learnpaths,
-    learnpaths_dialog, license, markdown, mytools, policy, profile,
+    learnpaths_dialog, license, markdown, mytools, playbooks, policy, profile,
     projectnotes, providers, recipes_dialog, routing, runner, scanshare,
     settings_dialog, sharing,
     spend, teach, voice)
@@ -1967,6 +1967,14 @@ class CopilotPanel(QtWidgets.QWidget):
             parts.append(limits)
         if self.chat_mode == policy.BUILD:
             parts.append(hardware.summary())   # this computer's safe limits
+            # The playbooks this request clearly needs, each named once per
+            # conversation: the user item remembers what it was given.
+            hinted = {topic for item in self.items[:-1] if self.session_live
+                      for topic in item.get("playbooks", ())}
+            hint, topics = playbooks.hint_block(self.chat_mode, text, hinted)
+            if hint:
+                parts.append(hint)
+                self.items[-1]["playbooks"] = topics
         if self.chat_mode == policy.TEACH and not self.session_live:
             learner = profile.summary()
             if learner:

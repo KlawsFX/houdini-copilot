@@ -64,7 +64,7 @@ Dense or ornate: a closed low-resolution proxy with the same silhouette. Render 
 ## Check the result
 
 1. `check_model(node_path)` on the output null: `fracture_ready` true, `fracture_blockers` empty. Fix every blocker; it caught 208 duplicated bricks.
-2. Fracture a copy. `check_model` on it: `open_edges` 0, `closed` true.
+2. Fracture a copy. `check_model` on it: `open_edges` 0, `closed` true. The test fracture is a side branch, never the display or render output: delete it afterwards and deliver the unfractured model, above all when the user said not to fracture it.
 3. `measure` Measure (`measure`) Volume, Accumulate (`integrationdomain`) Throughout, on model and pieces: equal. The test wall: 265 pieces, all closed, volume ratio 1.000, `name`, `uv`, `material` kept.
 4. Then it is fracture ready.
 

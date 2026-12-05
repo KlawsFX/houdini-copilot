@@ -589,6 +589,9 @@ def capture_screenshot(
     if out_dir and not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
 
+    if not hou.isUIAvailable():
+        return _capture_headless(output_path, look)
+
     if pane_name is not None:
         pane_tab = _find_pane_by_name(pane_name)
     else:
@@ -628,6 +631,28 @@ def capture_screenshot(
         "file_exists": os.path.isfile(actual_path),
         "image_base64": image_base64,
         "mime_type": mime_type,
+    }
+    if look:
+        result["look"] = applied
+    return result
+
+
+def _capture_headless(output_path: str, look: bool) -> dict:
+    """No window, so no viewer to flipbook (hython, the evals): render what
+    is displayed in a child hython instead (see headless_capture)."""
+    from houdini_copilot_bridge import headless_capture
+    applied = headless_capture.capture(output_path, look)
+    image_base64, mime_type = _downscale_and_encode(output_path)
+    result = {
+        "success": True,
+        "pane_name": None,
+        "output_path": output_path,
+        "file_exists": os.path.isfile(output_path),
+        "image_base64": image_base64,
+        "mime_type": mime_type,
+        "note": ("Houdini has no window here, so this is an OpenGL render of "
+                 "everything displayed, framed from a three-quarter view with "
+                 "a default light, not the viewport."),
     }
     if look:
         result["look"] = applied

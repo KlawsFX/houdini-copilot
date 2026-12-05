@@ -680,6 +680,7 @@ result and what to avoid. Topics:
 {index}
 - Read the playbook for an area before you build, fix or teach anything of \
 substance in it, once per conversation. Skip it for small, obvious requests.
+- A [playbooks] line names the ones this request needs: read each first.
 - A playbook names node types and parameters for this Houdini version. \
 Still look at a node with get_node_card before you use it for the first time.
 - For an area without a playbook, use search_help and get_help_page.
