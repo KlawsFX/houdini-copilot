@@ -15,9 +15,10 @@ unsaved state and its node graph are never touched, and nothing is saved.
 
 The picture shows the scene as it was set up, as far as OpenGL can:
 
-- Geometry: every displayed object in /obj, its display SOP in world space.
-  When /obj shows nothing, the display node of /stage (flattened to a USD
-  file, which the child turns into polygons).
+- Geometry: the display node of /stage when its stage holds geometry
+  (flattened to a USD file, which the child turns into polygons), because
+  that is what a render sees. Otherwise every displayed geometry object in
+  /obj, its display SOP in world space.
 - Camera: the one named with set_viewport_camera, else the scene's only
   camera (for a stage: the render settings' camera first). With none, or with
   several and none named, a three-quarter view that fits everything.
@@ -25,7 +26,11 @@ The picture shows the scene as it was set up, as far as OpenGL can:
   and fill. Stage lights are rebuilt as object lights, because the OpenGL ROP
   draws a stage with its headlight whatever lights it holds.
 - Materials: the nodes of /mat and /shop are copied, so paths into them
-  still resolve. A stage material shows as its base colour only.
+  still resolve; a material kept elsewhere is copied on its own. A stage
+  material shows as its base colour only.
+
+It is still OpenGL: no bounced light, no reflections of other objects, hard
+shadows. The reply says so, and its numbers leave the backdrop out.
 
 Karma is not used: without a window it needs a licence of its own, and it
 ends the process when it finds none. Each capture takes about 6-8 seconds.
@@ -47,6 +52,9 @@ TIMEOUT = 90                    # seconds; tool calls give up at about 120
 KEY, FILL = 1.0, 0.4            # the default lights' intensities
 BACKGROUND = (90, 94, 100)      # empty pixels: dark objects stay visible on it
 LIGHT_TYPES = ("hlight", "envlight", "light")
+# Objects whose geometry is a control shape, not scenery.
+HELPERS = ("cam", "null", "bone", "rivet", "blend", "sticky", "pathcv", "path", "handle",
+           "fetch", "switcher", "microphone", "sound", "stereocamrig", "ambient")
 MATERIAL_NETWORKS = ("/mat", "/shop")
 
 # The camera set_viewport_camera named while there was no window: a node
@@ -60,9 +68,47 @@ def choose_camera(path: str) -> dict:
     """set_viewport_camera without a window: remember the camera for the
     captures that follow."""
     global chosen_camera
+    if not _is_camera(path):
+        raise ValueError(
+            f"No camera at {path}. Give a camera object's path (/obj/cam1), a camera "
+            "LOP's path, or the path of a camera prim on the displayed stage.")
     chosen_camera = path
     return {"success": True, "camera_path": path, "pane_name": None, "viewport_name": None,
             "note": "Houdini has no window here: the next captures look through this camera."}
+
+
+def _display_stage():
+    """The stage at /stage's display node, or None."""
+    import hou
+    stage_net = hou.node("/stage")
+    node = stage_net.displayNode() if stage_net is not None else None
+    try:
+        return node.stage() if node is not None else None
+    except Exception:
+        return None                 # the display node has an error
+
+
+def _stage_camera(path: str) -> str:
+    """The camera prim `path` names on the displayed stage, or ""."""
+    import hou
+    from pxr import UsdGeom
+    stage = _display_stage()
+    lop = hou.node(path) if path else None
+    if lop is not None and lop.parm("primpath") is not None:
+        path = lop.evalParm("primpath")         # a camera LOP names its prim
+    try:
+        prim = stage.GetPrimAtPath(path) if stage is not None and path else None
+    except Exception:
+        return ""                   # not a prim path at all
+    return path if prim and prim.IsA(UsdGeom.Camera) else ""
+
+
+def _is_camera(path: str) -> bool:
+    import hou
+    node = hou.node(path)
+    if isinstance(node, hou.ObjNode):
+        return _kind(node) == "cam"
+    return bool(_stage_camera(path))
 
 
 def _hython() -> str:
@@ -91,7 +137,7 @@ def _write_sop(path: str, work: str) -> list[dict] | None:
     carried: dict = {}
     for node in _objects():
         try:
-            if not node.isObjectDisplayed() or _kind(node) in LIGHT_TYPES + ("cam",):
+            if not node.isObjectDisplayed() or _kind(node) in LIGHT_TYPES + HELPERS:
                 continue
             sop = node.displayNode()
             geo = sop.geometry() if sop is not None else None
@@ -147,7 +193,7 @@ def _carry(material, carried: dict, work: str) -> str:
         try:
             material.parent().saveItemsToFile([material], os.path.join(work, name + ".cpio"))
             carried[path] = {"file": name + ".cpio", "name": name,
-                             "files": _asset_files(material)}
+                             "parms": _baked(material, True) + _asset_files(material)}
         except Exception:
             carried[path] = None    # drawn without its material
     saved = carried[path]
@@ -174,11 +220,45 @@ def _asset_files(material) -> list[dict]:
     return fixes
 
 
+def _baked(root, inside: bool) -> list[dict]:
+    """The parameters driven by an expression or by keys, with the value they
+    have now: what they read from (a control null, another node's channel) is
+    not in the child, where they would evaluate to nothing."""
+    nodes = (root,)
+    if inside:
+        nodes += tuple(root.allSubChildren(recurse_in_locked_nodes=False))
+    baked = []
+    for node in nodes:
+        for parm in node.parms():
+            try:
+                value = parm.eval() if parm.keyframes() else None
+            except Exception:
+                continue
+            if isinstance(value, (int, float, str)):
+                baked.append({"node": root.relativePathTo(node), "parm": parm.name(),
+                              "value": value})
+    return baked
+
+
+def _set_parms(root, parms) -> None:
+    """In the child: put the saved values on a loaded node."""
+    for fix in parms:
+        try:
+            parm = root.node(fix["node"]).parm(fix["parm"])
+            parm.deleteAllKeyframes()
+            parm.set(fix["value"])
+        except Exception:
+            continue                # locked, or gone: the picture is still worth having
+
+
 def _camera_job(node) -> dict:
     return {"path": node.path(), "xform": node.worldTransform().asTuple(),
             "focal": node.evalParm("focal"), "aperture": node.evalParm("aperture"),
             "res": [node.evalParm("resx"), node.evalParm("resy")],
-            "near": node.evalParm("near"), "far": node.evalParm("far")}
+            "near": node.evalParm("near"), "far": node.evalParm("far"),
+            "window": {name: node.evalParm(name) for name in
+                       ("projection", "orthowidth", "winx", "winy", "winsizex", "winsizey")
+                       if node.parm(name) is not None}}
 
 
 def _obj_camera() -> dict | None:
@@ -203,7 +283,8 @@ def _write_lights(work: str) -> list[dict]:
                 continue
             name = f"light{len(lights)}.cpio"
             node.parent().saveItemsToFile([node], os.path.join(work, name))
-            lights.append({"file": name, "xform": node.worldTransform().asTuple()})
+            lights.append({"file": name, "xform": node.worldTransform().asTuple(),
+                           "parms": _baked(node, False)})
         except Exception:
             continue
     return lights
@@ -226,21 +307,14 @@ def _write_materials(work: str) -> list[dict]:
 
 def _write_lop(path: str) -> dict | None:
     """The stage at /stage's display node, flattened, and its camera. None
-    when there is no stage with anything in it."""
-    import hou
+    when there is no stage with geometry in it."""
     from pxr import UsdGeom, UsdRender
-    stage_net = hou.node("/stage")
-    node = stage_net.displayNode() if stage_net is not None else None
-    stage = node.stage() if node is not None else None
-    if stage is None or not any(True for _ in stage.Traverse()):
+    stage = _display_stage()
+    if stage is None or not any(prim.IsA(UsdGeom.Boundable) for prim in stage.Traverse()):
         return None
     stage.Export(path)
     cameras = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdGeom.Camera)]
-    named = chosen_camera
-    lop = hou.node(named) if named else None
-    if lop is not None and lop.parm("primpath") is not None:
-        named = lop.evalParm("primpath")        # a camera LOP names its prim
-    camera = named if named in cameras else ""
+    camera = _stage_camera(chosen_camera)
     if not camera:
         for prim in stage.Traverse():           # what the render would use
             if prim.IsA(UsdRender.Settings):
@@ -253,10 +327,22 @@ def _write_lop(path: str) -> dict | None:
     return {"camera": camera}
 
 
-def capture(output_path: str, look: bool = False) -> list[str]:
+def _obj_shows_geometry() -> bool:
+    for node in _objects():
+        try:
+            if (node.isObjectDisplayed() and _kind(node) not in LIGHT_TYPES + HELPERS
+                    and node.displayNode() is not None):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def capture(output_path: str, look: bool = False) -> tuple[list[str], dict | None]:
     """Render what is displayed to `output_path` in a child hython. Returns
-    what the picture shows (camera, lights, extras); raises RuntimeError when
-    nothing is displayed or the render fails."""
+    what the picture shows (network, camera, lights, extras) and its measured
+    numbers (see image_stats); raises RuntimeError when nothing is displayed
+    or the render fails."""
     import hou
     folder = os.path.dirname(output_path) or tempfile.gettempdir()
     os.makedirs(folder, exist_ok=True)
@@ -264,19 +350,25 @@ def capture(output_path: str, look: bool = False) -> list[str]:
     try:
         job = {"image": output_path, "frame": hou.frame(), "look": bool(look),
                "hip": hou.text.expandString("$HIP"), "job": hou.text.expandString("$JOB")}
-        scene = os.path.join(work, "scene.bgeo.sc")
-        nested = _write_sop(scene, work)
-        if nested is not None:
+        # A stage with geometry is what a render sees, so it is drawn even
+        # when /obj shows geometry too (often the same, imported into it).
+        scene = os.path.join(work, "scene.usd")
+        stage = _write_lop(scene)
+        if stage is not None:
+            job.update(kind="lop", scene=scene, camera=stage["camera"])
+            shows = ["the USD stage at /stage's display node"
+                     + (" (the objects in /obj are not drawn on their own: only what "
+                        "the stage imports is in the picture)" if _obj_shows_geometry() else "")]
+        else:
+            scene = os.path.join(work, "scene.bgeo.sc")
+            nested = _write_sop(scene, work)
+            if nested is None:
+                raise RuntimeError(
+                    "Nothing is displayed: no display node in /stage and no "
+                    "object in /obj shows any geometry.")
             job.update(kind="sop", scene=scene, camera=_obj_camera(), nested=nested,
                        lights=_write_lights(work), materials=_write_materials(work))
-        else:
-            scene = os.path.join(work, "scene.usd")
-            stage = _write_lop(scene)
-            if stage is None:
-                raise RuntimeError(
-                    "Nothing is displayed: no object in /obj and no display "
-                    "node in /stage shows any geometry.")
-            job.update(kind="lop", scene=scene, camera=stage["camera"])
+            shows = ["the geometry objects displayed in /obj"]
         job_file = os.path.join(work, "job.json")
         with open(job_file, "w", encoding="utf-8") as handle:
             json.dump(job, handle)
@@ -294,13 +386,55 @@ def capture(output_path: str, look: bool = False) -> list[str]:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"The headless capture took over {TIMEOUT}s.") from None
-        applied = [line[8:] for line in done.stdout.splitlines() if line.startswith("applied ")]
+        lines = done.stdout.splitlines()
         if done.returncode != 0 or not os.path.isfile(output_path):
             tail = (done.stdout + done.stderr).strip()[-400:]
             raise RuntimeError(f"The headless capture failed: {tail}")
-        return applied
+        stats = None
+        for line in lines:
+            if line.startswith("stats "):
+                try:
+                    stats = json.loads(line[6:])
+                except ValueError:
+                    pass
+        return shows + [line[8:] for line in lines if line.startswith("applied ")], stats
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def image_stats(file_path: str) -> dict | None:
+    """Measured numbers for a capture, so exposure is read and not guessed:
+    luminance percentiles and the clipped shares on a 0 to 1 display scale,
+    and the mean colour. For a picture with transparency they cover only the
+    pixels the scene covers, and `covered` is their share of the frame. None
+    when the image cannot be read or nothing is in it."""
+    try:
+        import numpy
+        from PIL import Image
+        with Image.open(file_path) as img:
+            img.thumbnail((480, 480))
+            has_alpha = "A" in img.getbands()
+            pixels = numpy.asarray(img.convert("RGBA"), dtype=numpy.float32) / 255.0
+    except Exception:
+        return None
+    colour = pixels[..., :3].reshape(-1, 3)
+    stats = {}
+    if has_alpha:
+        solid = pixels[..., 3].reshape(-1) > 0.5
+        stats["covered"] = round(float(solid.mean()), 3)
+        colour = colour[solid]
+    if not len(colour):
+        return stats or None
+    luminance = colour @ numpy.array([0.2126, 0.7152, 0.0722], dtype=numpy.float32)
+    low, median, high = (float(v) for v in numpy.percentile(luminance, (5, 50, 95)))
+    stats.update({
+        "luminance_p5_p50_p95": [round(low, 3), round(median, 3), round(high, 3)],
+        "clipped_black": round(float((luminance <= 0.008).mean()), 3),
+        # Any channel at the top: a surface blown to pure red is clipped too.
+        "clipped_white": round(float((colour.max(axis=1) >= 0.992).mean()), 3),
+        "mean_rgb": [round(float(v), 3) for v in colour.mean(axis=0)],
+    })
+    return stats
 
 
 # ---- In the child hython ---------------------------------------------------
@@ -337,7 +471,7 @@ def _resolution(aspect: float) -> tuple[int, int]:
     return max(2, int(round(WIDTH * aspect / 2)) * 2), WIDTH
 
 
-def _usd_to_scene(job: dict, work: str) -> None:
+def _usd_to_scene(job: dict, work: str, applied: list) -> None:
     """Turn the captured stage into what the object render understands:
     polygons with a colour, its lights as object lights, its camera."""
     import hou
@@ -355,18 +489,37 @@ def _usd_to_scene(job: dict, work: str) -> None:
     polygons = loader.createNode("unpackusd")
     polygons.setInput(0, packed)
     polygons.parm("output").set("polygons")
-    geo = polygons.geometry().freeze()
+    last = polygons
+    for owner in ("point", "vertex"):           # a display colour, per face
+        found = (polygons.geometry().findPointAttrib("Cd") if owner == "point"
+                 else polygons.geometry().findVertexAttrib("Cd"))
+        if found is not None:
+            promote = loader.createNode("attribpromote")
+            promote.setInput(0, last)
+            promote.setParms({"inname": "Cd", "inclass": owner, "outclass": "primitive"})
+            last = promote
+    geo = last.geometry().freeze()
     drawable = {"Poly", "Sphere", "Tube", "Circle", "Mesh", "Volume", "VDB", "NURBCurve",
                 "BezierCurve", "NURBMesh", "PolySoup"}
-    doomed = [prim for prim in geo.prims() if prim.intrinsicValue("typename") not in drawable]
+    has_path = geo.findPrimAttrib("path") is not None
+    paths = geo.primStringAttribValues("path") if has_path else ()
+    hidden = {path for path in set(paths) if _not_rendered(stage, path, time)}
+    doomed = [prim for index, prim in enumerate(geo.prims())
+              if prim.intrinsicValue("typename") not in drawable
+              or (has_path and paths[index] in hidden)]
     if doomed:                      # camera and light shapes are not scenery
         geo.deletePrims(doomed)
-    _colour_from_materials(stage, geo)
+    if not geo.intrinsicValue("primitivecount"):
+        raise RuntimeError("The stage holds no visible geometry that can be drawn.")
+    read, used = _colour_from_materials(stage, geo)
+    if used:
+        applied.append("stage materials as their base colour only, no texture or "
+                       f"roughness ({read} of {used} gave a colour, the rest are grey)")
     scene = os.path.join(work, "stage.bgeo.sc")
     geo.saveToFile(scene)
     loader.destroy()
 
-    lights = []
+    lights, lost = [], []
     for prim in stage.Traverse():
         if not prim.HasAPI(UsdLux.LightAPI):
             continue
@@ -377,6 +530,11 @@ def _usd_to_scene(job: dict, work: str) -> None:
             matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(time)
             light.setWorldTransform(hou.Matrix4([list(row) for row in matrix]))
             lights.append(light.path())
+        else:
+            lost.append(str(prim.GetTypeName()) or "mesh light")
+    if lost:
+        applied.append(f"NOT in the picture: {len(lost)} light(s) of a kind OpenGL cannot "
+                       f"draw ({', '.join(sorted(set(lost)))})")
     camera = None
     if job["camera"]:
         prim = stage.GetPrimAtPath(job["camera"])
@@ -391,37 +549,75 @@ def _usd_to_scene(job: dict, work: str) -> None:
     job.update(scene=scene, camera=camera, stage_lights=lights)
 
 
-def _colour_from_materials(stage, geo) -> None:
+def _usd_prim(stage, path: str):
+    try:
+        return stage.GetPrimAtPath(path) or None
+    except Exception:
+        return None                 # an instance's path is no prim path
+
+
+def _not_rendered(stage, path: str, time) -> bool:
+    """Hidden, or a proxy or guide: a render leaves it out."""
+    from pxr import UsdGeom
+    prim = _usd_prim(stage, path)
+    if prim is None:
+        return False
+    shown = UsdGeom.Imageable(prim)
+    return (shown.ComputeVisibility(time) == UsdGeom.Tokens.invisible
+            or shown.ComputePurpose() in (UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide))
+
+
+def _base_colour(material):
+    """The plain base colour of a USD material, or None (texture-driven, or a
+    shader this does not know)."""
+    for context in ("mtlx", "kma", ""):
+        shader = material.ComputeSurfaceSource(context)[0]
+        for name in ("base_color", "diffuseColor", "basecolor", "diffuse_color"):
+            socket = shader.GetInput(name) if shader else None
+            value = socket.Get() if socket else None
+            try:
+                if value is not None and len(value) == 3:
+                    return tuple(float(v) for v in value)
+            except TypeError:
+                continue            # a number or a file, not a colour
+    return None
+
+
+def _colour_from_materials(stage, geo) -> tuple[int, int]:
     """A stage material cannot be drawn here: give each primitive the base
-    colour of the material bound to it, unless the stage gave it a colour."""
+    colour of the material bound to it. One with no material keeps the
+    stage's display colour. Returns how many of the materials in use gave a
+    colour, and how many are in use."""
     import hou
     from pxr import UsdShade
-    if geo.findPrimAttrib("path") is None or not geo.intrinsicValue("primitivecount"):
-        return
-    if geo.findPrimAttrib("Cd") or geo.findPointAttrib("Cd") or geo.findVertexAttrib("Cd"):
-        return                              # the stage's own display colour
-    colours: dict[str, tuple] = {}
-
-    def base_colour(path: str) -> tuple:
-        if path not in colours:
-            colours[path] = (0.8, 0.8, 0.8)
-            prim = stage.GetPrimAtPath(path)
-            material = (UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
-                        if prim else None)
-            shaders = ([material.ComputeSurfaceSource(context)[0]
-                        for context in ("mtlx", "kma", "")] if material else [])
-            for shader in shaders:
-                for name in ("base_color", "diffuseColor", "basecolor", "diffuse_color"):
-                    socket = shader.GetInput(name) if shader else None
-                    value = socket.Get() if socket else None
-                    if value is not None and len(value) == 3:
-                        colours[path] = tuple(float(v) for v in value)
-                        return colours[path]
-        return colours[path]
-
+    if geo.findPrimAttrib("path") is None:
+        return 0, 0
     paths = geo.primStringAttribValues("path")
-    geo.addAttrib(hou.attribType.Prim, "Cd", (0.8, 0.8, 0.8))
-    geo.setPrimFloatAttribValues("Cd", [v for path in paths for v in base_colour(path)])
+    materials: dict[str, tuple | None] = {}
+    by_prim: dict[str, tuple | None] = {}
+    for path in set(paths):
+        prim = _usd_prim(stage, path)
+        material = (UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
+                    if prim is not None else None)
+        if not material:
+            by_prim[path] = None
+            continue
+        key = str(material.GetPath())
+        if key not in materials:
+            materials[key] = _base_colour(material)
+        by_prim[path] = materials[key]
+    grey = (0.8, 0.8, 0.8)
+    own = geo.findPrimAttrib("Cd")
+    old = geo.primFloatAttribValues("Cd") if own is not None and own.size() == 3 else None
+    if old is None:
+        if own is not None:
+            own.destroy()
+        geo.addAttrib(hou.attribType.Prim, "Cd", grey)
+    values = []
+    for index, path in enumerate(paths):
+        values.extend(by_prim[path] or (old[index * 3:index * 3 + 3] if old else grey))
+    geo.setPrimFloatAttribValues("Cd", values)
+    return sum(1 for colour in materials.values() if colour), len(materials)
 
 
 def _object_light(obj, prim, time):
@@ -434,6 +630,7 @@ def _object_light(obj, prim, time):
         got = attr.Get(time) if attr else None
         return default if got is None else got
 
+    power = 1.0
     if prim.IsA(UsdLux.DomeLight):
         light = obj.createNode("envlight", prim.GetName())
         texture = UsdLux.DomeLight(prim).GetTextureFileAttr().Get(time)
@@ -462,10 +659,27 @@ def _object_light(obj, prim, time):
         elif shape == "tube":
             tube = UsdLux.CylinderLight(prim)
             size = (value(tube.GetLengthAttr(), 1.0), 2 * value(tube.GetRadiusAttr(), 0.5))
+        # USD lights are not normalised unless they say so; object lights are.
+        normalised = bool(value(api.GetNormalizeAttr(), False))
+        shaping = UsdLux.ShapingAPI(prim)
+        cone = value(shaping.GetShapingConeAngleAttr(), 90.0)
+        if shape != "distant" and cone < 90.0:
+            # A spot. OpenGL draws a cone on a point light only, so the light
+            # loses its size here (soft shadow edges) and keeps its power.
+            if size and not normalised:
+                area = {"grid": size[0] * size[1], "disk": math.pi * size[0] ** 2 / 4,
+                        "sphere": math.pi * size[0] ** 2, "tube": math.pi * size[0] * size[1]}
+                power = area[shape]
+            shape, size, normalised = "point", None, True
+            soft = value(shaping.GetShapingConeSoftnessAttr(), 0.0)
+            light.parm("coneenable").set(1)
+            light.parm("coneangle").set(2 * cone)       # USD gives the half angle
+            light.parm("conedelta").set(max(2 * cone * soft, 0.5))
         light.parm("light_type").set(shape)
         if size:
             light.parmTuple("areasize").set(size)
-    light.parm("light_intensity").set(value(api.GetIntensityAttr(), 1.0))
+        light.parm("normalizearea").set(int(normalised))
+    light.parm("light_intensity").set(value(api.GetIntensityAttr(), 1.0) * power)
     light.parm("light_exposure").set(value(api.GetExposureAttr(), 0.0))
     light.parmTuple("light_color").set(tuple(value(api.GetColorAttr(), (1.0, 1.0, 1.0))))
     return light
@@ -487,9 +701,8 @@ def _build_scene(job: dict, rop, applied: list) -> None:
             mat.loadItemsFromFile(os.path.join(work, saved["file"]))
             material = next(item for item in mat.children() if item not in before)
             material.setName(saved["name"])
-            for fix in saved.get("files", ()):
-                material.node(fix["node"]).parm(fix["parm"]).set(fix["value"])
-        except (hou.Error, StopIteration, AttributeError):
+            _set_parms(material, saved.get("parms", ()))
+        except (hou.Error, StopIteration):
             pass
     geo = obj.createNode("geo", "captured")
     geo.createNode("file").parm("file").set(job["scene"])
@@ -502,6 +715,7 @@ def _build_scene(job: dict, rop, applied: list) -> None:
             obj.loadItemsFromFile(os.path.join(work, saved["file"]))
             node = next(item for item in obj.children() if item not in before)
             node.setInput(0, None)
+            _set_parms(node, saved.get("parms", ()))
             node.setWorldTransform(hou.Matrix4(saved["xform"]))
             lights.append(node.path())
         except (hou.Error, StopIteration):
@@ -515,6 +729,8 @@ def _build_scene(job: dict, rop, applied: list) -> None:
         camera.parm("aperture").set(shot["aperture"])
         camera.parm("near").set(shot["near"])
         camera.parm("far").set(shot["far"])
+        for name, value in (shot.get("window") or {}).items():
+            camera.parm(name).set(value)
         size = _resolution(shot["res"][0] / max(shot["res"][1], 1e-6))
         applied.append(f"camera {shot['path']}")
     else:
@@ -575,23 +791,24 @@ def _child(job_file: str) -> None:
     hou.setFrame(job["frame"])
     applied: list = []
     if job["kind"] == "lop":
-        _usd_to_scene(job, work)
-        applied.append("stage materials as their base colour only")
+        _usd_to_scene(job, work, applied)
     rop = hou.node("/out").createNode("opengl", "capture")
     rop.parm("tres").set(1)
     rop.parm("aamode").set("aa4")
     rop.parm("picture").set(rendered.replace("\\", "/"))
     rop.parm("hqlighting").set(1)       # high-quality lighting with shadows,
     rop.parm("shadows").set(1)          # the ROP's defaults, set on purpose
-    if job["look"]:
-        rop.parm("ambocclusion").set(1)
-        applied.append("ambient occlusion")
+    rop.parm("ambocclusion").set(1)     # contact shadows, at no visible cost
+    applied.append("ambient occlusion")
     _build_scene(job, rop, applied)
     rop.render(frame_range=(job["frame"], job["frame"]))
+    stats = image_stats(rendered)      # before the backdrop goes in
     if rendered != image:
         _flatten(rendered, image)
     for label in applied:
         print("applied " + label)
+    if stats:
+        print("stats " + json.dumps(stats))
 
 
 if __name__ == "__main__":

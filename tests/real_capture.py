@@ -3,7 +3,8 @@ row work, show the scene, and leave it exactly as it was. Not part of
 `unittest discover` (it uses a Houdini licence; each capture starts a short
 child hython).
 
-    .venv/Scripts/python.exe tests/real_capture.py -v\n"""
+    .venv/Scripts/python.exe tests/real_capture.py -v
+"""
 
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ STATE = """
 def _state():
     nodes = sorted(n.path() for n in hou.node('/').allSubChildren(recurse_in_locked_nodes=False))
     return [hou.hipFile.name(), hou.hipFile.hasUnsavedChanges(), nodes,
-            hash(hou.node('/obj').asCode(recurse=True)), hash(hou.node('/stage').asCode(recurse=True))]\n"""
+            hash(hou.node('/obj').asCode(recurse=True)), hash(hou.node('/stage').asCode(recurse=True))]
+"""
 
 # How varied the picture is: a flat colour has one value per channel.
 PIXELS = """
@@ -33,7 +35,114 @@ from PIL import Image, ImageStat
 with Image.open({path!r}) as _im:
     _im = _im.convert('RGB')
     _stat = ImageStat.Stat(_im)
-    _pixels = [_im.size, [round(v, 1) for v in _stat.stddev], len(set(_im.getdata()))]\n"""
+    _pixels = [_im.size, [round(v, 1) for v in _stat.stddev], len(set(_im.getdata()))]
+"""
+
+# A stage as a render sees it: bound materials, a cube with only a display
+# colour, a spot light, a camera, and two cubes a render leaves out.
+STAGE = """#usda 1.0
+(
+    upAxis = "Y"
+)
+
+def Xform "world"
+{
+    def Sphere "ball" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 1
+        rel material:binding = </mats/red>
+    }
+
+    def Mesh "ground" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        point3f[] points = [(-8, -1, -8), (8, -1, -8), (8, -1, 8), (-8, -1, 8)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 3, 2, 1]
+        rel material:binding = </mats/green>
+    }
+
+    def Cube "tinted"
+    {
+        double size = 1
+        color3f[] primvars:displayColor = [(0.1, 0.2, 1)]
+        double3 xformOp:translate = (2.5, -0.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # left out
+    def Cube "hidden"
+    {
+        double size = 3
+        token visibility = "invisible"
+        double3 xformOp:translate = (-3, 0.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cube "stand_in"
+    {
+        double size = 3
+        uniform token purpose = "proxy"
+        double3 xformOp:translate = (0, 0.5, -4)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    # rendered again
+}
+
+def Scope "mats"
+{
+    def Material "red"
+    {
+        token outputs:surface.connect = </mats/red/surface.outputs:surface>
+
+        def Shader "surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.9, 0.05, 0.05)
+            token outputs:surface
+        }
+    }
+
+    def Material "green"
+    {
+        token outputs:surface.connect = </mats/green/surface.outputs:surface>
+
+        def Shader "surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.05, 0.6, 0.05)
+            token outputs:surface
+        }
+    }
+}
+
+def SphereLight "spot" (
+    prepend apiSchemas = ["ShapingAPI"]
+)
+{
+    float inputs:intensity = 200
+    bool inputs:normalize = 1
+    float inputs:radius = 0.1
+    float inputs:shaping:cone:angle = 20
+    float inputs:shaping:cone:softness = 0.2
+    double3 xformOp:translate = (0, 6, 0)
+    float3 xformOp:rotateXYZ = (-90, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+}
+
+def Camera "cam"
+{
+    float focalLength = 30
+    float horizontalAperture = 20.955
+    float verticalAperture = 11.787
+    double3 xformOp:translate = (0, 3, 12)
+    float3 xformOp:rotateXYZ = (-12, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+}
+"""
 
 
 def setUpModule():
@@ -116,39 +225,53 @@ class HeadlessCapture(unittest.TestCase):
             "with guard.trusted():\n    hou.hipFile.clear(suppress_save_prompt=True)\n" + code)
 
     def test_the_scene_s_camera_lights_and_materials_are_in_the_picture(self):
+        # Everything sits 20 m from the origin and the camera hangs under a
+        # turned null: a camera placed by its own parameters alone would look
+        # at nothing.
         self.clear(
             "obj = hou.node('/obj')\n"
             "green = hou.node('/mat').createNode('principledshader::2.0', 'green')\n"
             "green.parmTuple('basecolor').set((0.03, 0.6, 0.03))\n"
             # The pig head brings its own materials, kept inside the asset.
             "pig = obj.createNode('geo', 'pig'); pig.createNode('testgeometry_pighead')\n"
-            "pig.parm('ty').set(1)\n"
-            "ground = obj.createNode('geo', 'ground')\n"
+            "pig.parmTuple('t').set((20, 1, 0))\n"
+            "ground = obj.createNode('geo', 'ground'); ground.parm('tx').set(20)\n"
             "ground.createNode('grid').parmTuple('size').set((12, 12))\n"
             "ground.parm('shop_materialpath').set(green.path())\n"
-            "rig = obj.createNode('null', 'rig'); rig.parm('ry').set(35)\n"
+            "rig = obj.createNode('null', 'rig'); rig.parm('tx').set(20); rig.parm('ry').set(35)\n"
             "cam = obj.createNode('cam', 'shotcam'); cam.setInput(0, rig)\n"
             "cam.parmTuple('t').set((0, 1.2, 4)); cam.parmTuple('res').set((1000, 1000))\n"
             "sun = obj.createNode('hlight', 'sun'); sun.parm('light_type').set('distant')\n"
-            "sun.parmTuple('r').set((-40, -50, 0)); sun.parm('light_intensity').set(1.5)\n" + STATE)
+            "sun.parmTuple('r').set((-40, -50, 0))\n"
+            # Driven by another node, which the render never sees.
+            "sun.parm('light_intensity').setExpression(\"ch('/obj/rig/ry') / 35 * 1.5\")\n" + STATE)
         before = houdini.value(STATE, "_state()")
         with tempfile.TemporaryDirectory() as folder:
             shot = self.capture((Path(folder) / "shot.png").as_posix(), False, [960, 960])
+            self.assertIn("geometry objects displayed in /obj", shot["note"])
             self.assertIn("camera /obj/shotcam", shot["note"])
             self.assertIn("the scene's own lights (1)", shot["note"])
             self.assertNotIn("default key", shot["note"])
-            for key in ("luminance_p5_p50_p95", "clipped_black", "clipped_white"):
-                self.assertIn(key, shot["stats"])
+            self.assertIn("no bounced light", shot["note"])
+            stats = shot["stats"]
+            # The camera is where the null puts it: the ground fills the frame's lower part.
+            self.assertGreater(stats["covered"], 0.3, stats)
+            # The light's driven intensity arrived: lit, not black.
+            self.assertGreater(stats["luminance_p5_p50_p95"][2], 0.2, stats)
             # The material set on the ground object, from /mat.
-            red, green, blue = shot["stats"]["mean_rgb"]
-            self.assertGreater(green, blue * 1.15, shot["stats"])
+            red, green, blue = stats["mean_rgb"]
+            self.assertGreater(green, blue * 1.5, stats)
             self.assertEqual(houdini.value(STATE, "_state()"), before)
 
             # The pig alone: pink from the texture its own material reads.
+            # The numbers leave the backdrop out, so they are the pig's.
             houdini.value("hou.node('/obj/ground').setDisplayFlag(False)", "1")
             alone = self.capture((Path(folder) / "pig.png").as_posix(), False, [960, 960])
-            red, green, blue = alone["stats"]["mean_rgb"]
-            self.assertGreater(red, green * 1.05, alone["stats"])
+            stats = alone["stats"]
+            self.assertGreater(stats["covered"], 0.02, stats)
+            self.assertLess(stats["covered"], shot["stats"]["covered"], stats)
+            red, green, blue = stats["mean_rgb"]
+            self.assertGreater(red, green * 1.5, stats)
 
             # A white ground under a blue light turns blue.
             houdini.value("ground = hou.node('/obj/ground'); ground.setDisplayFlag(True)\n"
@@ -159,69 +282,88 @@ class HeadlessCapture(unittest.TestCase):
             self.assertGreater(blue, red * 1.5, tinted["stats"])
 
     def test_a_named_camera_wins_and_several_unnamed_fall_back(self):
+        # A red ball on the left, a blue one on the right, a camera on each.
         self.clear(
             "obj = hou.node('/obj')\n"
-            "obj.createNode('geo', 'toy').createNode('testgeometry_rubbertoy')\n"
-            "front = obj.createNode('cam', 'front'); front.parmTuple('t').set((0, 0.5, 4))\n"
-            "top = obj.createNode('cam', 'top'); top.parmTuple('t').set((0, 5, 0))\n"
-            "top.parmTuple('r').set((-90, 0, 0))\n")
+            "for name, x, colour in (('red', -10, (0.9, 0.02, 0.02)), ('blue', 10, (0.02, 0.05, 0.9))):\n"
+            "    shader = hou.node('/mat').createNode('principledshader::2.0', name)\n"
+            "    shader.parmTuple('basecolor').set(colour)\n"
+            "    ball = obj.createNode('geo', name + '_ball'); ball.parm('tx').set(x)\n"
+            "    ball.createNode('sphere').parm('type').set('polymesh')\n"
+            "    ball.parm('shop_materialpath').set(shader.path())\n"
+            "    cam = obj.createNode('cam', name + '_cam'); cam.parmTuple('t').set((x, 0, 5))\n")
         with tempfile.TemporaryDirectory() as folder:
             unnamed = self.capture((Path(folder) / "a.png").as_posix(), False)
             self.assertIn("three-quarter view", unnamed["note"])
             self.assertIn("default key and fill", unnamed["note"])
-            reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": "/obj/top"})
-            self.assertEqual(reply.get("status"), "success", str(reply)[:300])
-            named = self.capture((Path(folder) / "b.png").as_posix(), False)
-            self.assertIn("camera /obj/top", named["note"])
-            self.assertNotEqual(named["image_base64"], unnamed["image_base64"])
+            for name, strong, weak in (("red", 0, 2), ("blue", 2, 0)):
+                reply = houdini.execute("viewport.set_viewport_camera",
+                                        {"camera_path": f"/obj/{name}_cam"})
+                self.assertEqual(reply.get("status"), "success", str(reply)[:300])
+                named = self.capture((Path(folder) / f"{name}.png").as_posix(), False)
+                self.assertIn(f"camera /obj/{name}_cam", named["note"])
+                mean = named["stats"]["mean_rgb"]
+                self.assertGreater(mean[strong], mean[weak] * 2, named["stats"])
+            # A path that is no camera is refused, and the last choice stands.
+            for wrong in ("/obj/no_such_camera", "/obj/red_ball"):
+                reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": wrong})
+                self.assertNotEqual(reply.get("status"), "success", str(reply)[:300])
+                self.assertIn("No camera at", str(reply))
+            again = self.capture((Path(folder) / "again.png").as_posix(), False)
+            self.assertIn("camera /obj/blue_cam", again["note"])
 
-    def test_a_stage_s_own_camera_and_lights_are_used(self):
-        usda = """#usda 1.0
-(upAxis = "Y")
-def Xform "world" {
-    def Sphere "ball" {
-        double radius = 1
-    }
-    def Mesh "ground" {
-        point3f[] points = [(-8,-1,-8),(8,-1,-8),(8,-1,8),(-8,-1,8)]
-        int[] faceVertexCounts = [4]
-        int[] faceVertexIndices = [0,3,2,1]
-    }
-}
-def DistantLight "sun" {
-    color3f inputs:color = (%s)
-    float inputs:intensity = 2
-    float3 xformOp:rotateXYZ = (-45, 30, 0)
-    uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
-}
-def Camera "cam" {
-    float focalLength = 35
-    float horizontalAperture = 20.955
-    float verticalAperture = 20.955
-    double3 xformOp:translate = (0, 0.5, 7)
-    uniform token[] xformOpOrder = ["xformOp:translate"]
-}\n"""
+    def test_a_stage_shows_what_a_render_would(self):
         with tempfile.TemporaryDirectory() as folder:
-            means = {}
-            for name, colour in (("red", "1, 0.05, 0.05"), ("blue", "0.05, 0.1, 1")):
-                file = (Path(folder) / f"{name}.usda")
-                file.write_text(usda % colour, encoding="utf-8")
-                self.clear("layer = hou.node('/stage').createNode('sublayer')\n"
-                           f"layer.parm('filepath1').set({file.as_posix()!r})\n"
-                           "layer.setDisplayFlag(True)\n" + STATE)
+            shots = {}
+            for name in ("full", "bare"):
+                text = STAGE
+                if name == "bare":      # without the prims a render leaves out
+                    text = STAGE.split("# left out")[0] + STAGE.split("# rendered again")[1]
+                file = Path(folder) / f"{name}.usda"
+                file.write_text(text, encoding="utf-8")
+                self.clear(
+                    # Geometry in /obj as well: the stage is still what is drawn.
+                    ("hou.node('/obj').createNode('geo', 'left_over').createNode('box')\n"
+                     if name == "full" else "")
+                    + "layer = hou.node('/stage').createNode('sublayer')\n"
+                    f"layer.parm('filepath1').set({file.as_posix()!r})\n"
+                    "layer.setDisplayFlag(True)\n" + STATE)
                 before = houdini.value(STATE, "_state()")
-                data = self.capture((Path(folder) / f"{name}.png").as_posix(), False, [960, 960])
+                shots[name] = self.capture((Path(folder) / f"{name}.png").as_posix(), False)
                 self.assertEqual(houdini.value(STATE, "_state()"), before)
+            full, bare = shots["full"], shots["bare"]
+            for data in (full, bare):
+                self.assertIn("USD stage", data["note"])
                 self.assertIn("camera /cam", data["note"])
                 self.assertIn("the scene's own lights (1)", data["note"])
-                self.assertIn("base colour", data["note"])
-                means[name] = data["stats"]["mean_rgb"]
-            self.assertGreater(means["red"][0], means["red"][2] * 1.5, means)
-            self.assertGreater(means["blue"][2], means["blue"][0] * 1.5, means)
+                self.assertIn("2 of 2 gave a colour", data["note"])
+            self.assertIn("/obj are not drawn", full["note"])
+            self.assertNotIn("/obj are not drawn", bare["note"])
+            stats = full["stats"]
+            # The bound materials: a green ground and a red ball, and the cube
+            # with no material keeps its own blue without taking theirs away.
+            red, green, blue = stats["mean_rgb"]
+            self.assertGreater(green, red * 1.5, stats)
+            self.assertGreater(red, blue * 1.5, stats)
+            self.assertGreater(blue, 0.01, stats)
+            # A spot: the ground outside its cone is unlit.
+            self.assertGreater(stats["clipped_black"], 0.3, stats)
+            self.assertGreater(stats["luminance_p5_p50_p95"][2], 0.2, stats)
+            # The hidden cube, the proxy cube and the box in /obj change nothing.
+            self.assertAlmostEqual(stats["covered"], bare["stats"]["covered"], delta=0.004)
+            for one, other in zip(stats["mean_rgb"], bare["stats"]["mean_rgb"]):
+                self.assertAlmostEqual(one, other, delta=0.01)
+
+            # A stage camera is named by its prim path; anything else is refused.
+            reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": "/cam"})
+            self.assertEqual(reply.get("status"), "success", str(reply)[:300])
+            reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": "/world/ball"})
+            self.assertNotEqual(reply.get("status"), "success", str(reply)[:300])
 
     def test_nothing_displayed_is_a_clear_error(self):
-        houdini.value("from houdini_copilot import guard\n"
-                      "with guard.trusted():\n    hou.hipFile.clear(suppress_save_prompt=True)\n")
+        # A null's control shape and a camera are not scenery.
+        self.clear("hou.node('/obj').createNode('null', 'control')\n"
+                   "hou.node('/obj').createNode('cam', 'cam1')\n")
         with tempfile.TemporaryDirectory() as folder:
             reply = houdini.execute("viewport.capture_screenshot",
                                     {"output_path": f"{folder}/empty.png"}, timeout=60)

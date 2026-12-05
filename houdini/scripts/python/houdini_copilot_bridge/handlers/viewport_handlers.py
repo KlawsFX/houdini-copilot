@@ -650,8 +650,7 @@ def _capture_headless(output_path: str, look: bool) -> dict:
     """No window, so no viewer to flipbook (hython, the evals): render what
     is displayed in a child hython instead (see headless_capture)."""
     from houdini_copilot_bridge import headless_capture
-    shows = headless_capture.capture(output_path, look)
-    stats = _image_stats(output_path)
+    shows, stats = headless_capture.capture(output_path, look)
     image_base64, mime_type = _downscale_and_encode(output_path)
     result = {
         "success": True,
@@ -662,35 +661,27 @@ def _capture_headless(output_path: str, look: bool) -> dict:
         "mime_type": mime_type,
         "note": ("Houdini has no window here, so this is an OpenGL render, "
                  "not the viewport and not Karma. It shows: "
-                 + "; ".join(shows) + "."),
+                 + "; ".join(shows) + ". "
+                 "Unlike Karma it has no bounced light (shadows are pure black), "
+                 "no reflections of other objects (metals reflect only an "
+                 "environment light's map), no depth of field or motion blur, and "
+                 "its brightness is not Karma's: judge framing, light direction, "
+                 "shadow shape and colour from it, not final exposure. The grey "
+                 "backdrop is not in the scene."),
     }
     if stats:
         result["stats"] = stats
+        result["stats_cover"] = ("only the pixels the scene covers ('covered' is "
+                                 "their share of the frame); the backdrop is left out")
     if look:
         result["look"] = [label for label in shows if label == "ambient occlusion"]
     return result
 
 
 def _image_stats(file_path: str) -> dict | None:
-    """Measured numbers for a capture, so exposure is read and not guessed:
-    luminance percentiles and the clipped shares on a 0 to 1 display scale,
-    and the mean colour. None when the image cannot be read."""
-    try:
-        import numpy
-        from PIL import Image
-        with Image.open(file_path) as img:
-            img.thumbnail((480, 480))
-            pixels = numpy.asarray(img.convert("RGB"), dtype=numpy.float32) / 255.0
-    except Exception:
-        return None
-    luminance = pixels @ numpy.array([0.2126, 0.7152, 0.0722], dtype=numpy.float32)
-    low, median, high = (float(v) for v in numpy.percentile(luminance, (5, 50, 95)))
-    return {
-        "luminance_p5_p50_p95": [round(low, 3), round(median, 3), round(high, 3)],
-        "clipped_black": round(float((luminance <= 0.008).mean()), 3),
-        "clipped_white": round(float((luminance >= 0.992).mean()), 3),
-        "mean_rgb": [round(float(v), 3) for v in pixels.reshape(-1, 3).mean(axis=0)],
-    }
+    """Measured numbers for a capture (see headless_capture.image_stats)."""
+    from houdini_copilot_bridge import headless_capture
+    return headless_capture.image_stats(file_path)
 
 
 ###### viewport.capture_network_editor
