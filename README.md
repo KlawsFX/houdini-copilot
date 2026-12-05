@@ -8,7 +8,7 @@ For the best results use Claude; that is what it is developed and tested on.
 
 Using it: [user guide](docs/user-guide.md) and [Teach mode](docs/teach-mode.md).
 
-**Status: free beta, version 0.3.1.** Install the Windows Setup from the
+**Status: free beta, version 0.3.2.** Install the Windows Setup from the
 [latest release](https://github.com/KlawsFX/houdini-copilot/releases/latest).
 Developed and tested on Houdini 22; older versions load it but are
 untested.
@@ -139,7 +139,14 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   of its envelope, merged into `OUT`, in one undo step, and on a re-layout
   resizes only untouched stand-ins; `check_parts_assembly` measures the
   built model surface to surface and names the section that must change,
-  quoting its interface. The three tools are reached through `more_tools`;
+  quoting its interface. Items can be boxes or cylinders, turned at an
+  angle or repeated round an axis (a bolt circle, vanes), and every copy is
+  checked by its real shape. Both checks also report sections nothing holds
+  up (each must reach the ground or attach to something that does, unless
+  marked `floats`), attached sections that meet only at an edge or whose
+  items never touch, and parts that rest off-centre and would tip. The
+  golden tasks `model_by_parts_fan` and `texture_crate` score a parts-built
+  model and a model ready to texture. The three tools are reached through `more_tools`;
   `tests/real_parts.py` runs the whole flow in hython.
 - **Licence.** `license.py` detects the licence tier and tells the assistant
   what it cannot do, so it does not attempt a restricted render size or
