@@ -69,6 +69,14 @@ def _rig(net):
 def _inside(path, lo, hi):
     p = _where(hou.node(path))
     return all(lo[i] < p[i] < hi[i] for i in range(3))
+def _across(vector):
+    # Where a direction points across the picture: negative is the camera's left.
+    return hou.Vector3(vector).multiplyAsDir(_cam().worldTransform().inverted())[0]
+def _from_sun(light):
+    return _across(-_forward(hou.node(light)))
+def _from_lamp(light, subject):
+    lo, hi = _box(subject)
+    return _across(_where(hou.node(light)) - hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)]))
 """
 
 STAGE = OBJ + """
@@ -76,11 +84,11 @@ from pxr import Usd, UsdGeom, UsdLux, UsdRender, Gf
 def _stg():
     return hou.node('/stage').displayNode().stage()
 def _xf(path):
-    return UsdGeom.Xformable(_stg().GetPrimAtPath(path)).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+    return UsdGeom.Xformable(_stg().GetPrimAtPath(path)).ComputeLocalToWorldTransform(Usd.TimeCode(hou.frame()))
 def _dir(path):
     v = _xf(path).TransformDir(Gf.Vec3d(0, 0, -1)); return v / v.GetLength()
 def _attr(path, name):
-    return _stg().GetPrimAtPath(path).GetAttribute(name).Get()
+    return _stg().GetPrimAtPath(path).GetAttribute(name).Get(Usd.TimeCode(hou.frame()))
 def _sun():
     return next(str(p.GetPath()) for p in _stg().Traverse() if p.GetTypeName() == 'DistantLight')
 def _usd_off_axis():
@@ -91,7 +99,7 @@ def _usd_elevation():
 def _usd_cam():
     return list(_xf('/cameras/look_cam').ExtractTranslation())
 def _usd_range(path):
-    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    cache = UsdGeom.BBoxCache(Usd.TimeCode(hou.frame()), [UsdGeom.Tokens.default_])
     return cache.ComputeWorldBound(_stg().GetPrimAtPath(path)).ComputeAlignedRange()
 def _usd_distance(path):
     return (_xf('/cameras/look_cam').ExtractTranslation() - _usd_range(path).GetMidpoint()).GetLength()
@@ -117,6 +125,8 @@ def _fog_holds(paths):
             if all(all(box.GetMin()[i] <= pt[i] <= box.GetMax()[i] for i in range(3)) for pt in points):
                 return True
     return False
+def _usd_from_sun():
+    return _xf('/cameras/look_cam').GetInverse().TransformDir(-_dir(_sun()))[0]
 def _lights():
     return sorted(str(p.GetPath()) for p in _stg().Traverse() if p.HasAPI(UsdLux.LightAPI))
 def _settings():
@@ -161,6 +171,88 @@ def Xform "world"
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
     }}
 }}
+"""
+
+
+# Three houses that are instances of one, each with a lamp, and trees from a
+# point instancer whose prototype sits at the origin.
+STREET = """#usda 1.0
+(
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+class Xform "house"
+{
+    def Cube "walls"
+    {
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 3, 0)
+        float3 xformOp:scale = (8, 6, 10)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def SphereLight "lamp"
+    {
+        float inputs:intensity = 40
+        float inputs:radius = 0.1
+        double3 xformOp:translate = (0, 3, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+def Xform "world"
+{
+    def Cube "ground"
+    {
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (150, -0.1, 150)
+        float3 xformOp:scale = (600, 0.2, 600)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def Xform "house0" (
+        instanceable = true
+        references = </house>
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Xform "house1" (
+        instanceable = true
+        references = </house>
+    )
+    {
+        double3 xformOp:translate = (30, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Xform "house2" (
+        instanceable = true
+        references = </house>
+    )
+    {
+        double3 xformOp:translate = (60, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def PointInstancer "trees"
+    {
+        point3f[] positions = [(300, 0, 300), (355, 0, 300), (300, 0, 355), (355, 0, 355), (327, 0, 327)]
+        int[] protoIndices = [0, 0, 0, 0, 0]
+        rel prototypes = </world/trees/Prototypes/tree>
+        float3[] extent = [(299, 0, 299), (356, 12, 356)]
+        def Scope "Prototypes"
+        {
+            def Cube "tree"
+            {
+                double size = 1
+                float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+                double3 xformOp:translate = (0, 6, 0)
+                float3 xformOp:scale = (2, 12, 2)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+        }
+    }
+}
 """
 
 
@@ -222,14 +314,27 @@ class LookRig(unittest.TestCase):
         self.assertTrue(30.0 <= off_axis <= 80.0, off_axis)
         self.assertAlmostEqual(houdini.value(OBJ, "_elevation('/obj/look_sun')"),
                                data["key_light"]["altitude_deg"], delta=1.0)
+        # From the left of the picture, across the face the camera mostly sees (+Z).
+        self.assertEqual(data["key_light"]["side_of_picture"], "left")
+        self.assertLess(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), -0.3)
+        lit = houdini.value(OBJ, "list(-_forward(hou.node('/obj/look_sun')))")
+        self.assertGreater(lit[2], 0.6)                         # the front is lit
+        self.assertLess(lit[0], 0.0)                            # the side falls into shadow
+        self.assertEqual(houdini.value(OBJ, "_cam().evalParm('fstop')"), data["camera"]["fstop"])
+        self.assertGreaterEqual(data["camera"]["fstop"], 8.0)   # a building is sharp all through
         self.assertEqual([light["kind"] for light in data["lights"]], ["sun", "sky"])
         self.assertAlmostEqual(
             data["lights"][0]["intensity"],
             houdini.value(OBJ, "hou.node('/obj/look_sun').evalParm('light_intensity')"), delta=1e-3)
         # The other side, and a second call replaces the rig.
         other = self.rig(subject="/obj/tower", sun_side="right", lighting="midday")
-        self.assertNotAlmostEqual(other["key_light"]["solar_azimuth"],
-                                  data["key_light"]["solar_azimuth"], delta=5.0)
+        self.assertEqual(other["key_light"]["side_of_picture"], "right")
+        self.assertGreater(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), 0.2)
+        # A camera that stands to the left of the front is lit from the right.
+        self.assertEqual(self.rig(subject="/obj/tower", view_from=-25.0)["key_light"]
+                         ["side_of_picture"], "right")
+        self.assertGreater(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), 0.3)
+        self.rig(subject="/obj/tower", sun_side="right", lighting="midday")
         self.assertEqual(houdini.value(OBJ, "_rig('/obj')"), ["look_cam", "look_sky", "look_sun"])
         self.assertAlmostEqual(houdini.value(OBJ, "_elevation('/obj/look_sun')"), 65.0, delta=1.0)
         with tempfile.TemporaryDirectory() as folder:
@@ -273,6 +378,10 @@ class LookRig(unittest.TestCase):
         # The ground is under the cup, and the key is to one side of the lens.
         self.assertAlmostEqual(houdini.value(OBJ, "_box('/obj/look_ground')[1][1]"), 0.0, delta=1e-4)
         self.assertTrue(30 <= houdini.value(OBJ, "_off_axis('/obj/look_key')") <= 60)
+        # Key from the left of the picture, fill from the right, rim behind on the fill's side.
+        self.assertLess(houdini.value(OBJ, "_from_lamp('/obj/look_key', '/obj/cup')"), 0.0)
+        self.assertGreater(houdini.value(OBJ, "_from_lamp('/obj/look_fill', '/obj/cup')"), 0.0)
+        self.assertGreater(houdini.value(OBJ, "_from_lamp('/obj/look_rim', '/obj/cup')"), 0.0)
         self.assertIn("turn both on in the render node", data["depth_of_field_and_motion_blur"])
         with tempfile.TemporaryDirectory() as folder:
             shot = self.capture(folder, "cup")
@@ -313,6 +422,75 @@ class LookRig(unittest.TestCase):
         data = self.rig()
         self.assertTrue(data["ground_added"])
         self.assertGreater(data["ground_size_m"], 150.0)
+        # A boulder more than half in the ground stands on that ground: the
+        # camera is above it, not under it, and no second ground is made.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "rock = obj.createNode('geo', 'boulder'); rock.parm('ty').set(-0.4)\n"
+            "ball = rock.createNode('sphere'); ball.parm('type').set('poly'); ball.parm('freq').set(8)\n"
+            "ball.parmTuple('rad').set((2, 2, 2))\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((400, 400))\n")
+        data = self.rig(subject="/obj/boulder")
+        self.assertFalse(data["ground_added"])
+        self.assertIn("a surface", data["subject_stands_on"])
+        self.assertNotIn("enclosed", data["note"])
+        height = houdini.value(OBJ, "_where(_cam())[1]")
+        self.assertTrue(0.2 <= height <= 1.8, height)
+        self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
+        with tempfile.TemporaryDirectory() as folder:
+            stats = self.capture(folder, "boulder")["stats"]
+        self.assertGreater(stats["luminance_p5_p50_p95"][1], 0.15, stats)
+        # A wide, low aircraft high over the land is in the air, not a terrain.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "plane = obj.createNode('geo', 'aircraft'); plane.parm('ty').set(500)\n"
+            "plane.createNode('box').parmTuple('size').set((30, 4, 35))\n"
+            "obj.createNode('geo', 'land').createNode('grid').parmTuple('size').set((5000, 5000))\n")
+        data = self.rig(subject="/obj/aircraft")
+        self.assertIn("in the air", data["subject_stands_on"])
+        self.assertGreater(houdini.value(OBJ, "_where(_cam())[1]"), 490.0)
+        self.assertGreater(houdini.value(OBJ, "_in_view('/obj/aircraft')"), 0.6)
+        # A prop under one corner of a tower is not its floor.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "tower = obj.createNode('geo', 'tower'); tower.parm('ty').set(15)\n"
+            "tower.createNode('box').parmTuple('size').set((8, 30, 8))\n"
+            "prop = obj.createNode('geo', 'prop'); prop.parmTuple('t').set((2, -0.5, 2))\n"
+            "prop.createNode('box')\n")
+        self.assertTrue(self.rig(subject="/obj/tower")["ground_added"])
+
+    def test_land_with_hills_is_its_own_ground_and_a_dome_is_not_the_subject(self):
+        hills = ("land = hou.node('/obj').createNode('geo', 'land')\n"
+                 "grid = land.createNode('grid'); grid.parmTuple('size').set((1000, 1000))\n"
+                 "grid.parm('rows').set(120); grid.parm('cols').set(120)\n"
+                 "lift = land.createNode('attribwrangle'); lift.setInput(0, grid)\n"
+                 "lift.parm('snippet').set('@P.y = 100 + 100 * sin(@P.x * 0.004) * cos(@P.z * 0.003);')\n"
+                 "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n")
+        ground = "100 + 100 * math.sin(x * 0.004) * math.cos(z * 0.003)"
+        houdini.value(CLEAR + hills)
+        data = self.rig(subject="/obj/land")
+        self.assertEqual((data["shot"], data["ground_added"]), ("establishing", False))
+        self.assertIn("itself", data["subject_stands_on"])
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        if abs(x) < 500 and abs(z) < 500:           # over the land: standing on it
+            self.assertAlmostEqual(y, eval(ground) + 1.6, delta=3.0)
+        self.assertLess(data.get("ground_size_m", 0), 1.0)
+        # A person on that land: the person is the subject, and whoever holds
+        # the camera stands on the slope.
+        houdini.value(
+            hills + "x, z = 60.0, 40.0\nimport math\n"
+            f"y = {ground}\n"
+            "man = hou.node('/obj').createNode('geo', 'person'); man.parmTuple('t').set((x, y + 0.9, z))\n"
+            "man.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n"
+            "dome = hou.node('/obj').createNode('geo', 'sky_dome')\n"
+            "ball = dome.createNode('sphere'); ball.parm('type').set('poly'); ball.parm('freq').set(6)\n"
+            "ball.parmTuple('rad').set((4000, 4000, 4000))\n")
+        data = self.rig()
+        self.assertEqual((data["subject"], data["shot"]), (["/obj/person"], "medium"))
+        self.assertFalse(data["ground_added"])
+        self.assertTrue(0.2 <= data["camera"]["height_above_ground_m"] <= 1.81)
+        self.assertLess(data["camera"]["distance_to_subject_m"], 12.0)
+        self.assertGreater(data["camera"]["clip_near_far_m"][1], 4000.0)    # the dome is in
 
     def test_a_stage_gets_a_physical_sky_and_render_settings(self):
         houdini.value(CLEAR + HERO)
@@ -330,6 +508,10 @@ class LookRig(unittest.TestCase):
                                data["key_light"]["angle_from_camera_deg"], delta=2.0)
         self.assertTrue(30.0 <= data["key_light"]["angle_from_camera_deg"] <= 80.0)
         self.assertNotIn("sky_fill_stops_under", data["key_light"])   # the sky decides that itself
+        self.assertLess(houdini.value(STAGE, "_usd_from_sun()"), -0.3)  # from the picture's left
+        self.assertEqual(houdini.value(STAGE, "_attr('/cameras/look_cam', 'fStop')"),
+                         data["camera"]["fstop"])
+        self.assertEqual(data["camera"]["fstop"], 4.0)
         # The hero is in frame; the lens is set, focused on it.
         self.assertTrue(0.6 <= houdini.value(STAGE, "_usd_in_view('/world/hero')") <= 0.72)
         distance = houdini.value(STAGE, "_usd_distance('/world/hero')")
@@ -355,7 +537,10 @@ class LookRig(unittest.TestCase):
         self.assertIn("on, in look_render", data["depth_of_field_and_motion_blur"])
         # The haze holds the camera and the whole set, not only the hero.
         self.assertTrue(houdini.value(STAGE, "_fog_holds(['/world/hero', '/world/ground'])"))
-        self.assertGreater(data["haze_density_per_m"], 0.0)
+        # Thin enough that the far end of the set and the low sun come through it.
+        density = houdini.value(STAGE, "hou.node('/stage/look_haze').evalParm('density')")
+        self.assertAlmostEqual(density, data["haze_density_per_m"], delta=1e-6)
+        self.assertTrue(0.001 <= density <= 0.5 / 60.0, density)
         with tempfile.TemporaryDirectory() as folder:
             shot = self.capture(folder, "hero")
             self.assertIn("camera /cameras/look_cam", shot["note"])
@@ -432,6 +617,102 @@ class LookRig(unittest.TestCase):
         self.assertEqual(houdini.value(OBJ, "_rig('/obj')"), ["look_cam"])
         self.assertIn("/obj/my_sun", data["note"])
         self.assertIn("/obj/my_cam", data["note"])
+        # A light that is off, or turned down to nothing, is no lighting.
+        houdini.value("hou.node('/obj/my_sun').parm('light_intensity').set(0)", "1")
+        self.assertEqual(self.rig(subject="/obj/tower")["lighting"], "afternoon")
+        houdini.value(
+            CLEAR + HERO +
+            "sun = stage.createNode('distantlight', 'my_sun'); sun.setInput(0, hero)\n"
+            "sun.parm('primpath').set('/lights/my_sun')\n"
+            "sun.parm('xn__inputsintensity_i0a').set(0); sun.setDisplayFlag(True)\n")
+        self.assertEqual(self.rig(subject="/world/hero")["lighting"], "afternoon")
+
+    def test_nodes_added_after_the_rig_and_nodes_that_read_the_stage_keep_working(self):
+        # A node put after the rig, then the rig built again: its render
+        # settings are there, and the reply does not speak of them as the user's.
+        houdini.value(CLEAR + HERO)
+        self.rig(subject="/world/hero")
+        houdini.value("tweak = hou.node('/stage').createNode('null', 'my_tweak')\n"
+                      "tweak.setInput(0, hou.node('/stage/look_render')); tweak.setDisplayFlag(True)",
+                      "1")
+        data = self.rig(subject="/world/hero")
+        self.assertEqual(houdini.value(STAGE, "_settings()"), ["/Render/look_render"])
+        self.assertEqual(houdini.value(STAGE, "_rig('/stage')"),
+                         ["look_cam", "look_render", "look_sky"])
+        self.assertEqual(houdini.value(STAGE, "hou.node('/stage/my_tweak').inputs()[0].name()"),
+                         "hero")
+        self.assertIn("on, in look_render", data["depth_of_field_and_motion_blur"])
+        self.assertNotIn("has render settings", data["note"])
+        self.assertEqual(len(houdini.value(STAGE, "_lights()")), 2)     # one sky and its sun
+        # A render node that reads the display node reads the rig from then on.
+        houdini.value(
+            CLEAR + HERO +
+            "mine = stage.createNode('karmarendersettings', 'mine'); mine.setInput(0, hero)\n"
+            "mine.setDisplayFlag(True)\n"
+            "rop = stage.createNode('usdrender_rop', 'to_disk'); rop.setInput(0, mine)\n")
+        data = self.rig(subject="/world/hero")
+        self.assertTrue(houdini.value(STAGE, "hou.node('/stage/to_disk').inputs()[0].name()")
+                        .startswith("look_"))
+        self.assertIn("/stage/to_disk", data["note"])
+        self.assertIn("/cameras/look_cam", houdini.value(
+            STAGE, "[str(p.GetPath()) for p in hou.node('/stage/to_disk').inputs()[0].stage().Traverse()]"))
+        # Building again, or in /obj, hands the render node back what it read.
+        houdini.value("hou.node('/obj').createNode('geo', 'ball').createNode('sphere')", "1")
+        self.rig(subject="/obj/ball")
+        self.assertEqual(houdini.value(STAGE, "hou.node('/stage/to_disk').inputs()[0].name()"),
+                         "mine")
+
+    def test_a_build_that_fails_brings_back_the_rig_that_was_there(self):
+        state = "(_rig('/stage'), hou.node('/stage').displayNode().name(), _lights())"
+        houdini.value(CLEAR + HERO)
+        self.rig(subject="/world/hero")
+        before = houdini.value(STAGE, state)
+        patch = ("from houdini_copilot_bridge.handlers import look_handlers\n"
+                 "if not hasattr(look_handlers, '_real_set'):\n"
+                 "    look_handlers._real_set = look_handlers._set\n"
+                 "def _bad(node, values):\n"
+                 "    if node.type().name().startswith('karmaphysicalsky'):\n"
+                 "        raise hou.OperationFailed('the sky fell')\n"
+                 "    look_handlers._real_set(node, values)\n")
+        houdini.value(patch + "look_handlers._set = _bad", "1")
+        try:
+            self.refused("the sky fell", subject="/world/hero", lighting="midday")
+        finally:
+            houdini.value(patch + "look_handlers._set = look_handlers._real_set", "1")
+        self.assertEqual(houdini.value(STAGE, state), before)
+        self.assertEqual(houdini.value(STAGE, "_errors()"), [])
+        # A stage whose display node is broken says so, and /obj still works.
+        houdini.value(
+            CLEAR + TOWER +
+            "bad = hou.node('/stage').createNode('pythonscript', 'broken')\n"
+            "bad.parm('python').set('raise ValueError(\"no\")'); bad.setDisplayFlag(True)\n")
+        self.refused("/stage/broken has errors", context="solaris")
+        self.assertEqual(self.rig()["subject"], ["/obj/tower"])
+
+    def test_instances_are_seen_and_an_instancer_s_prototypes_are_not_scenery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "street.usda"
+            path.write_text(STREET)
+            houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                          f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                          "layer.setDisplayFlag(True)\n")
+            # A house that is an instance has geometry to frame, and its lamp is a light.
+            data = self.rig(subject="/world/house1")
+            self.assertEqual(data["shot"], "medium")
+            for got, wanted in zip(data["subject_size_m"], (8.0, 6.0, 10.0)):
+                self.assertAlmostEqual(got, wanted, delta=0.01)
+            self.assertAlmostEqual(data["camera"]["looks_at"][0], 30.0, delta=0.01)
+            self.assertIn("none added", data["lighting"])
+            self.assertIn("/world/house1/lamp", data["note"])
+            self.assertFalse(data["ground_added"])
+            # The trees are where their instancer puts them, not where the prototype sits.
+            data = self.rig(subject="/world/trees")
+            self.assertAlmostEqual(data["camera"]["looks_at"][0], 327.5, delta=1.0)
+            self.assertAlmostEqual(data["camera"]["looks_at"][2], 327.5, delta=1.0)
+            self.assertLess(data["subject_size_m"][0], 60.0)
+            guessed = self.rig()["subject"]
+            self.assertIn("/world/trees", guessed)
+            self.assertFalse([name for name in guessed if "Prototypes" in name], guessed)
 
     def test_only_its_own_nodes_are_replaced_and_a_failed_call_changes_nothing(self):
         state = "(_rig('/stage'), _rig('/obj'), hou.node('/stage').displayNode().name())"
@@ -513,24 +794,49 @@ class LookRig(unittest.TestCase):
         self.assertIn("blocked", data["note"])
         self.assertLess(houdini.value(OBJ, "_where(_cam())[2]"), 2.8)   # not behind the wall
         self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/statue')"), 0.71)
-        # A chair in a closed room 5 by 3 by 6 metres.
+        # A table in a closed room 3.6 by 2.6 by 4 metres: camera and lamps
+        # would all stand outside it.
         houdini.value(
             CLEAR + "obj = hou.node('/obj')\n"
-            "room = obj.createNode('geo', 'room'); room.parm('ty').set(1.5)\n"
-            "room.createNode('box').parmTuple('size').set((5, 3, 6))\n"
+            "room = obj.createNode('geo', 'room'); room.parm('ty').set(1.3)\n"
+            "room.createNode('box').parmTuple('size').set((3.6, 2.6, 4))\n"
             "chair = obj.createNode('geo', 'chair'); chair.parm('ty').set(0.45)\n"
-            "chair.createNode('box').parmTuple('size').set((0.5, 0.9, 0.5))\n")
+            "chair.createNode('box').parmTuple('size').set((1.4, 0.9, 0.8))\n")
         data = self.rig(subject="/obj/chair")
         self.assertIn("enclosed", data["note"])
         self.assertEqual((data["lighting"], data["ground_added"]), ("studio", False))
-        room = "(-2.5, 0, -3), (2.5, 3, 3)"
+        room = "(-1.8, 0, -2), (1.8, 2.6, 2)"
         for node in ("look_cam", "look_key", "look_fill", "look_rim"):
             self.assertTrue(houdini.value(OBJ, f"_inside('/obj/{node}', {room})"), node)
+        self.assertGreater(max(light["distance_m"] for light in data["lights"][:3]), 0.5)
+        self.assertLess(min(light["distance_m"] for light in data["lights"][:3]), 2.0)
         self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/chair')"), 0.65)
         self.assertLess(data["camera"]["focal_mm"], 90.0)
         with tempfile.TemporaryDirectory() as folder:
             stats = self.capture(folder, "room")["stats"]
         self.assertGreater(stats["luminance_p5_p50_p95"][2], 0.15, stats)   # not a black frame
+        # A tower through a canopy, and a body in a jacket, are not rooms.
+        houdini.value(
+            CLEAR + TOWER +
+            "roof = obj.createNode('geo', 'canopy'); roof.parm('ty').set(6)\n"
+            "roof.createNode('grid').parmTuple('size').set((120, 120))\n")
+        data = self.rig(subject="/obj/tower")
+        self.assertNotIn("enclosed", data["note"])
+        self.assertIn("hides much of the subject", data["note"])
+        self.assertEqual((data["lighting"], data["camera"]["focal_mm"]), ("afternoon", 28.0))
+        self.assertAlmostEqual(data["camera"]["height_above_ground_m"], 1.4, delta=0.01)
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "body = obj.createNode('geo', 'body'); body.parm('ty').set(0.9)\n"
+            "body.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n"
+            "coat = obj.createNode('geo', 'jacket'); coat.parm('ty').set(1.1)\n"
+            "coat.createNode('box').parmTuple('size').set((0.7, 0.9, 0.5))\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((40, 40))\n")
+        data = self.rig(subject="/obj/body")
+        self.assertNotIn("enclosed", data["note"])
+        self.assertEqual(data["camera"]["focal_mm"], 40.0)
+        self.assertTrue(0.6 <= data["camera"]["subject_fills_frame"] <= 0.71)
+        self.assertGreater(data["camera"]["distance_to_subject_m"], 3.0)
 
     def test_houses_on_a_wide_terrain_keep_the_ground_in_the_picture(self):
         houdini.value(
@@ -542,7 +848,8 @@ class LookRig(unittest.TestCase):
             "    house.parmTuple('t').set(((i % 4) * 14 - 21, 3, (i // 4) * 16 - 16))\n"
             "    house.createNode('box').parmTuple('size').set((8, 6, 10))\n")
         data = self.rig(subject="/obj/village")
-        self.assertEqual(len(data["subject"]), 12)
+        self.assertEqual(data["subject"], ["/obj/village"])
+        self.assertGreater(data["subject_size_m"][0], 40.0)
         self.assertEqual(houdini.value(OBJ, "_errors()"), [])
         self.assertLessEqual(houdini.value(OBJ, "_cam().evalParm('near')"), 0.8 + 1e-6)
         self.assertGreater(houdini.value(OBJ, "_cam().evalParm('far')"), 2100.0)
@@ -561,13 +868,40 @@ class LookRig(unittest.TestCase):
             "hou.setFrame(1)\n")
         data = self.rig(subject="/obj/car", shot="action")
         self.assertIn("moves over frames 1 to 240", data["note"])
-        self.assertGreater(data["subject_size_m"][0], 100.0)
+        self.assertAlmostEqual(data["subject_size_m"][0], 1.8, delta=0.01)   # the car itself
+        self.assertGreater(data["subject_path_size_m"][0], 100.0)           # and its path
+        self.assertEqual(self.rig(subject="/obj/car")["shot"], "medium")    # by the car's size
+        self.rig(subject="/obj/car", shot="action")
         for frame in (1, 120, 240):
             self.assertLessEqual(
                 houdini.value(OBJ + f"hou.setFrame({frame})\n", "_in_view('/obj/car')"), 0.8, frame)
         houdini.value("hou.setFrame(1)", "1")
         still = self.rig(subject="/obj/tower")
         self.assertNotIn("moves over", still["note"])
+        # Measuring stops when it takes too long (a simulation), and says so.
+        patch = "from houdini_copilot_bridge.handlers import look_handlers\n"
+        houdini.value(patch + "look_handlers.BUDGET = -1.0", "1")
+        try:
+            slow = self.rig(subject="/obj/car", shot="action")
+        finally:
+            houdini.value(patch + "look_handlers.BUDGET = 5.0", "1")
+        self.assertIn("only frames up to 1 were looked at", slow["note"])
+        # A stage animated by its nodes is measured by cooking it at other frames.
+        houdini.value(CLEAR + HERO + "hero.parm('tx').setExpression('($F - 1) * 0.25')\n"
+                      "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
+                      "hou.setFrame(1)\n")
+        data = self.rig(subject="/world/hero")
+        self.assertIn("moves over frames 1 to 240", data["note"])
+        self.assertGreater(data["subject_path_size_m"][0], 55.0)
+        # (The frame is set in the call that measures: each request thread of
+        # the test server keeps its own idea of the current frame.)
+        for frame in (1, 240):
+            self.assertLessEqual(houdini.value(STAGE + f"hou.setFrame({frame})\n",
+                                               "_usd_in_view('/world/hero')"), 0.75, frame)
+        houdini.value("hou.setFrame(1)", "1")
+        # The playbar is left alone: other frames are cooked without going to them.
+        source = ROOT / "houdini/scripts/python/houdini_copilot_bridge/handlers/look_handlers.py"
+        self.assertNotIn("setFrame", source.read_text(encoding="utf-8"))
 
     def test_a_stage_in_centimetres_is_measured_in_metres_and_z_up_is_refused(self):
         def scene(folder: str, unit: float, up: str) -> None:
@@ -608,6 +942,12 @@ class LookRig(unittest.TestCase):
             stats = self.capture(folder, "cm")["stats"]
             self.assertGreater(stats["luminance_p5_p50_p95"][2], 0.25, stats)
             self.assertLess(stats["clipped_white"], 0.2, stats)
+            # Haze is per metre of air: a hundred times thinner per centimetre.
+            data = self.rig(subject="/world/person", lighting="golden_hour")
+            self.assertAlmostEqual(
+                houdini.value(STAGE, "hou.node('/stage/look_haze').evalParm('density')")
+                / (data["haze_density_per_m"] * 0.01), 1.0, delta=1e-3)
+            self.assertGreater(data["haze_density_per_m"], 0.001)
             scene(folder, 1.0, "Z")
             self.refused("Z-up", subject="/world/person")
             self.assertEqual(houdini.value(STAGE, "_rig('/stage')"), [])
@@ -618,7 +958,7 @@ class LookRig(unittest.TestCase):
         houdini.value("hou.node('/obj').createNode('geo', 'box').createNode('box')", "1")
         for text, args in (("Unknown shot", {"shot": "selfie"}),
                            ("Unknown lighting", {"lighting": "disco"}),
-                           ("sun_side is left or right", {"sun_side": "banana"}),
+                           ("sun_side is auto, left or right", {"sun_side": "banana"}),
                            ("view_from is a number", {"view_from": "north"}),
                            ("No node at /obj/nothing", {"subject": "/obj/nothing"})):
             self.refused(text, **args)

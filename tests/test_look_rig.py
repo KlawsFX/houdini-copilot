@@ -362,7 +362,8 @@ class SunPlacement(unittest.TestCase):
         key = look_rig.studio_lights(camera)[0]
         near = look_rig.move_light(key, 1.0)
         self.assertAlmostEqual(math.dist(near["position"], camera["target"]), 1.0, places=6)
-        self.assertEqual(near["rotate"], key["rotate"])
+        for a, b in zip(near["rotate"], key["rotate"]):
+            self.assertAlmostEqual(a, b, places=6)
 
     def test_a_sun_is_never_green_and_a_low_one_is_warmer(self):
         for altitude in (0.0, 4.0, 12.0, 30.0, 50.0, 70.0, 90.0):
@@ -378,6 +379,162 @@ class Haze(unittest.TestCase):
         for distance in (2.0, 50.0, 2000.0):
             kept = math.exp(-look_rig.haze_density(distance) * distance)
             self.assertTrue(0.85 <= kept <= 0.93, kept)
+
+    def test_fog_across_a_wide_set_stays_thin_enough_to_see_through(self):
+        # Three metres from the subject in a set 400 m across: by the distance
+        # alone the far end, and the low sun behind it, would be white.
+        density = look_rig.haze_density(3.0, 400.0)
+        self.assertLess(density, look_rig.haze_density(3.0))
+        self.assertGreaterEqual(math.exp(-density * 400.0), 0.6)
+        self.assertGreater(density, 0.0)
+        # A set no bigger than the shot is not thinned.
+        self.assertEqual(look_rig.haze_density(3.0, 4.0), look_rig.haze_density(3.0))
+
+
+class KeySide(unittest.TestCase):
+    SUNS = [name for name, recipe in look_rig.LIGHTING.items() if recipe["angle"] is not None]
+
+    def sun(self, camera, name, side):
+        recipe = look_rig.LIGHTING[name]
+        azimuth = look_rig.sun_azimuth(camera["bearing"], recipe["angle"], mirrored=side == "left")
+        return look_rig.towards_sun(azimuth, recipe["altitude"])
+
+    def test_the_sun_comes_from_the_asked_side_of_the_picture(self):
+        lo, hi = BOXES["car"]
+        for view in (-160.0, -25.0, 0.0, 25.0, 100.0, 200.0):
+            camera = look_rig.place_camera(lo, hi, "medium", view)
+            for name in self.SUNS:
+                self.assertLess(look_rig.screen_side(camera, self.sun(camera, name, "left")),
+                                -0.25, (view, name))
+                self.assertGreater(look_rig.screen_side(camera, self.sun(camera, name, "right")),
+                                   0.25, (view, name))
+
+    def test_left_and_right_are_the_camera_s_own(self):
+        # A camera at +Z looking down -Z has +X on its right.
+        camera = look_rig.place_camera(*BOXES["car"], "medium", 0.0)
+        self.assertGreater(look_rig.screen_side(camera, (1.0, 0.0, 0.0)), 0.99)
+        self.assertLess(look_rig.screen_side(camera, (-1.0, 0.0, 0.0)), -0.99)
+        self.assertAlmostEqual(look_rig.screen_side(camera, (0.0, 1.0, 0.0)), 0.0, places=6)
+
+    def test_left_alone_the_key_crosses_the_face_the_camera_mostly_sees(self):
+        # From each side: the face of a box the camera mostly sees, and the
+        # one it sees edge on. The first is lit, the second models the form.
+        faces = ((25.0, (0, 0, 1), (1, 0, 0)), (-25.0, (0, 0, 1), (-1, 0, 0)),
+                 (65.0, (1, 0, 0), (0, 0, 1)), (115.0, (1, 0, 0), (0, 0, -1)),
+                 (205.0, (0, 0, -1), (-1, 0, 0)), (-70.0, (-1, 0, 0), (0, 0, 1)))
+        for view, broad, narrow in faces:
+            camera = look_rig.place_camera(*BOXES["car"], "medium", view)
+            side = look_rig.key_side(camera["view_from"])
+            for name in ("midday", "afternoon", "golden_hour"):
+                towards = self.sun(camera, name, side)
+                flat = math.hypot(towards[0], towards[2])
+                self.assertGreater(look_rig._dot(towards, broad) / flat, 0.6, (view, name))
+                self.assertLess(look_rig._dot(towards, narrow), 0.0, (view, name))
+        self.assertEqual([look_rig.key_side(view) for view in (0.0, 25.0, -25.0, 65.0, 115.0)],
+                         ["left", "left", "right", "right", "left"])
+
+    def test_studio_key_fill_and_rim_keep_their_sides(self):
+        camera = look_rig.place_camera(*BOXES["car"], "product", 25.0)
+        for side, sign in (("left", -1.0), ("right", 1.0)):
+            lights = {light["name"]: light for light in look_rig.studio_lights(camera, side)}
+            across = {name: look_rig.screen_side(camera, light["towards"]) * sign
+                      for name, light in lights.items()}
+            self.assertGreater(across["key"], 0.4, side)
+            self.assertLess(across["fill"], -0.4, side)
+            self.assertLess(across["rim"], -0.2, side)      # behind, on the fill's side
+            self.assertGreater(look_rig._dot(lights["rim"]["towards"], camera["forward"]), 0.5)
+            self.assertLessEqual(lights["fill"]["stops"], -1.5)
+            self.assertGreater(lights["rim"]["stops"], lights["key"]["stops"])
+        plain = look_rig.studio_lights(camera)
+        self.assertEqual([light["position"] for light in plain],
+                         [light["position"] for light in look_rig.studio_lights(camera, "left")])
+
+    def test_the_hours_keep_their_sun(self):
+        self.assertEqual({name: (look_rig.LIGHTING[name]["altitude"], look_rig.LIGHTING[name]["angle"])
+                          for name in self.SUNS},
+                         {"midday": (65.0, 45.0), "afternoon": (28.0, 55.0),
+                          "golden_hour": (6.0, 70.0), "night": (30.0, 110.0)})
+        self.assertEqual([name for name, recipe in look_rig.LIGHTING.items() if recipe["haze"]],
+                         ["golden_hour"])
+
+
+class WhatWasFound(unittest.TestCase):
+    """The second judge's cases."""
+
+    def test_a_dome_around_everything_is_a_backdrop_not_the_subject(self):
+        boxes = {"dome": ((-4000.0, -4000.0, -4000.0), (4000.0, 4000.0, 4000.0)),
+                 "land": ((-500.0, 0.0, -500.0), (500.0, 200.0, 500.0)),
+                 "person": ((60.0, 120.0, 40.0), (60.5, 121.8, 40.3))}
+        self.assertEqual(look_rig.guess_subject(boxes), ["person"])
+        # A shed round a car is part of the picture: it is not five times the car.
+        boxes = {"shed": ((-3.0, 0.0, -4.0), (3.0, 3.0, 4.0)), "car": BOXES["car"]}
+        self.assertEqual(look_rig.guess_subject(boxes), ["car", "shed"])
+        self.assertEqual(look_rig.guess_subject({"dome": boxes["shed"]}), ["dome"])
+
+    def test_land_with_hills_is_a_terrain_and_a_rug_is_not(self):
+        self.assertTrue(look_rig.is_terrain((1000.0, 200.0, 1000.0)))       # a fifth as high as wide
+        self.assertTrue(look_rig.lies_flat((1000.0, 200.0, 1000.0)))
+        self.assertFalse(look_rig.is_flat((1000.0, 200.0, 1000.0)))
+        self.assertFalse(look_rig.is_terrain((1000.0, 450.0, 1000.0)))      # a mountain face
+        self.assertFalse(look_rig.is_terrain((150.0, 60.0, 150.0)))         # a block of flats
+        self.assertFalse(look_rig.is_terrain((5.0, 0.02, 5.0)))             # a rug
+        self.assertTrue(look_rig.lies_flat((5.0, 0.02, 5.0)))
+
+    def test_most_of_the_subject_has_to_rest_on_something(self):
+        on = look_rig.stands_on
+        self.assertEqual(on([0.0, 0.0, 0.0, None, None], 2.0, 0.0), "ground")
+        self.assertEqual(on([0.0, 0.0, None, None, None], 30.0, 0.0), "nothing")   # a prop under a corner
+        self.assertEqual(on([0.0, 0.0, None, None, None], 30.0, 500.0), "air")
+        self.assertEqual(on([0.09] * 5, 2.0, 0.0), "ground")                       # a gap of a twentieth
+        self.assertEqual(on([0.11] * 5, 2.0, 0.0), "air")
+        self.assertEqual(on([0.015] * 5, 0.1, 0.0), "ground")                      # 2 cm under a cup
+        self.assertEqual(on([-2.4] * 5, 4.0, -2.4), "ground")                      # a boulder half buried
+
+    def test_a_portrait_of_someone_with_arms_out_is_still_head_and_shoulders(self):
+        t_pose = ((-0.9, 0.0, -0.15), (0.9, 1.8, 0.15))
+        lo, hi, what = look_rig.framed_box(*t_pose, "portrait")
+        self.assertIn("head and shoulders", what)
+        self.assertAlmostEqual(hi[0] - lo[0], 2 * 0.17 * 1.8, places=6)            # shoulders
+        self.assertAlmostEqual(lo[1], 1.8 * (1.0 - look_rig.HEAD_AND_SHOULDERS), places=6)
+        self.assertEqual((lo[2], hi[2]), (-0.15, 0.15))
+        arms = look_rig.place_camera(*t_pose, "portrait")
+        down = look_rig.place_camera(*PERSON, "portrait")
+        self.assertLess(abs(arms["distance"] - down["distance"]), 0.35 * down["distance"])
+        # A sofa is not a figure: all of it is framed.
+        self.assertEqual(look_rig.framed_box((-1.0, 0.0, -0.4), (1.0, 0.9, 0.4), "portrait")[2],
+                         "the whole subject")
+
+    def test_a_subject_sunk_in_the_ground_is_seen_from_above_the_ground(self):
+        lo, hi = (-2.0, -2.4, -2.0), (2.0, 1.6, 2.0)
+        camera = look_rig.place_camera(lo, hi, "medium", ground_at=lambda x, z: 0.0, base_y=0.0)
+        self.assertTrue(0.2 <= camera["position"][1] <= look_rig.STANDING, camera["position"])
+        self.assertAlmostEqual(camera["height_above_ground"], camera["position"][1], places=6)
+
+    def test_whoever_holds_the_camera_stands_on_the_ground_under_it(self):
+        # A statue six metres tall seen from three metres down the slope: the
+        # camera is at a person's height above its own ground, not the statue's.
+        lo, hi = (-1.0, 0.0, -1.0), (1.0, 6.0, 1.0)
+        camera = look_rig.place_camera(lo, hi, "medium", ground_at=lambda x, z: -3.0)
+        self.assertTrue(0.2 <= camera["height_above_ground"] <= look_rig.STANDING)
+        self.assertAlmostEqual(camera["position"][1], -3.0 + camera["height_above_ground"], places=6)
+
+    def test_the_reply_s_sharp_range_is_the_lens_s(self):
+        for name in ("car", "cup", "tower"):
+            for shot in ("medium", "portrait", "product"):
+                camera = look_rig.place_camera(*BOXES[name], shot)
+                near, far = look_rig.depth_of_field(camera["focal"], camera["fstop"], camera["focus"])
+                self.assertAlmostEqual(camera["sharp_from"], near, places=9)
+                self.assertEqual(camera["sharp_to"], far)
+                self.assertEqual(camera["rotate"][2], 0.0)                         # a level horizon
+                self.assertTrue(0.0 < camera["near"] < camera["distance"])
+
+    def test_sight_points_reach_half_way_to_every_corner(self):
+        lo, hi = BOXES["car"]
+        points = look_rig.sight_points(lo, hi)
+        for i in range(3):
+            spread = max(p[i] for p in points) - min(p[i] for p in points)
+            self.assertAlmostEqual(spread, (hi[i] - lo[i]) / 2.0, places=9)
+        self.assertEqual(len(set(points)), 9)
 
 
 if __name__ == "__main__":

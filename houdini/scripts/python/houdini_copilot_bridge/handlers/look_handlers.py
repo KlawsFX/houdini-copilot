@@ -9,15 +9,19 @@ blur on. The numbers come from look_rig; this file reads the scene and makes
 nodes, in /stage (Solaris, Karma) or in /obj, whichever the scene is built in.
 
 It reads before it writes: nothing is touched until the subject is found and
-the shot is worked out. Every node it makes carries the TAG user data, so a
-second call replaces the rig and nothing else, and the user's own lights,
-cameras and render settings are left as they are and named in the reply.
+the shot is worked out, and a build that fails is put back. Every node it makes
+carries the TAG user data, so a second call replaces the rig and nothing
+else, and the user's own lights, cameras and render settings are left as
+they are and named in the reply.
 """
 
 from __future__ import annotations
 
 # Built-in
 import math
+import os
+import tempfile
+import time
 from typing import Any
 
 # Third-party
@@ -30,7 +34,7 @@ from houdini_copilot_bridge.dispatcher import register_handler
 PREFIX = "look_"
 TAG = "houdini_copilot_look_rig"
 # Prims an earlier rig left on a stage the display node still carries.
-RIG_PRIMS = ("/look/", "/lights/look_", "/cameras/look_")
+RIG_PRIMS = ("/look/", "/lights/look_", "/cameras/look_", "/Render/look_")
 # Distant light intensities. The Karma physical sky gives its own sun about
 # 1.33 when it stands high, so an object-level sun is set to match. A night
 # shot is exposed about two stops under a day one, not at the moon's true
@@ -42,7 +46,8 @@ OVERCAST_STOPS = 1.75
 SKY_BLUE, NIGHT_BLUE, CLOUD = (0.55, 0.7, 1.0), (0.1, 0.15, 0.3), (0.85, 0.9, 1.0)
 KEY = 0.6                       # studio key intensity per square metre of distance
 RESOLUTION = (1920, 1080)
-FRAMES = 5                      # how many frames of a moving subject are measured
+FRAMES = 13                     # how many frames of a moving subject are measured
+BUDGET = 5.0                    # seconds that measuring may take (a simulation cooks)
 SIDES = (45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0)   # tried when the view is blocked
 
 
@@ -59,8 +64,12 @@ def _union(boxes):
             [max(b[1][i] for b in boxes) for i in range(3)])
 
 
+def _size(box):
+    return tuple(box[1][i] - box[0][i] for i in range(3))
+
+
 def _all_flat(boxes) -> bool:
-    return all(look_rig.is_flat(tuple(hi[i] - lo[i] for i in range(3))) for lo, hi in boxes)
+    return all(look_rig.lies_flat(_size(box)) for box in boxes)
 
 
 def _scaled(box, factor: float):
@@ -93,31 +102,40 @@ def _geo_box(geo, matrix):
 
 
 def _frames() -> list[float]:
-    """Frames spread over the playbar range."""
+    """Frames spread over the playback range, in order."""
     try:
         first, last = (hou.hscriptExpression("$RFSTART"), hou.hscriptExpression("$RFEND"))
     except Exception:
         first = last = hou.frame()
     if last <= first:
         return [hou.frame()]
-    return [first + (last - first) * i / (FRAMES - 1.0) for i in range(FRAMES)]
+    count = int(min(FRAMES, last - first + 1))
+    return [round(first + (last - first) * i / (count - 1.0)) for i in range(count)]
 
 
-def _over_time(now, boxes_at) -> tuple[Any, list | None]:
-    """The subject's box over the frame range, and that range when the
-    subject leaves the box it has now. boxes_at(frame) -> box."""
+def _over_time(now, box_at) -> tuple[Any, list | None, str]:
+    """The subject's box over the frame range, that range when the subject
+    leaves the box it has now, and what to say when looking took too long.
+    box_at(frame) -> box."""
     frames = _frames()
     if len(frames) < 2:
-        return now, None
-    try:
-        whole = _union([now] + [boxes_at(frame) for frame in frames])
-    except Exception:
-        return now, None
-    size = max(max(now[1][i] - now[0][i] for i in range(3)), 1e-6)
-    grown = max((whole[1][i] - whole[0][i]) - (now[1][i] - now[0][i]) for i in range(3))
-    if grown <= 0.1 * size:
-        return now, None
-    return whole, [round(frames[0], 2), round(frames[-1], 2)]
+        return now, None, ""
+    started, seen, reached, said = time.monotonic(), [now], frames[0], ""
+    for frame in frames:
+        try:
+            seen.append(box_at(frame))
+        except Exception:
+            break
+        reached = frame
+        if time.monotonic() - started > BUDGET and frame != frames[-1]:
+            said = ("Measuring the subject over time was slow (a simulation cooks as it "
+                    f"goes): only frames up to {frame:g} were looked at.")
+            break
+    whole = _union(seen)
+    grown = max(a - b for a, b in zip(_size(whole), _size(now)))
+    if grown <= 0.1 * max(max(_size(now)), 1e-6):
+        return now, None, said
+    return whole, [frames[0], reached], said
 
 
 ###### Rays
@@ -125,30 +143,34 @@ def _over_time(now, boxes_at) -> tuple[Any, list | None]:
 class _Caster:
     """Rays against what the scene shows. Positions and distances are in
     metres. The subject's own surfaces are passed through, unless it is its
-    own ground (a terrain), and so is what a render does not show."""
+    own ground (a terrain)."""
 
     def __init__(self, unit: float):
         self.unit = unit
         self.parts = []
         self.through_subject = True
 
-    def add(self, geo, matrix, is_subject) -> None:
-        """is_subject(prim number): True, False, or None for a prim to ignore."""
-        self.parts.append((geo, matrix, matrix.inverted(), is_subject))
+    def add(self, geo, matrix, mine: bool) -> None:
+        """mine: the geometry is the subject's."""
+        self.parts.append((geo, matrix, matrix.inverted(), mine))
 
-    def hits(self, origin, direction, first: bool = True) -> list[float]:
-        """How far along the direction the ray meets the scene, nearest first."""
+    def hits(self, origin, direction, first: bool = True) -> list[tuple[float, bool]]:
+        """Where the ray meets the scene, nearest first: how far along the
+        direction, and whether the surface there faces up."""
         start = hou.Vector3(origin) * (1.0 / self.unit)
         step = hou.Vector3(direction).normalized()
         found = []
-        for geo, matrix, inverse, is_subject in self.parts:
+        for geo, matrix, inverse, mine in self.parts:
+            if mine and self.through_subject:
+                continue
             at = start * inverse
             along = (start + step) * inverse - at
             if along.length() < 1e-12:
                 continue
+            normals = inverse.transposed()
             # Past each surface by a hair, in the object's own units.
             gap = along.length() * max(1e-3, 1e-5 * start.length())
-            for _ in range(64):
+            for _ in range(1 if first else 256):
                 where, normal, uvw = hou.Vector3(), hou.Vector3(), hou.Vector3()
                 try:
                     prim = geo.intersect(at, along, where, normal, uvw, min_hit=gap)
@@ -156,27 +178,36 @@ class _Caster:
                     break
                 if prim < 0:
                     break
-                kind = is_subject(prim)
-                if kind is False or (kind is True and not self.through_subject):
-                    found.append(((where * matrix) - start).length() * self.unit)
-                    if first:
-                        break
+                found.append((((where * matrix) - start).length() * self.unit,
+                              normal.multiplyAsDir(normals)[1] > 0.0))
                 at = where
         return sorted(found)
 
-    def below(self, x: float, z: float, top: float) -> list[float]:
-        """The heights of the surfaces under (x, z), from `top` down."""
-        return [top - distance for distance in self.hits((x, top, z), (0.0, -1.0, 0.0), False)]
+    def below(self, x: float, z: float, top: float) -> list[tuple[float, bool]]:
+        """The surfaces under (x, z) from `top` down: height, and facing up."""
+        return [(top - distance, up)
+                for distance, up in self.hits((x, top, z), (0.0, -1.0, 0.0), False)]
 
     def free(self, origin, direction) -> float | None:
         """How far the way is clear from origin along direction."""
         found = self.hits(origin, direction)
-        return found[0] if found else None
+        return found[0][0] if found else None
 
     def blocked(self, origin, target) -> bool:
         offset = hou.Vector3(target) - hou.Vector3(origin)
         clear = self.free(origin, offset)
         return clear is not None and clear < offset.length() * 0.98
+
+
+def _ground(surfaces, near: float, highest: bool):
+    """The ground among the surfaces under a point. Ground faces up (the
+    underside of a solid terrain does not). On a terrain it is the top one;
+    otherwise the one nearest the level the subject stands on, not a roof or
+    a canopy over the camera."""
+    if not surfaces:
+        return None
+    heights = [height for height, up in surfaces if up] or [height for height, _ in surfaces]
+    return max(heights) if highest else min(heights, key=lambda y: abs(y - near))
 
 
 def _polygons(geo):
@@ -210,6 +241,15 @@ def _shown_geometry(node):
         return None
 
 
+def _lit(node) -> bool:
+    """A light object that is on and gives light."""
+    for name in ("light_enable", "light_intensity"):
+        parm = node.parm(name)
+        if parm is not None and not parm.eval():
+            return False
+    return True
+
+
 def _obj_subject(path: str) -> list:
     """(object, SOP) pairs a subject path stands for: one object, one SOP,
     or every geometry object under a subnet."""
@@ -241,7 +281,8 @@ def _read_obj(subject: str) -> dict | None:
                 shown[node.path()] = (node, geo)
     notes = []
     if subject:
-        pairs = [pair for path in subject.replace(",", " ").split() for pair in _obj_subject(path)]
+        names = subject.replace(",", " ").split()
+        pairs = [pair for path in names for pair in _obj_subject(path)]
         hidden = sorted({node.path() for node, _ in pairs if not node.isObjectDisplayed()})
         if hidden:
             notes.append("The subject is hidden and will not render: " + ", ".join(hidden) + ".")
@@ -253,33 +294,34 @@ def _read_obj(subject: str) -> dict | None:
         names = look_rig.guess_subject(boxes)
         pairs = [(shown[name][0], shown[name][0].displayNode()) for name in names]
         guessed = True
-    if not shown and not pairs:
-        return None
 
-    def box_at(frame=None):
-        if frame is None:
-            return _union(_geo_box(sop.geometry(), node.worldTransform()) for node, sop in pairs)
+    def box_at(frame):
         return _union(_geo_box(sop.geometryAtFrame(frame),
                                node.worldTransformAtTime(hou.frameToTime(frame)))
                       for node, sop in pairs)
 
-    now, moving = box_at(), None
+    parts = [_geo_box(sop.geometry(), node.worldTransform()) for node, sop in pairs]
+    now = whole = _union(parts)
+    moving = None
     if any(node.isTimeDependent() or sop.isTimeDependent() for node, sop in pairs):
-        now, moving = _over_time(now, box_at)
+        whole, moving, said = _over_time(now, box_at)
+        if said:
+            notes.append(said)
     mine = {node.path() for node, _ in pairs}
-    flat = _all_flat(_geo_box(sop.geometry(), node.worldTransform()) for node, sop in pairs)
     caster = _Caster(unit)
     for path, (node, geo) in shown.items():
-        caster.add(_polygons(geo), node.worldTransform(), lambda prim, kind=path in mine: kind)
-    everything = [_geo_box(geo, node.worldTransform()) for node, geo in shown.values()] + [now]
+        caster.add(_polygons(geo), node.worldTransform(), path in mine)
+    everything = [_geo_box(geo, node.worldTransform()) for node, geo in shown.values()] + [whole]
     others = [node for node in headless_capture._objects() if not _is_rig(node)]
     return {
         "context": "obj", "unit": unit, "notes": notes, "guessed": guessed, "moving": moving,
-        "flat": flat,
-        "subject": _scaled(now, unit), "scene": _scaled(_union(everything), unit),
-        "subject_names": sorted(mine), "caster": caster,
+        "flat": _all_flat(parts),
+        "subject": _scaled(whole, unit), "subject_now": _scaled(now, unit),
+        "scene": _scaled(_union(everything), unit),
+        "subject_names": sorted(names), "caster": caster,
         "lights": sorted(node.path() for node in others if node.isObjectDisplayed()
-                         and headless_capture._kind(node) in headless_capture.LIGHT_TYPES),
+                         and headless_capture._kind(node) in headless_capture.LIGHT_TYPES
+                         and _lit(node)),
         "cameras": sorted(node.path() for node in others
                           if headless_capture._kind(node) == "cam"),
         "settings": [],
@@ -297,10 +339,23 @@ def _stage_base(stage_net):
     return node
 
 
+def _walk(stage):
+    """Every prim a render can show: into instances, but not into the
+    prototypes a point instancer keeps under itself."""
+    from pxr import Usd, UsdGeom
+    walk = iter(Usd.PrimRange(stage.GetPseudoRoot(), Usd.TraverseInstanceProxies()))
+    for prim in walk:
+        yield prim
+        if prim.IsA(UsdGeom.PointInstancer):
+            walk.PruneChildren()
+
+
 def _read_stage(base, subject: str) -> dict | None:
     from pxr import Usd, UsdGeom, UsdLux, UsdRender
     stage = base.stage()
-    time = Usd.TimeCode(hou.frame())
+    if stage is None:
+        return None
+    time_now = Usd.TimeCode(hou.frame())
     # A rig further up the chain, under nodes added since: its prims are not the scene's.
     old_rig = any(_is_rig(node) for node in base.parent().children())
 
@@ -319,19 +374,31 @@ def _read_stage(base, subject: str) -> dict | None:
         return (UsdGeom.BBoxCache(at, [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]),
                 UsdGeom.XformCache(at))
 
-    bounds, transforms = caches(time)
-    drawn, boxes, ignored = {}, {}, set()
-    for prim in stage.Traverse():
+    bounds, transforms = caches(time_now)
+    boxes, ignored, lights, cameras, settings = {}, set(), [], [], []
+    for prim in _walk(stage):
+        path = str(prim.GetPath())
+        if from_rig(path):
+            if prim.IsA(UsdGeom.Gprim):
+                ignored.add(path)
+            continue
+        if prim.IsA(UsdGeom.Camera):
+            cameras.append(path)
+        elif prim.IsA(UsdRender.Settings):
+            settings.append(path)
+        elif prim.HasAPI(UsdLux.LightAPI):
+            # A light that is hidden or turned down to nothing lights nothing.
+            if (UsdGeom.Imageable(prim).ComputeVisibility(time_now) != UsdGeom.Tokens.invisible
+                    and UsdLux.LightAPI(prim).GetIntensityAttr().Get(time_now) != 0.0):
+                lights.append(path)
         if not (prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer)):
             continue
-        path = str(prim.GetPath())
-        if (from_rig(path) or headless_capture._prim_not_rendered(prim, time)
-                or headless_capture._is_fog(prim)):
+        if headless_capture._prim_not_rendered(prim, time_now) or headless_capture._is_fog(prim):
             ignored.add(path)
             continue
-        box = prim_box(prim, time, bounds, transforms)
+        box = prim_box(prim, time_now, bounds, transforms)
         if box is not None:
-            drawn[path], boxes[path] = prim, box
+            boxes[path] = box
     if not boxes:
         return None
     if UsdGeom.GetStageUpAxis(stage) != UsdGeom.Tokens.y:
@@ -355,17 +422,21 @@ def _read_stage(base, subject: str) -> dict | None:
         roots = names = look_rig.guess_subject(boxes)
         guessed = True
 
+    # Animation written into the stage is read at other times; animation the
+    # nodes make needs the stage cooked at other frames.
+    cooks = base.isTimeDependent()
+
     def box_at(frame):
         at = Usd.TimeCode(frame)
+        source = base.stage(frame=frame) if cooks else stage    # the playbar stays put
         cache = caches(at)
-        found = [prim_box(drawn[name], at, *cache) for name in names]
+        found = [prim_box(source.GetPrimAtPath(name), at, *cache) for name in names]
         return _union(box for box in found if box is not None)
 
     now = _union(boxes[name] for name in names)
-    now, moving = _over_time(now, box_at)
-    if base.isTimeDependent() and moving is None:
-        notes.append("The stage's nodes are animated: the rig fits frame "
-                     f"{hou.frame():g} only.")
+    whole, moving, said = _over_time(now, box_at)
+    if said:
+        notes.append(said)
 
     caster = _Caster(unit)
     with hou.undos.disabler():
@@ -377,39 +448,34 @@ def _read_stage(base, subject: str) -> dict | None:
             polygons = loader.createNode("unpackusd")
             polygons.setInput(0, packed)
             _set(polygons, {"output": "polygons", "limititerations": 0})
-            geo = polygons.geometry().freeze()
-            paths = geo.primStringAttribValues("path") if geo.findPrimAttrib("path") else ()
-            kinds: dict[str, Any] = {}
+            everything = polygons.geometry()
+            # Two geometries, the subject's and the rest, so no ray has to
+            # be walked through the subject surface by surface.
+            def under(paths) -> str:
+                return " ".join(f'@path="{path}" @path="{path}/*"' for path in sorted(paths))
 
-            def is_subject(prim: int):
-                path = paths[prim] if prim < len(paths) else ""
-                if path not in kinds:
-                    inside = lambda root: path == root or path.startswith(root + "/")  # noqa: E731
-                    kinds[path] = None if any(inside(root) for root in ignored) else any(
-                        inside(root) for root in roots)
-                return kinds[path]
-
-            caster.add(geo, hou.hmath.identityTransform(), is_subject)
+            scenery = hou.Geometry(everything)
+            if roots or ignored:
+                scenery.deletePrims(scenery.globPrims(under(set(roots) | ignored)))
+            caster.add(scenery, hou.hmath.identityTransform(), False)
+            own = hou.Geometry(everything)
+            if own.findPrimAttrib("path") is not None and roots:
+                keep = {prim.number() for prim in own.globPrims(under(roots))}
+                own.deletePrims([prim for prim in own.prims() if prim.number() not in keep])
+                caster.add(own, hou.hmath.identityTransform(), True)
         except Exception:
             notes.append("The stage could not be turned into polygons to look for the ground "
                          "and for what blocks the view: both went unchecked.")
         finally:
             loader.destroy()
 
-    def paths_of(test) -> list[str]:
-        return sorted(str(prim.GetPath()) for prim in stage.Traverse()
-                      if test(prim) and not from_rig(str(prim.GetPath())))
-
     return {
         "context": "solaris", "unit": unit, "notes": notes, "guessed": guessed,
         "moving": moving, "base": base, "flat": _all_flat(boxes[name] for name in names),
-        "subject": _scaled(now, unit), "scene": _scaled(_union(boxes.values()), unit),
+        "subject": _scaled(whole, unit), "subject_now": _scaled(now, unit),
+        "scene": _scaled(_union(boxes.values()), unit),
         "subject_names": sorted(roots), "caster": caster,
-        "lights": paths_of(lambda prim: prim.HasAPI(UsdLux.LightAPI)
-                           and UsdGeom.Imageable(prim).ComputeVisibility(time)
-                           != UsdGeom.Tokens.invisible),
-        "cameras": paths_of(lambda prim: prim.IsA(UsdGeom.Camera)),
-        "settings": paths_of(lambda prim: prim.IsA(UsdRender.Settings)),
+        "lights": sorted(lights), "cameras": sorted(cameras), "settings": sorted(settings),
     }
 
 
@@ -423,8 +489,10 @@ def _set(node, values: dict) -> None:
         target.set(value)
 
 
-def _clear_rigs() -> None:
-    """Remove what an earlier call made, in both contexts, and nothing else."""
+def _clear_rigs() -> bool:
+    """Remove what an earlier call made, in both contexts, and nothing else.
+    True when there was something to remove."""
+    cleared = False
     stage_net = hou.node("/stage")
     if stage_net is not None:
         doomed = [node for node in stage_net.children() if _is_rig(node)]
@@ -441,9 +509,53 @@ def _clear_rigs() -> None:
                         link.outputNode().setInput(link.inputIndex(), before)
             for node in doomed:
                 node.destroy()
+            cleared = True
     for node in hou.node("/obj").children():
         if _is_rig(node):
             node.destroy()
+            cleared = True
+    return cleared
+
+
+def _keep() -> dict:
+    """What a failed build needs to put both networks back as they were: the
+    rig that is there, saved to a file, and every node's wiring. Undo is not
+    relied on: it can be off, and it would leave the failed build to redo."""
+    kept: dict = {"rigs": [], "wires": {}, "display": None}
+    for net in (hou.node("/stage"), hou.node("/obj")):
+        if net is None:
+            continue
+        rig = [node for node in net.children() if _is_rig(node)]
+        if rig:
+            handle, path = tempfile.mkstemp(suffix=".cpio")
+            os.close(handle)
+            net.saveItemsToFile(rig, path)
+            kept["rigs"].append((net.path(), path))
+        for node in net.children():
+            kept["wires"][node.path()] = [
+                (link.inputIndex(), link.inputNode().path(), link.outputIndex())
+                for link in node.inputConnections()]
+    stage_net = hou.node("/stage")
+    if stage_net is not None and stage_net.displayNode() is not None:
+        kept["display"] = stage_net.displayNode().path()
+    return kept
+
+
+def _put_back(kept: dict) -> None:
+    for net in (hou.node("/stage"), hou.node("/obj")):
+        for node in net.children() if net is not None else ():
+            if _is_rig(node):
+                node.destroy()
+    for net, path in kept["rigs"]:
+        hou.node(net).loadItemsFromFile(path)
+    for path, wires in kept["wires"].items():
+        node = hou.node(path)
+        for index, source, output in wires if node is not None else ():
+            feeder, inputs = hou.node(source), node.inputs()
+            if feeder is not None and (index >= len(inputs) or inputs[index] != feeder):
+                node.setInput(index, feeder, output)
+    if kept["display"] and hou.node(kept["display"]) is not None:
+        hou.node(kept["display"]).setDisplayFlag(True)
 
 
 def _ground_size(camera: dict) -> float:
@@ -512,11 +624,14 @@ def _obj_rig(plan: dict, made: list, lights: list) -> None:
 
 
 def _stage_rig(plan: dict, made: list, lights: list) -> None:
+    from pxr import Usd, UsdLux
     base = plan["base"]
     stage_net = base.parent()
     camera, lighting, per_metre = plan["camera"], plan["lighting"], 1.0 / plan["unit"]
     intensity, exposure = "xn__inputsintensity_i0a", "xn__inputsexposure_vya"
     warmth = {"xn__inputsenableColorTemperature_omb": 1}
+    # What reads from the display node (a render node, later edits) reads from the rig.
+    readers = [(link.outputNode(), link.inputIndex()) for link in base.outputConnections()]
 
     def add(kind, name, values):
         node = stage_net.createNode(kind, PREFIX + name)
@@ -585,8 +700,8 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
         if lighting != "overcast":
             # The sky dims its sun as it sinks, as the real one does, and a
             # photographer opens up to match: expose the low sun like a high one.
-            from pxr import UsdLux
-            suns = [UsdLux.LightAPI(prim).GetIntensityAttr().Get()
+            at = Usd.TimeCode(hou.frame())
+            suns = [UsdLux.LightAPI(prim).GetIntensityAttr().Get(at)
                     for prim in node.stage().Traverse() if prim.GetTypeName() == "DistantLight"
                     and str(prim.GetPath()).startswith("/lights/look_sky")]
             if suns and suns[0]:
@@ -597,16 +712,21 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
         lights[-1]["exposure_stops"] = stops
     if plan["haze"]:
         lo, hi = _union([plan["scene"], (camera["position"], camera["position"])])
+        span = max(hi[i] - lo[i] for i in range(3)) * 1.2
+        plan["haze_density"] = look_rig.haze_density(camera["distance"], span)
         add("karmafogbox", "haze", {
             "primpath": "/look/haze", "phase": 0.5,
             # Per metre, so per scene unit it is thinner on a stage in centimetres.
-            "density": plan["haze"] * plan["unit"],
-            "scale": max(hi[i] - lo[i] for i in range(3)) * 1.2 * per_metre,
+            "density": plan["haze_density"] * plan["unit"],
+            "scale": span * per_metre,
             "t": tuple((lo[i] + hi[i]) / 2.0 * per_metre for i in range(3))})
     if not plan["settings"]:
         add("karmarendersettings", "render", {
             "camera": "/cameras/look_cam", "resolutionx": RESOLUTION[0],
             "enabledof": 1, "enablemblur": 1})
+    for reader, index in readers:
+        reader.setInput(index, made[-1])
+    plan["readers"] = [reader.path() for reader, _ in readers]
     made[-1].setDisplayFlag(True)
 
 
@@ -616,82 +736,102 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
           ground: str) -> dict:
     """Work the shot out from what was read. Touches nothing."""
     lo, hi = read["subject"]
-    size = tuple(hi[i] - lo[i] for i in range(3))
+    size = _size(read["subject"])
     caster: _Caster = read["caster"]
     notes = read["notes"]
-    # A terrain is its own ground. A row of houses is as wide and low, and is not.
-    terrain = look_rig.is_terrain(size) and read["flat"]
-    caster.through_subject = not terrain
 
-    # What the subject stands on: look down from inside it, at five places.
-    middle = lo[1] + 0.5 * size[1]
+    # What the subject stands on: look down through it at five places, from
+    # its top, for the other surface in its lower three quarters that is
+    # nearest its base (a boulder can be half in the ground; a tower can go
+    # up through a canopy, which does not hold it).
+    caster.through_subject = True
     spots = [(lo[0] + size[0] * a, lo[2] + size[2] * b)
              for a, b in ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))]
     gaps = []
     for x, z in spots:
-        under = caster.below(x, z, middle)
-        gaps.append(lo[1] - max(under) if under else None)
-    standing = "ground" if terrain else look_rig.stands_on(gaps, size[1], lo[1])
+        under = [height for height, _ in caster.below(x, z, hi[1] + 1e-3)
+                 if height <= lo[1] + 0.75 * size[1]]
+        gaps.append(lo[1] - min(under, key=lambda height: abs(height - lo[1]))
+                    if under else None)
+    standing = look_rig.stands_on(gaps, size[1], lo[1])
+    # A terrain is its own ground. A row of houses is as wide and low, and
+    # so is an aircraft overhead: neither is.
+    terrain = look_rig.is_terrain(size) and read["flat"] and standing != "air"
+    caster.through_subject = not terrain
+    if terrain:
+        standing = "itself"
     airborne = standing == "air"
+    level = lo[1]                           # the level the subject stands on
+    if standing == "ground":
+        held = sorted(gap for gap in gaps if gap is not None
+                      and gap <= max(0.05 * size[1], 0.02))
+        level = max(lo[1], lo[1] - held[len(held) // 2])
     add_ground = ground == "yes" or (ground == "auto" and standing == "nothing")
     ground_y = None
     if add_ground:
         # A hair under a floor that is already there, so the two do not flicker.
-        ground_y = lo[1] - (max(1e-3, 1e-3 * size[1]) if standing == "ground" else 0.0)
+        ground_y = level - (max(1e-3, 1e-3 * size[1]) if standing in ("ground", "itself")
+                            else 0.0)
 
     top = read["scene"][1][1] + 1.0
 
     def ground_at(x: float, z: float):
-        heights = caster.below(x, z, top)
+        surfaces = caster.below(x, z, top)
         if ground_y is not None:
-            heights.append(ground_y)
-        if not heights:
-            return None
-        # A terrain is stood on; otherwise the ground is the surface nearest
-        # the subject's base, not a roof or a canopy over the camera.
-        return max(heights) if terrain else min(heights, key=lambda y: abs(y - lo[1]))
+            surfaces.append((ground_y, True))
+        return _ground(surfaces, level, terrain)
 
-    chosen_shot = look_rig.pick_shot(size) if shot == "auto" else shot
+    chosen_shot = look_rig.pick_shot(_size(read["subject_now"])) if shot == "auto" else shot
 
     def place(side: float, **more):
         return look_rig.place_camera(lo, hi, chosen_shot, side, scene=read["scene"],
                                      ground_at=None if airborne else ground_at,
-                                     airborne=airborne, **more)
+                                     airborne=airborne, base_y=level, **more)
 
-    def blocked(camera: dict) -> int:
-        flo, fhi, _ = look_rig.framed_box(lo, hi, chosen_shot)
-        points = look_rig.sight_points(flo, fhi)
-        hidden = [caster.blocked(camera["position"], point) for point in points]
-        return len(points) if hidden[0] else sum(hidden)
+    # What the camera must see: the framed part of the subject that is above ground.
+    flo, fhi, _ = look_rig.framed_box(lo, hi, chosen_shot)
+    seen = look_rig.sight_points((flo[0], max(flo[1], min(level, fhi[1] - 1e-3)), flo[2]), fhi)
+
+    def hidden(camera: dict) -> bool:
+        blocked = [caster.blocked(camera["position"], point) for point in seen]
+        return blocked[0] or sum(blocked) * 2 >= len(seen)
 
     camera = place(view_from)
     enclosed = False
-    if not terrain and blocked(camera) * 2 >= 9:
+    if not terrain and hidden(camera):
         for turn in SIDES:
             other = place(view_from + turn)
-            if blocked(other) * 2 < 9:
+            if not hidden(other):
                 camera = other
                 notes.append(f"The view from {view_from:g} degrees was blocked by other "
                              f"geometry: the camera stands at {view_from + turn:g} instead.")
                 break
         else:
-            # Walls on every side: the camera goes inside them, on the side
-            # with the most room, with as wide a lens as it takes.
-            enclosed = True
-            centre = camera["target"]
+            # A room has walls on most sides with space to stand between
+            # them and the subject; a shell wrapped round the subject, or a
+            # canopy over it, is not one.
             room = {}
             for turn in (0.0,) + SIDES:
                 side = math.radians(view_from + turn)
-                clear = caster.free(centre, (math.sin(side), 0.0, math.cos(side)))
-                room[view_from + turn] = float("inf") if clear is None else clear
-            best = max(room, key=room.get)
-            camera = place(best, max_distance=room[best] * 0.85)
-            notes.append(
-                "The subject is enclosed (a room): the camera stands inside, "
-                f"{camera['distance']:.2f} m from it with a {camera['focal']:g} mm lens"
-                + (", and that is too near to hold all of it" if camera["cut"] else "")
-                + ". A sun and sky outside reach it only through openings: light an "
-                "interior through its windows or with its own lamps.")
+                clear = caster.free(seen[0], (math.sin(side), 0.0, math.cos(side)))
+                if clear is not None:
+                    room[view_from + turn] = clear
+            footprint = math.hypot(fhi[0] - flo[0], fhi[2] - flo[2]) / 2.0
+            if len(room) >= 6 and max(room.values()) * 0.85 >= 2.0 * footprint:
+                enclosed = True
+                best = max(room, key=room.get)
+                camera = place(best, max_distance=room[best] * 0.85)
+                notes.append(
+                    "The subject is enclosed (a room): the camera stands inside, "
+                    f"{camera['distance']:.2f} m from it with a {camera['focal']:g} mm lens"
+                    + (", and that is too near to hold all of it" if camera["cut"] else "")
+                    + ". A sun and sky outside reach it only through openings: light an "
+                    "interior through its windows or with its own lamps.")
+            else:
+                notes.append(
+                    "Other geometry hides much of the subject from every side tried, so the "
+                    "camera was left where it was first placed. Look at the capture: move or "
+                    "hide what is in the way, or name it as part of the subject.")
 
     chosen_light = look_rig.SHOTS[chosen_shot]["lighting"] if lighting == "auto" else lighting
     if enclosed and lighting == "auto":
@@ -699,23 +839,25 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     if read["lights"] and lighting == "auto":
         chosen_light = None                 # the scene is lit already: add no second key
     recipe = look_rig.LIGHTING[chosen_light] if chosen_light else None
+    side = look_rig.key_side(camera["view_from"]) if sun_side == "auto" else sun_side
     if recipe and recipe["angle"] is not None:
+        # sun_azimuth's plain form puts the sun on the camera's right.
         camera["sun_azimuth"] = look_rig.sun_azimuth(
-            camera["bearing"], recipe["angle"], mirrored=sun_side == "right")
+            camera["bearing"], recipe["angle"], mirrored=side == "left")
     studio = []
     if chosen_light == "studio":
-        for lamp in look_rig.studio_lights(camera):
+        for lamp in look_rig.studio_lights(camera, side):
             clear = caster.free(camera["target"], lamp["towards"])
             if clear is not None and clear < lamp["distance"] / 0.85:
                 lamp = look_rig.move_light(lamp, clear * 0.85)    # inside the walls
             studio.append(lamp)
     return {
         "context": read["context"], "unit": read["unit"], "base": read.get("base"),
-        "camera": camera, "shot": chosen_shot, "lighting": chosen_light, "size": size,
+        "camera": camera, "shot": chosen_shot, "lighting": chosen_light,
         "ground_y": ground_y, "standing": standing, "enclosed": enclosed, "studio": studio,
-        "scene": read["scene"], "settings": read["settings"],
-        "haze": look_rig.haze_density(camera["distance"])
-        if recipe and recipe["haze"] and read["context"] == "solaris" else 0.0,
+        "scene": read["scene"], "settings": read["settings"], "side": side,
+        "haze": bool(recipe and recipe["haze"] and read["context"] == "solaris"),
+        "haze_density": 0.0, "readers": [],
     }
 
 
@@ -725,7 +867,7 @@ def _setup_look_rig(
     shot: str = "auto",
     lighting: str = "auto",
     view_from: float = 25.0,
-    sun_side: str = "left",
+    sun_side: str = "auto",
     ground: str = "auto",
     context: str = "auto",
     **_: Any,
@@ -741,7 +883,9 @@ def _setup_look_rig(
             one of look_rig.LIGHTING, which adds lights whatever is there.
         view_from: The side the camera stands on, in degrees around the
             subject from its front (+Z), positive towards +X.
-        sun_side: "left" or "right" of the camera.
+        sun_side: The side of the picture the key light comes from: "left",
+            "right", or "auto" for the side that lights the face the camera
+            mostly sees.
         ground: "auto" adds a ground only when nothing holds the subject up;
             "yes" and "no" decide it.
         context: "auto", "solaris" or "obj".
@@ -753,15 +897,15 @@ def _setup_look_rig(
             f"Unknown lighting '{lighting}'. One of: auto, {', '.join(look_rig.LIGHTING)}.")
     if ground not in ("auto", "yes", "no") or context not in ("auto", "solaris", "obj"):
         raise ValueError("ground is auto, yes or no; context is auto, solaris or obj.")
-    if sun_side not in ("left", "right"):
-        raise ValueError("sun_side is left or right.")
+    if sun_side not in ("auto", "left", "right"):
+        raise ValueError("sun_side is auto, left or right.")
     try:
         view_from = float(view_from)
     except (TypeError, ValueError):
         raise ValueError("view_from is a number of degrees around the subject from its "
                          "front (+Z), positive towards +X.") from None
 
-    # Read and work everything out first: a call that fails changes nothing.
+    # Read and work everything out first: a call that cannot work changes nothing.
     stage_net = hou.node("/stage")
     base = _stage_base(stage_net) if stage_net is not None else None
     named = subject.replace(",", " ").split()
@@ -771,11 +915,15 @@ def _setup_look_rig(
         context = "obj"                     # the subject says which scene is meant
     read = _read_stage(base, subject) if base is not None and context != "obj" else None
     if read is None:
+        broken = (f" Its display node {base.path()} has errors and gives no stage: "
+                  + "; ".join(base.errors())[:300] if base is not None and base.errors() else "")
         if context == "solaris":
-            raise ValueError("The stage at /stage's display node holds no geometry to light.")
+            raise ValueError("The stage at /stage's display node holds no geometry to light."
+                             + broken)
         read = _read_obj(subject)
         if read is None:
-            raise ValueError("Nothing is displayed in /stage or /obj to build a look rig for.")
+            raise ValueError("Nothing is displayed in /stage or /obj to build a look rig for."
+                             + broken)
     plan = _plan(read, shot, lighting, view_from, sun_side, ground)
     solaris = plan["context"] == "solaris"
     camera = plan["camera"]
@@ -784,20 +932,21 @@ def _setup_look_rig(
 
     made: list = []
     lights: list = []
-    with hou.undos.group("Copilot: look rig"):
-        _clear_rigs()
-        try:
-            (_stage_rig if solaris else _obj_rig)(plan, made, lights)
-        except Exception:
-            for node in reversed(made):
-                try:
-                    node.destroy()
-                except hou.Error:
-                    pass
-            if solaris:
-                plan["base"].setDisplayFlag(True)
-            headless_capture.chosen_camera = ""
-            raise
+    kept = _keep()
+    try:
+        with hou.undos.group("Copilot: look rig"):
+            try:
+                _clear_rigs()
+                (_stage_rig if solaris else _obj_rig)(plan, made, lights)
+            except Exception:
+                _put_back(kept)             # the earlier rig included
+                raise
+    finally:
+        for _, path in kept["rigs"]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
     camera_path = "/cameras/look_cam" if solaris else next(
         node.path() for node in made if node.type().name().split("::")[0] == "cam")
     # Captures look through the new camera from here on.
@@ -824,8 +973,10 @@ def _setup_look_rig(
         "shot": plan["shot"],
         "lighting": plan["lighting"] or "none added: the scene's own lights are kept",
         "subject": read["subject_names"],
-        "subject_size_m": rounded(plan["size"]),
-        "subject_stands_on": {"ground": "a surface in the scene", "air": "nothing: it is in the air",
+        "subject_size_m": rounded(_size(read["subject_now"])),
+        "subject_stands_on": {"ground": "a surface in the scene",
+                              "itself": "itself: it is the ground",
+                              "air": "nothing: it is in the air",
                               "nothing": "nothing: it is at the world's floor"}[plan["standing"]],
         "camera": {
             "path": camera_path,
@@ -838,7 +989,9 @@ def _setup_look_rig(
             "distance_to_subject_m": round(camera["distance"], 3),
             # Measured down to the surface under the camera; null when there is none.
             "height_above_ground_m": None if height is None else round(height, 3),
-            "subject_fills_frame": round(camera["fills"], 2),
+            # Of the framed part; null when the camera is too near to hold it.
+            "subject_fills_frame": None if math.isinf(camera["fills"])
+            else round(camera["fills"], 2),
             "sharp_from_to_m": [round(camera["sharp_from"], 3),
                                 "infinity" if math.isinf(camera["sharp_to"])
                                 else round(camera["sharp_to"], 3)],
@@ -849,6 +1002,8 @@ def _setup_look_rig(
         "lights": lights,
         "nodes": [node.path() for node in made],
     }
+    if read["moving"]:
+        result["subject_path_size_m"] = rounded(_size(read["subject"]))
     if plan["unit"] != 1.0:
         result["scene_units"] = (f"1 unit is {plan['unit']:g} m: positions are in scene units, "
                                  "every _m field in metres")
@@ -858,6 +1013,7 @@ def _setup_look_rig(
     if recipe and recipe["angle"] is not None:
         result["key_light"] = {
             "kind": "moon" if plan["lighting"] == "night" else "sun",
+            "side_of_picture": plan["side"],
             "altitude_deg": recipe["altitude"],
             "angle_from_camera_deg": recipe["angle"],
             "solar_azimuth": round(camera["sun_azimuth"], 1),
@@ -865,13 +1021,14 @@ def _setup_look_rig(
         if not solaris or plan["lighting"] == "night":
             result["key_light"]["sky_fill_stops_under"] = recipe["fill_stops"]
     elif plan["lighting"] == "studio":
-        result["key_light"] = {"kind": "soft rectangle", "angle_from_camera_deg": 45,
-                               "fill_stops_under": 1.5, "rim": "behind, opposite the key"}
+        result["key_light"] = {"kind": "soft rectangle", "side_of_picture": plan["side"],
+                               "angle_from_camera_deg": 45, "fill_stops_under": 1.5,
+                               "rim": "behind the subject, on the fill's side"}
     elif plan["lighting"] == "overcast":
         result["key_light"] = {"kind": "overcast sky, no sun"}
     if solaris:
         result["display_node"] = made[-1].path()
-        result["haze_density_per_m"] = round(plan["haze"], 6) if plan["haze"] else 0
+        result["haze_density_per_m"] = round(plan["haze_density"], 6)
         result["depth_of_field_and_motion_blur"] = (
             "left to the scene's own render settings" if read["settings"]
             else "on, in look_render")
@@ -887,8 +1044,9 @@ def _setup_look_rig(
                      + ". Name the subject to be sure the shot is about the right thing.")
     if read["moving"]:
         notes.append(f"The subject moves over frames {read['moving'][0]:g} to "
-                     f"{read['moving'][1]:g}: the camera is still and holds its whole path. "
-                     "To follow it instead, give the camera a look-at and animate the focus.")
+                     f"{read['moving'][1]:g}: the camera is still and holds the path measured "
+                     f"at {FRAMES} frames of it, so the subject is small in frame. To follow "
+                     "it instead, give the camera a look-at and animate the focus.")
     if read["lights"]:
         notes.append(
             ("The scene already has lights, so none were added: " if plan["lighting"] is None
@@ -902,6 +1060,10 @@ def _setup_look_rig(
         notes.append("The stage has render settings (" + ", ".join(read["settings"][:4])
                      + "), left as they are: set their camera to /cameras/look_cam to render "
                      "through the rig's camera.")
+    if plan["readers"]:
+        notes.append("Nodes that read from " + plan["base"].path() + " now read from the rig's "
+                     "last node, so they get its camera and lights: "
+                     + ", ".join(plan["readers"][:6]) + ".")
     if plan["standing"] == "air" and plan["ground_y"] is None:
         notes.append("The subject hangs in the air: no ground was added, and the camera is "
                      "level with it rather than at eye height.")

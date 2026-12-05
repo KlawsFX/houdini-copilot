@@ -45,6 +45,7 @@ SHOTS = {
 # whole subject sharp, and they focus on its near face, where the eyes are.
 SHALLOW = ("portrait",)
 HEAD_AND_SHOULDERS = 0.28   # the top share of a standing figure a portrait frames
+STANDING = 1.8              # metres: no higher than this does a person hold a camera
 
 # Sun altitude in degrees, its angle from the camera (0 is behind the
 # camera, 180 faces it), how far the sky fill sits under the sun in stops,
@@ -80,46 +81,74 @@ def pick_shot(size) -> str:
 
 
 def is_flat(size) -> bool:
-    """Wide and low: a floor, a road, a terrain, a sheet."""
+    """Wide and low: a floor, a road, a field, a sheet."""
     width, height, depth = size
     return height <= 0.15 * max(width, depth)
 
 
+def lies_flat(size) -> bool:
+    """Flat, or land: hundreds of metres wide with hills on it."""
+    width, height, depth = size
+    return is_flat(size) or (max(width, depth) >= 200.0 and height <= 0.4 * max(width, depth))
+
+
 def is_terrain(size) -> bool:
-    """A subject that is its own ground: flat, and big enough to stand on."""
-    return is_flat(size) and max(size[0], size[2]) >= 20.0
+    """Shaped like ground one can stand on: lying flat and at least 20 m wide."""
+    return lies_flat(size) and max(size[0], size[2]) >= 20.0
 
 
 def guess_subject(boxes: dict) -> list:
     """What a shot of 'everything' is about: the things that stand on the
-    ground, not the ground. boxes: {name: (lo, hi)}. Flat things no wider
-    than what stands (a table top, a rug) stay in; when everything is flat,
-    everything is the subject."""
+    ground, not the ground and not a backdrop around it all (a sky dome, a
+    cyclorama). boxes: {name: (lo, hi)}. Flat things no wider than what
+    stands (a table top, a rug) stay in; when everything is flat, everything
+    is the subject."""
     def size(name):
         lo, hi = boxes[name]
         return tuple(hi[i] - lo[i] for i in range(3))
 
-    standing = [name for name in boxes if not is_flat(size(name))]
+    def backdrop(name) -> bool:
+        rest = [boxes[other] for other in boxes if other != name]
+        if not rest:
+            return False
+        lo = [min(box[0][i] for box in rest) for i in range(3)]
+        hi = [max(box[1][i] for box in rest) for i in range(3)]
+        mine = boxes[name]
+        around = all(mine[0][i] <= lo[i] + 1e-6 and mine[1][i] >= hi[i] - 1e-6 for i in range(3))
+        return around and max(size(name)) >= 5.0 * max(max(hi[i] - lo[i] for i in range(3)), 1e-6)
+
+    inside = [name for name in boxes if lies_flat(size(name)) or not backdrop(name)]
+    standing = [name for name in inside if not lies_flat(size(name))]
     if not standing:
-        return sorted(boxes)
+        return sorted(inside or boxes)
     reach = max(max(boxes[name][1][i] for name in standing)
                 - min(boxes[name][0][i] for name in standing) for i in (0, 2))
-    return sorted(name for name in boxes
+    return sorted(name for name in inside
                   if name in standing or max(size(name)[0], size(name)[2]) <= 1.5 * reach)
 
 
 def stands_on(gaps, height: float, base_y: float) -> str:
     """What holds the subject up. gaps: for points under it, how far below
     its base the nearest other surface is (negative when the subject is sunk
-    into it), None where there is none. "ground": something holds it.
-    "air": it hangs above what is under it, or far above the world's floor.
-    "nothing": it sits at the world's floor with nothing there."""
+    into it), None where there is none. "ground": most of it rests on
+    something. "air": it hangs above what is under it, or far above the
+    world's floor. "nothing": it sits at the world's floor with nothing
+    there (a prop under one corner is not a floor)."""
     found = [gap for gap in gaps if gap is not None]
-    if found and min(found) <= max(0.05 * height, 0.02):
+    held = [gap for gap in found if gap <= max(0.05 * height, 0.02)]
+    if len(held) * 2 > len(gaps):
         return "ground"
-    if found:
+    if len(found) * 2 > len(gaps):
         return "air"
     return "nothing" if abs(base_y) <= max(height, 2.0) else "air"
+
+
+def key_side(view_from: float) -> str:
+    """The side of the camera the key light comes from so that it crosses
+    the face the camera mostly sees: a camera that has stepped to the right
+    of a face is lit from its left, and the other way round."""
+    off = ((view_from + 45.0) % 90.0) - 45.0
+    return "left" if off >= 0.0 else "right"
 
 
 def _sub(a, b):
@@ -184,9 +213,14 @@ def depth_of_field(focal: float, fstop: float, focus: float):
 def framed_box(lo, hi, shot: str):
     """The part of the subject the shot frames, and what to call it. A
     portrait of a standing figure is its head and shoulders, not all of it."""
-    width, height = max(hi[0] - lo[0], hi[2] - lo[2]), hi[1] - lo[1]
-    if shot == "portrait" and height >= 1.2 and height >= 1.8 * width:
-        return ((lo[0], hi[1] - HEAD_AND_SHOULDERS * height, lo[2]), tuple(hi),
+    height = hi[1] - lo[1]
+    # A figure is tall against its narrow side: arms held out do not make it wide.
+    if shot == "portrait" and height >= 1.2 and height >= 1.8 * min(hi[0] - lo[0], hi[2] - lo[2]):
+        half = 0.17 * height                # shoulders, not outstretched arms
+        mid = ((lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0)
+        return ((max(lo[0], mid[0] - half), hi[1] - HEAD_AND_SHOULDERS * height,
+                 max(lo[2], mid[1] - half)),
+                (min(hi[0], mid[0] + half), hi[1], min(hi[2], mid[1] + half)),
                 "head and shoulders (the top %d%% of the subject)" % (HEAD_AND_SHOULDERS * 100))
     return tuple(lo), tuple(hi), "the whole subject"
 
@@ -202,7 +236,7 @@ def sight_points(lo, hi):
 def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASPECT,
                  focal: float | None = None, fstop: float | None = None,
                  ground_at=None, scene=None, airborne: bool = False,
-                 max_distance: float | None = None) -> dict:
+                 max_distance: float | None = None, base_y: float | None = None) -> dict:
     """Where the camera for this shot stands and how its lens is set.
 
     lo, hi: the subject's bounding box. view_from: the side the camera
@@ -218,6 +252,8 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     is level with it instead of at eye height. max_distance: the farthest
     the camera may stand from the subject's centre (the walls of a room);
     the lens is widened to fit, and at the widest lens the subject is cut.
+    base_y: the level the subject stands on when that is above its lowest
+    point (a boulder half in the ground).
     """
     spec = SHOTS[shot]
     wanted = float(focal or spec["focal"])
@@ -230,17 +266,21 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     rule, amount = spec["height"]
     if airborne and rule == "eye":
         rule, amount = "subject", 0.5
+    floor = lo[1] if base_y is None else max(lo[1], base_y)
+    stands = max(flo[1], floor)             # the lowest part of it that shows
 
     def ground(x: float, z: float):
         return ground_at(x, z) if ground_at is not None else None
 
     def position(distance: float, real: bool):
         x, z = centre[0] + math.sin(side) * distance, centre[2] + math.cos(side) * distance
+        under = ground(x, z) if real and rule != "pitch" else None
         if rule == "eye":
-            under = ground(x, z) if real else None
-            y = (lo[1] if under is None else under) + amount
+            y = (floor if under is None else under) + amount
         elif rule == "subject":
-            y = flo[1] + min(amount * size[1], spec.get("max_height", float("inf")))
+            y = stands + min(amount * (fhi[1] - stands), spec.get("max_height", float("inf")))
+            if under is not None:           # held by someone standing on the ground there
+                y = min(max(y, under + 0.2), under + STANDING)
         else:                               # looking down at the centre
             y = centre[1] + math.tan(math.radians(amount)) * distance
         return (x, y, z)
@@ -264,7 +304,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
                     farthest = middle
                 else:
                     nearest = middle
-        if ground_at is not None and rule == "eye":
+        if ground_at is not None and rule != "pitch":
             # The real ground can lift or drop the camera: step back until
             # the subject fits from where the camera really stands.
             for _ in range(40):
@@ -310,7 +350,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     # The planes hold the scene, not only the subject: the ground at the
     # camera's feet and whatever stands behind.
     height = None if (ground_at is not None and under is None) else (
-        where[1] - (lo[1] if under is None else under))
+        where[1] - (floor if under is None else under))
     clip_near = max(whole_near, 1e-3) * 0.2
     if height is not None and height > 0.02:
         clip_near = min(clip_near, height * 0.5)
@@ -331,7 +371,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         "focus": focus, "distance": to_centre, "view_from": view_from,
         # None when the camera stands where there is no ground at all.
         "height_above_ground": height,
-        "ground_under_camera": under if ground_at is not None else lo[1],
+        "ground_under_camera": under if ground_at is not None else floor,
         "fills": extent, "framing": framing, "cut": cut,
         "near": max(clip_near, 1e-3), "far": max(reach * 1.5, whole_far * 4.0, 100.0),
         "sharp_from": sharp_near, "sharp_to": sharp_far,
@@ -373,19 +413,22 @@ def sun_colour(altitude: float):
     return tuple(mid[i] + (high[i] - mid[i]) * t for i in range(3))
 
 
-def studio_lights(camera: dict) -> list[dict]:
-    """A soft key to one side of the camera, a fill on the other and a rim
-    behind, each a rectangle aimed at the subject from outside it. Angles are
-    from the camera, seen from above; exposure is in stops against the key."""
+def studio_lights(camera: dict, side: str = "left") -> list[dict]:
+    """A soft key on `side` of the camera, a fill on the other side and a rim
+    behind the subject opposite the key, each a rectangle aimed at the
+    subject from outside it. Angles are from the camera, seen from above;
+    exposure is in stops against the key."""
     centre, radius = camera["target"], camera["radius"]
     distance = radius * 2.5
     to_camera = _unit(_sub(camera["position"], centre))
     around = math.atan2(to_camera[0], to_camera[2])
+    # Seen from above, a turn towards +X from a camera at +Z is to its right.
+    sign = -1.0 if side == "left" else 1.0
     lights = []
     for name, turn, lift, stops, scale in (("key", 45.0, 40.0, 0.0, 1.6),
                                            ("fill", -60.0, 15.0, -1.5, 2.4),
-                                           ("rim", 150.0, 35.0, 0.5, 1.0)):
-        a, h = around + math.radians(turn), math.radians(lift)
+                                           ("rim", -150.0, 35.0, 0.5, 1.0)):
+        a, h = around + math.radians(turn * sign), math.radians(lift)
         towards = (math.sin(a) * math.cos(h), math.sin(h), math.cos(a) * math.cos(h))
         lights.append(move_light({"name": name, "towards": towards, "centre": centre,
                                   "size": radius * scale, "stops": stops,
@@ -400,7 +443,19 @@ def move_light(light: dict, distance: float) -> dict:
     return dict(light, position=position, distance=distance, rotate=aim(_sub(centre, position)))
 
 
-def haze_density(distance: float) -> float:
+def haze_density(distance: float, span: float | None = None) -> float:
     """Fog per metre that takes about a tenth of the light between the
-    camera and its subject: enough to separate distance, not a white-out."""
-    return 0.11 / max(distance, 1e-3)
+    camera and its subject: enough to separate distance, not a white-out.
+    span: how far the fog reaches (the box it fills). Across all of that it
+    may take no more than about 40% of the light, so a near subject in a
+    wide set gets thin air, as it would, and the sun still gets through."""
+    density = 0.11 / max(distance, 1e-3)
+    if span is not None:
+        density = min(density, 0.5 / max(span, 1e-3))
+    return density
+
+
+def screen_side(camera: dict, towards) -> float:
+    """Where a direction points across the picture: negative to the camera's
+    left, positive to its right."""
+    return _dot(_basis(camera["position"], camera["target"])[1], towards)

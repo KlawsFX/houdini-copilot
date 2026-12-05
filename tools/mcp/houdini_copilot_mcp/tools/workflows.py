@@ -296,7 +296,7 @@ async def setup_look_rig(
     shot: str = "auto",
     lighting: str = "auto",
     view_from: float = 25.0,
-    sun_side: str = "left",
+    sun_side: str = "auto",
     ground: str = "auto",
     context: str = "auto",
 ) -> dict:
@@ -308,7 +308,7 @@ async def setup_look_rig(
     settings with depth of field and motion blur on (in /obj, turn those on
     in the render node). It keeps the scene's own lights, cameras and render
     settings, moves the camera when the view is blocked or the subject is in
-    a room, and holds a moving subject's whole path. Nodes are named look_*;
+    a room, and frames a moving subject's path. Nodes are named look_*;
     calling again replaces only those. A Z-up stage is refused.
 
     Read the reply's note: it says what was guessed, kept or not done.
@@ -320,7 +320,8 @@ async def setup_look_rig(
         lighting: auto (none when the scene has lights), midday, afternoon, golden_hour,
             overcast, night or studio.
         view_from: Camera side in degrees around the subject from its front (+Z), positive to +X.
-        sun_side: left or right of the camera.
+        sun_side: Side of the picture the key comes from: auto (lights the face the camera
+            sees), left or right.
         ground: auto, yes or no.
         context: auto, solaris or obj.
     """
