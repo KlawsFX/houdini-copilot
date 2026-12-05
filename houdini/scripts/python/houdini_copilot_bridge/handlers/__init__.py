@@ -39,6 +39,7 @@ _HANDLER_MODULES = [
     "cache_handlers",
     "take_handlers",
     "parts_handlers",
+    "look_handlers",
 ]
 
 _loaded = []

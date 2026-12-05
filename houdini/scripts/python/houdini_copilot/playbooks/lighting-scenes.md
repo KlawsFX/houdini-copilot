@@ -4,6 +4,7 @@ when: Choosing the light for a kind of scene: time of day, interior, product, po
 nodes: Lop/karmaphysicalsky, Lop/domelight, Lop/distantlight, Lop/light, Lop/portallight, Lop/geometrylight, Lop/karmafogbox
 ---
 ## Workflow
+0. `setup_look_rig` places a first key for you relative to its camera (`lighting`: midday, afternoon, golden_hour, overcast, night, studio; `sun_side` left or right) and reports the angle and the stops it used. Adjust its `look_sky` or `look_key`, `look_fill`, `look_rim` with the steps below; interiors, practicals and fire still need the recipes.
 1. Name the motivating source (sun, sky, window, lamp, fire, screen). One key comes from it; other lights fill or separate. Node mechanics are in the lighting playbook.
 2. Put the key to the side or three-quarter behind, 45 to 150 degrees off the camera axis. Light from the camera flattens shape.
 3. Set contrast in stops with Exposure (`xn__inputsexposure_vya`). Fill 1 stop under the key is soft (2:1), 2 stops normal (4:1), 3 or more dramatic (8:1).

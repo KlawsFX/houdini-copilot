@@ -41,7 +41,7 @@ Goal: {scene_description}
 ## Lighting tips
 
 - Use create_light for individual lights (dome, distant, rect, sphere, disk, cylinder).
-- Use create_light_rig with a preset ("outdoor", "three_point", "studio", "hdri") for a quick multi-light setup.
+- Use setup_look_rig for a whole starting rig: a camera sized to the subject, a sun and sky or studio lights placed relative to that camera, a ground and render settings.
 - Light intensity parameters use the prefix xn__inputsintensity_i0b (not just "intensity") in Houdini 20+. Use get_parameter_schema to discover exact names.
 - Set exposure (not raw intensity) for easier light balancing.
 - After adding/changing lights, use capture_screenshot to check the viewport preview — do NOT render to disk just to see the result.

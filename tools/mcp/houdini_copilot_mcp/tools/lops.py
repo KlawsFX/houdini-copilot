@@ -404,28 +404,3 @@ async def set_light_properties(
             "properties": properties,
         },
     )
-
-
-@mcp.tool()
-async def create_light_rig(
-    ctx: Context,
-    parent_path: str = "/stage",
-    preset: str = "three_point",
-    intensity_mult: float = 1.0,
-) -> dict:
-    """Create a preset lighting rig in a LOP network.
-
-    Args:
-        parent_path: Parent LOP network path.
-        preset: "three_point", "studio", "outdoor", or "hdri".
-        intensity_mult: Multiplier for all light intensities.
-    """
-    bridge = _get_bridge(ctx)
-    return await bridge.execute(
-        "lops.create_light_rig",
-        {
-            "parent_path": parent_path,
-            "preset": preset,
-            "intensity_mult": intensity_mult,
-        },
-    )

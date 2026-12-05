@@ -4,6 +4,7 @@ when: Placing a camera for a shot: lens, height, distance, depth of field, motio
 nodes: Lop/camera, Object/cam, Lop/karmarendersettings
 ---
 ## Workflow
+0. `setup_look_rig` does steps 1 to 5 in one call from the subject's measured size (`shot`: establishing, environment, medium, portrait, product, huge, macro, action) and returns the lens, f-stop, focus distance and position it chose. Use the steps below to adjust its `look_cam`, or to build a camera it cannot (a move, a second angle).
 1. Name the shot first (establishing, medium, close-up, product, huge subject, macro, action) and pick lens, height and f-stop from Lens by shot. Build at real scale in metres: depth of field and perspective follow scene units.
 2. Solaris: `camera` LOP. Set Translate (`t`), then aim it with Enable Look At (`lookatenable`) and Look At Primitive (`lookatprim`), a prim path such as `/world/hero`. Object level: `cam` with Look At (`lookatpath`), an object path. Both point down -Z.
 3. Pick the sensor: Super 35 is 24.89 x 18.66 mm, full frame 36 x 24 mm. A full-frame focal length divided by about 1.5 gives the Super 35 lens with the same view. The defaults are neither: 20.955 mm on the LOP, 41.4214 mm on `cam`.

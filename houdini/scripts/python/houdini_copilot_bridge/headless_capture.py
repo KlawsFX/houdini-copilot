@@ -59,6 +59,9 @@ LIGHT_TYPES = ("hlight", "envlight", "light")
 # which is the pi a flat emitter gives straight ahead, and a disk reads 4.7
 # times dimmer than a grid of the same power. See _for_opengl.
 FLAT_ON_AXIS = 3.1
+# What stands in for a Karma physical sky's dome, whose colours only Karma
+# computes: a blue fill about two stops under the sun that comes with it.
+SKY_COLOUR, SKY_FILL = (0.5, 0.68, 1.0), 0.3
 DISK_SHORTFALL = 4.7
 # Objects whose geometry is a control shape, not scenery.
 HELPERS = ("cam", "null", "bone", "rivet", "blend", "sticky", "pathcv", "path", "handle",
@@ -323,7 +326,8 @@ def _write_lop(path: str) -> dict | None:
     time = Usd.TimeCode(hou.frame())
     if stage is None or not any(
             (prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer))
-            and not _prim_not_rendered(prim, time) for prim in stage.Traverse()):
+            and not _prim_not_rendered(prim, time) and not _is_fog(prim)
+            for prim in stage.Traverse()):
         return None
     stage.Export(path)
     cameras = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdGeom.Camera)]
@@ -528,6 +532,10 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
     has_path = geo.findPrimAttrib("path") is not None
     paths = geo.primStringAttribValues("path") if has_path else ()
     hidden = {path for path in set(paths) if _not_rendered(stage, path, time)}
+    # A fog box is a cube here, and would hide the set.
+    hidden |= {path for path in set(paths) - hidden if _is_fog(_usd_prim(stage, path))}
+    if any(prim.IsA(UsdGeom.Gprim) and _is_fog(prim) for prim in stage.Traverse()):
+        applied.append("NOT in the picture: fog and haze (a volume OpenGL does not draw)")
     doomed = [prim for index, prim in enumerate(geo.prims())
               if prim.intrinsicValue("typename") not in drawable
               or (has_path and paths[index] in hidden)]
@@ -587,6 +595,19 @@ def _usd_prim(stage, path: str):
 def _not_rendered(stage, path: str, time) -> bool:
     prim = _usd_prim(stage, path)
     return prim is not None and _prim_not_rendered(prim, time)
+
+
+def _is_fog(prim) -> bool:
+    """A uniform volume, such as a Karma fog box: geometry that a render
+    fills with haze and never shows as a surface."""
+    from pxr import UsdGeom
+    if prim is None:
+        return False
+    primvar = UsdGeom.PrimvarsAPI(prim).FindPrimvarWithInheritance("karma:object:volumeuniform")
+    try:
+        return bool(primvar and primvar.Get())
+    except Exception:
+        return False
 
 
 def _prim_not_rendered(prim, time) -> bool:
@@ -660,9 +681,18 @@ def _object_light(obj, prim, time):
         got = attr.Get(time) if attr else None
         return default if got is None else got
 
-    if prim.IsA(UsdLux.DomeLight):
+    if prim.GetTypeName() == "KarmaSkyDomeLight":
+        # The physical sky's dome computes its colours in Karma. Stand in for
+        # it with a sky-blue fill about two stops under its sun.
         light = obj.createNode("envlight", prim.GetName())
-        texture = UsdLux.DomeLight(prim).GetTextureFileAttr().Get(time)
+        light.parmTuple("light_color").set(SKY_COLOUR)
+        light.parm("light_intensity").set(
+            value(api.GetIntensityAttr(), 1.0) * SKY_FILL)
+        light.parm("light_exposure").set(value(api.GetExposureAttr(), 0.0))
+        return light
+    if prim.GetTypeName().startswith("DomeLight"):  # DomeLight_1 is no DomeLight to IsA
+        light = obj.createNode("envlight", prim.GetName())
+        texture = value(prim.GetAttribute("inputs:texture:file"), None)
         if texture:
             light.parm("env_map").set(texture.resolvedPath or texture.path)
     else:
@@ -706,7 +736,12 @@ def _object_light(obj, prim, time):
     light.parm("light_intensity").set(
         value(api.GetIntensityAttr(), 1.0) * light.evalParm("light_intensity"))
     light.parm("light_exposure").set(value(api.GetExposureAttr(), 0.0))
-    light.parmTuple("light_color").set(tuple(value(api.GetColorAttr(), (1.0, 1.0, 1.0))))
+    colour = tuple(value(api.GetColorAttr(), (1.0, 1.0, 1.0)))
+    if value(api.GetEnableColorTemperatureAttr(), False):
+        # A light set in kelvin: its colour is multiplied by that of the temperature.
+        warmth = UsdLux.BlackbodyTemperatureAsRgb(value(api.GetColorTemperatureAttr(), 6500.0))
+        colour = tuple(c * w for c, w in zip(colour, warmth))
+    light.parmTuple("light_color").set(colour)
     return light
 
 

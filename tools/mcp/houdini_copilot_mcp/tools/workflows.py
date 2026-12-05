@@ -287,3 +287,46 @@ async def setup_render(
     if resolution is not None:
         params["resolution"] = resolution
     return await bridge.execute("workflow.setup_render", params)
+
+
+@mcp.tool()
+async def setup_look_rig(
+    ctx: Context,
+    subject: str = "",
+    shot: str = "auto",
+    lighting: str = "auto",
+    view_from: float = 25.0,
+    sun_side: str = "left",
+    ground: str = "auto",
+    context: str = "auto",
+) -> dict:
+    """Build the camera, light and ground a realistic shot starts from, measured from the subject.
+
+    One call makes a camera (lens, height, f-stop, focus distance and 180
+    degree shutter for the subject's size), a sun and sky or studio lights
+    placed relative to that camera, a ground when the scene has none, and on
+    a stage the Karma render settings. Nodes are named look_*; calling again
+    replaces them. Returns every number it chose.
+
+    Args:
+        subject: Object or SOP paths (/obj) or prim paths (stage); empty frames everything.
+        shot: auto, establishing, environment, medium, portrait, product, huge, macro or action.
+        lighting: auto, midday, afternoon, golden_hour, overcast, night or studio.
+        view_from: Camera side in degrees around the subject from its front (+Z), positive to +X.
+        sun_side: left or right of the camera.
+        ground: auto, yes or no.
+        context: auto, solaris or obj.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "workflow.setup_look_rig",
+        {
+            "subject": subject,
+            "shot": shot,
+            "lighting": lighting,
+            "view_from": view_from,
+            "sun_side": sun_side,
+            "ground": ground,
+            "context": context,
+        },
+    )

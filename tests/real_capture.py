@@ -470,6 +470,25 @@ class HeadlessCapture(unittest.TestCase):
         self.assertNotEqual(reply.get("status"), "success")
         self.assertIn("Nothing is displayed", str(reply))
 
+    def test_a_light_set_in_kelvin_is_drawn_in_that_colour(self):
+        self.clear("stage = hou.node('/stage')\n"
+              "wall = stage.createNode('cube', 'wall'); wall.parm('primpath').set('/world/wall')\n"
+              "wall.parm('size').set(1); wall.parmTuple('s').set((6, 6, 0.1))\n"
+              "lamp = stage.createNode('distantlight', 'lamp'); lamp.setInput(0, wall)\n"
+              "lamp.parm('primpath').set('/lights/lamp')\n"
+              "lamp.parm('xn__inputsenableColorTemperature_omb').set(1)\n"
+              "lamp.parm('xn__inputscolorTemperature_wcb').set(2500)\n"
+              "cam = stage.createNode('camera', 'cam'); cam.setInput(0, lamp)\n"
+              "cam.parm('primpath').set('/cameras/cam'); cam.parmTuple('t').set((0, 0, 8))\n"
+              "cam.setDisplayFlag(True)\n")
+        with tempfile.TemporaryDirectory() as folder:
+            reply = houdini.execute("viewport.capture_screenshot",
+                                    {"output_path": f"{folder}/warm.png", "look": True}, timeout=150)
+        self.assertEqual(reply.get("status"), "success", str(reply)[:600])
+        red, green, blue = reply["data"]["stats"]["mean_rgb"]
+        self.assertGreater(red, green * 1.15)
+        self.assertGreater(green, blue * 1.3)
+
 
 if __name__ == "__main__":
     unittest.main()
