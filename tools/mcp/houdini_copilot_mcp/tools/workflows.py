@@ -302,16 +302,23 @@ async def setup_look_rig(
 ) -> dict:
     """Build the camera, light and ground a realistic shot starts from, measured from the subject.
 
-    One call makes a camera (lens, height, f-stop, focus distance and 180
-    degree shutter for the subject's size), a sun and sky or studio lights
-    placed relative to that camera, a ground when the scene has none, and on
-    a stage the Karma render settings. Nodes are named look_*; calling again
-    replaces them. Returns every number it chose.
+    One call makes a camera (lens, height, f-stop, focus, clipping, 180
+    degree shutter), a sun and sky or studio lights off the camera's axis, a
+    ground when nothing holds the subject up, and on a stage Karma render
+    settings with depth of field and motion blur on (in /obj, turn those on
+    in the render node). It keeps the scene's own lights, cameras and render
+    settings, moves the camera when the view is blocked or the subject is in
+    a room, and holds a moving subject's whole path. Nodes are named look_*;
+    calling again replaces only those. A Z-up stage is refused.
+
+    Read the reply's note: it says what was guessed, kept or not done.
 
     Args:
-        subject: Object or SOP paths (/obj) or prim paths (stage); empty frames everything.
+        subject: Object, subnet or SOP paths (/obj) or prim paths (stage). Name it:
+            empty guesses whatever stands on the ground.
         shot: auto, establishing, environment, medium, portrait, product, huge, macro or action.
-        lighting: auto, midday, afternoon, golden_hour, overcast, night or studio.
+        lighting: auto (none when the scene has lights), midday, afternoon, golden_hour,
+            overcast, night or studio.
         view_from: Camera side in degrees around the subject from its front (+Z), positive to +X.
         sun_side: left or right of the camera.
         ground: auto, yes or no.

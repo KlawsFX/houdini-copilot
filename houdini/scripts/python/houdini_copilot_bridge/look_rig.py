@@ -15,42 +15,48 @@ SENSOR = 36.0               # full-frame width in mm; focal lengths below match 
 ASPECT = 16.0 / 9.0
 CONFUSION = 0.03            # mm, the blur a full-frame picture still shows as sharp
 STOPS = (1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0, 16.0, 22.0)
+WIDEST = 14.0               # mm, the widest lens a cramped room is given
 
 # focal (mm), f-stop, how much of the frame the subject may fill, where the
 # camera is held, and the light that suits it when none is asked for.
-# height: ("eye", metres above the ground), ("subject", share of its height)
-# or ("pitch", degrees the camera looks down at the subject's centre).
+# height: ("eye", metres above the ground under the camera), ("subject",
+# share of its height, never more than max_height metres up) or ("pitch",
+# degrees the camera looks down at the subject's centre).
 SHOTS = {
     "establishing": {"focal": 20.0, "fstop": 8.0, "fill": 0.80, "height": ("eye", 1.6),
                      "lighting": "afternoon"},
     "environment": {"focal": 28.0, "fstop": 5.6, "fill": 0.85, "height": ("eye", 1.6),
                     "lighting": "afternoon"},
     "medium": {"focal": 40.0, "fstop": 4.0, "fill": 0.70, "height": ("subject", 0.6),
-               "lighting": "afternoon"},
-    "portrait": {"focal": 85.0, "fstop": 2.2, "fill": 0.75, "height": ("subject", 0.85),
+               "max_height": 1.7, "lighting": "afternoon"},
+    # Head and shoulders of a standing figure, the camera at its eyes.
+    "portrait": {"focal": 85.0, "fstop": 2.2, "fill": 0.75, "height": ("subject", 0.75),
                  "lighting": "studio"},
     "product": {"focal": 90.0, "fstop": 11.0, "fill": 0.60, "height": ("pitch", 15.0),
                 "lighting": "studio"},
     "huge": {"focal": 28.0, "fstop": 11.0, "fill": 0.90, "height": ("eye", 1.4),
              "lighting": "afternoon"},
-    "macro": {"focal": 100.0, "fstop": 4.0, "fill": 0.70, "height": ("subject", 0.5),
+    "macro": {"focal": 100.0, "fstop": 11.0, "fill": 0.70, "height": ("pitch", 20.0),
               "lighting": "studio"},
     "action": {"focal": 28.0, "fstop": 5.6, "fill": 0.75, "height": ("eye", 0.8),
                "lighting": "afternoon"},
 }
-# Shots whose thin focus is the point: their f-stop is not raised to get
-# the whole subject sharp.
-SHALLOW = ("portrait", "macro")
+# Shots whose thin focus is the point: their f-stop is not raised to get the
+# whole subject sharp, and they focus on its near face, where the eyes are.
+SHALLOW = ("portrait",)
+HEAD_AND_SHOULDERS = 0.28   # the top share of a standing figure a portrait frames
 
 # Sun altitude in degrees, its angle from the camera (0 is behind the
 # camera, 180 faces it), how far the sky fill sits under the sun in stops,
-# and whether the air carries haze. "studio" and "overcast" have no sun.
+# and whether the air carries haze. "studio" and "overcast" have no sun. The
+# key comes from the camera's side of the subject, so the face the camera
+# sees is lit and its form is modelled by the shadow side.
 LIGHTING = {
-    "midday": {"altitude": 65.0, "angle": 90.0, "fill_stops": 2.5, "haze": False},
-    "afternoon": {"altitude": 28.0, "angle": 115.0, "fill_stops": 2.0, "haze": False},
-    "golden_hour": {"altitude": 5.0, "angle": 135.0, "fill_stops": 2.0, "haze": True},
+    "midday": {"altitude": 65.0, "angle": 45.0, "fill_stops": 2.5, "haze": False},
+    "afternoon": {"altitude": 28.0, "angle": 55.0, "fill_stops": 2.0, "haze": False},
+    "golden_hour": {"altitude": 6.0, "angle": 70.0, "fill_stops": 2.0, "haze": True},
     "overcast": {"altitude": None, "angle": None, "fill_stops": 0.0, "haze": False},
-    "night": {"altitude": 30.0, "angle": 135.0, "fill_stops": 2.0, "haze": False},
+    "night": {"altitude": 30.0, "angle": 110.0, "fill_stops": 1.5, "haze": False},
     "studio": {"altitude": None, "angle": None, "fill_stops": 1.5, "haze": False},
 }
 
@@ -71,6 +77,49 @@ def pick_shot(size) -> str:
     if footprint >= 15.0:
         return "environment"
     return "medium"
+
+
+def is_flat(size) -> bool:
+    """Wide and low: a floor, a road, a terrain, a sheet."""
+    width, height, depth = size
+    return height <= 0.15 * max(width, depth)
+
+
+def is_terrain(size) -> bool:
+    """A subject that is its own ground: flat, and big enough to stand on."""
+    return is_flat(size) and max(size[0], size[2]) >= 20.0
+
+
+def guess_subject(boxes: dict) -> list:
+    """What a shot of 'everything' is about: the things that stand on the
+    ground, not the ground. boxes: {name: (lo, hi)}. Flat things no wider
+    than what stands (a table top, a rug) stay in; when everything is flat,
+    everything is the subject."""
+    def size(name):
+        lo, hi = boxes[name]
+        return tuple(hi[i] - lo[i] for i in range(3))
+
+    standing = [name for name in boxes if not is_flat(size(name))]
+    if not standing:
+        return sorted(boxes)
+    reach = max(max(boxes[name][1][i] for name in standing)
+                - min(boxes[name][0][i] for name in standing) for i in (0, 2))
+    return sorted(name for name in boxes
+                  if name in standing or max(size(name)[0], size(name)[2]) <= 1.5 * reach)
+
+
+def stands_on(gaps, height: float, base_y: float) -> str:
+    """What holds the subject up. gaps: for points under it, how far below
+    its base the nearest other surface is (negative when the subject is sunk
+    into it), None where there is none. "ground": something holds it.
+    "air": it hangs above what is under it, or far above the world's floor.
+    "nothing": it sits at the world's floor with nothing there."""
+    found = [gap for gap in gaps if gap is not None]
+    if found and min(found) <= max(0.05 * height, 0.02):
+        return "ground"
+    if found:
+        return "air"
+    return "nothing" if abs(base_y) <= max(height, 2.0) else "air"
 
 
 def _sub(a, b):
@@ -132,51 +181,118 @@ def depth_of_field(focal: float, fstop: float, focus: float):
     return near, far
 
 
+def framed_box(lo, hi, shot: str):
+    """The part of the subject the shot frames, and what to call it. A
+    portrait of a standing figure is its head and shoulders, not all of it."""
+    width, height = max(hi[0] - lo[0], hi[2] - lo[2]), hi[1] - lo[1]
+    if shot == "portrait" and height >= 1.2 and height >= 1.8 * width:
+        return ((lo[0], hi[1] - HEAD_AND_SHOULDERS * height, lo[2]), tuple(hi),
+                "head and shoulders (the top %d%% of the subject)" % (HEAD_AND_SHOULDERS * 100))
+    return tuple(lo), tuple(hi), "the whole subject"
+
+
+def sight_points(lo, hi):
+    """Points inside the subject a camera should see: its centre and the
+    points halfway out to each corner."""
+    centre = tuple((lo[i] + hi[i]) / 2.0 for i in range(3))
+    return [centre] + [tuple((centre[i] + corner[i]) / 2.0 for i in range(3))
+                       for corner in _corners(lo, hi)]
+
+
 def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASPECT,
                  focal: float | None = None, fstop: float | None = None,
-                 ground_y: float | None = None) -> dict:
+                 ground_at=None, scene=None, airborne: bool = False,
+                 max_distance: float | None = None) -> dict:
     """Where the camera for this shot stands and how its lens is set.
 
     lo, hi: the subject's bounding box. view_from: the side the camera
     stands on, in degrees around the subject from its front (+Z), positive
     towards +X. The camera goes as near as the shot's fill allows with the
-    whole subject in frame, at the height the shot calls for. ground_y: the
-    height of the ground where the camera stands, when it is not the
-    subject's base (a camera on a hillside).
+    framed part of the subject in view, outside the subject's footprint, at
+    the height the shot calls for.
+
+    ground_at(x, z): the height of the ground there, or None where there is
+    none; without it the ground is taken to be level with the subject's base.
+    scene: the (lo, hi) box of everything a render shows, which the clipping
+    planes must hold. airborne: the subject hangs in the air, so the camera
+    is level with it instead of at eye height. max_distance: the farthest
+    the camera may stand from the subject's centre (the walls of a room);
+    the lens is widened to fit, and at the widest lens the subject is cut.
     """
     spec = SHOTS[shot]
-    focal = float(focal or spec["focal"])
-    centre = tuple((lo[i] + hi[i]) / 2.0 for i in range(3))
-    size = tuple(hi[i] - lo[i] for i in range(3))
+    wanted = float(focal or spec["focal"])
+    flo, fhi, framing = framed_box(lo, hi, shot)
+    centre = tuple((flo[i] + fhi[i]) / 2.0 for i in range(3))
+    size = tuple(fhi[i] - flo[i] for i in range(3))
     radius = max(math.sqrt(_dot(size, size)) / 2.0, 1e-4)
+    footprint = max(math.hypot(size[0], size[2]) / 2.0, radius * 0.02)
     side = math.radians(view_from)
     rule, amount = spec["height"]
+    if airborne and rule == "eye":
+        rule, amount = "subject", 0.5
 
-    def position(distance: float):
+    def ground(x: float, z: float):
+        return ground_at(x, z) if ground_at is not None else None
+
+    def position(distance: float, real: bool):
+        x, z = centre[0] + math.sin(side) * distance, centre[2] + math.cos(side) * distance
         if rule == "eye":
-            y = (lo[1] if ground_y is None else ground_y) + amount
+            under = ground(x, z) if real else None
+            y = (lo[1] if under is None else under) + amount
         elif rule == "subject":
-            y = lo[1] + amount * size[1]
+            y = flo[1] + min(amount * size[1], spec.get("max_height", float("inf")))
         else:                               # looking down at the centre
             y = centre[1] + math.tan(math.radians(amount)) * distance
-        return (centre[0] + math.sin(side) * distance, y, centre[2] + math.cos(side) * distance)
+        return (x, y, z)
 
-    def fits(distance: float) -> bool:
-        return frame_extent(position(distance), centre, lo, hi, focal, aspect)[0] <= spec["fill"]
+    def fit(lens: float) -> float:
+        """The nearest distance outside the subject from which it fits."""
+        def fits(distance: float, real: bool = False) -> bool:
+            return frame_extent(position(distance, real), centre, flo, fhi,
+                                lens, aspect)[0] <= spec["fill"]
 
-    near_limit, far_limit = radius * 0.02, radius * 2.0
-    while not fits(far_limit) and far_limit < radius * 1e5:
-        far_limit *= 2.0
-    for _ in range(60):                     # the nearest distance that fits
-        middle = (near_limit + far_limit) / 2.0
-        if fits(middle):
-            far_limit = middle
+        nearest = footprint * 1.05
+        farthest = max(radius * 2.0, nearest * 2.0)
+        while not fits(farthest) and farthest < radius * 1e5:
+            farthest *= 2.0
+        if fits(nearest):
+            farthest = nearest
         else:
-            near_limit = middle
-    where = position(far_limit)
+            for _ in range(48):
+                middle = (nearest + farthest) / 2.0
+                if fits(middle):
+                    farthest = middle
+                else:
+                    nearest = middle
+        if ground_at is not None and rule == "eye":
+            # The real ground can lift or drop the camera: step back until
+            # the subject fits from where the camera really stands.
+            for _ in range(40):
+                if fits(farthest, real=True):
+                    break
+                farthest *= 1.1
+        return farthest
+
+    lens, distance, cut = wanted, fit(wanted), False
+    if max_distance is not None and distance > max_distance:
+        for wider in (70.0, 50.0, 35.0, 28.0, 24.0, 20.0, 16.0, WIDEST):
+            if wider >= lens:
+                continue
+            lens, distance = wider, fit(wider)
+            if distance <= max_distance:
+                break
+        if distance > max_distance:
+            distance, cut = max_distance, True
+
+    where = position(distance, real=True)
+    under = ground(where[0], where[2])
     forward = _unit(_sub(centre, where))
-    focus = math.sqrt(_dot(_sub(centre, where), _sub(centre, where)))
-    extent, near, far = frame_extent(where, centre, lo, hi, focal, aspect)
+    to_centre = math.sqrt(_dot(_sub(centre, where), _sub(centre, where)))
+    extent, near, far = frame_extent(where, centre, flo, fhi, lens, aspect)
+    _, whole_near, whole_far = frame_extent(where, centre, lo, hi, lens, aspect)
+    # A thin focus sits on the near face, where the eyes are, not in the middle.
+    focus = near + 0.25 * (far - near) if shot in SHALLOW else to_centre
+    focus = max(focus, 1e-3)
 
     chosen = float(fstop or spec["fstop"])
     if fstop is None and shot not in SHALLOW:
@@ -186,10 +302,22 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
             if stop < chosen:
                 continue
             chosen = stop
-            sharp_near, sharp_far = depth_of_field(focal, stop, focus)
-            if sharp_near <= max(near, 1e-6) and sharp_far >= far:
+            sharp_near, sharp_far = depth_of_field(lens, stop, focus)
+            if sharp_near <= max(whole_near, 1e-6) and sharp_far >= whole_far:
                 break
-    sharp_near, sharp_far = depth_of_field(focal, chosen, focus)
+    sharp_near, sharp_far = depth_of_field(lens, chosen, focus)
+
+    # The planes hold the scene, not only the subject: the ground at the
+    # camera's feet and whatever stands behind.
+    height = None if (ground_at is not None and under is None) else (
+        where[1] - (lo[1] if under is None else under))
+    clip_near = max(whole_near, 1e-3) * 0.2
+    if height is not None and height > 0.02:
+        clip_near = min(clip_near, height * 0.5)
+    reach = max(whole_far, to_centre)
+    if scene is not None:
+        reach = max(reach, max(math.sqrt(_dot(_sub(corner, where), _sub(corner, where)))
+                               for corner in _corners(*scene)))
     return {
         "position": where,
         "target": centre,
@@ -199,12 +327,13 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         "forward": forward,
         # A compass bearing with north along -Z, as the physical sky counts.
         "bearing": math.degrees(math.atan2(forward[0], -forward[2])) % 360.0,
-        "focal": focal, "sensor": SENSOR, "aspect": aspect, "fstop": chosen,
-        "focus": focus, "distance": focus,
-        "height_above_ground": where[1] - (lo[1] if ground_y is None or rule != "eye"
-                                           else ground_y),
-        "fills": extent,
-        "near": max(near * 0.2, 1e-3), "far": max(far * 50.0, focus * 100.0),
+        "focal": lens, "sensor": SENSOR, "aspect": aspect, "fstop": chosen,
+        "focus": focus, "distance": to_centre, "view_from": view_from,
+        # None when the camera stands where there is no ground at all.
+        "height_above_ground": height,
+        "ground_under_camera": under if ground_at is not None else lo[1],
+        "fills": extent, "framing": framing, "cut": cut,
+        "near": max(clip_near, 1e-3), "far": max(reach * 1.5, whole_far * 4.0, 100.0),
         "sharp_from": sharp_near, "sharp_to": sharp_far,
         "radius": radius,
     }
@@ -246,8 +375,8 @@ def sun_colour(altitude: float):
 
 def studio_lights(camera: dict) -> list[dict]:
     """A soft key to one side of the camera, a fill on the other and a rim
-    behind, each a rectangle aimed at the subject. Angles are from the camera,
-    seen from above; exposure is in stops against the key."""
+    behind, each a rectangle aimed at the subject from outside it. Angles are
+    from the camera, seen from above; exposure is in stops against the key."""
     centre, radius = camera["target"], camera["radius"]
     distance = radius * 2.5
     to_camera = _unit(_sub(camera["position"], centre))
@@ -257,25 +386,18 @@ def studio_lights(camera: dict) -> list[dict]:
                                            ("fill", -60.0, 15.0, -1.5, 2.4),
                                            ("rim", 150.0, 35.0, 0.5, 1.0)):
         a, h = around + math.radians(turn), math.radians(lift)
-        offset = (math.sin(a) * math.cos(h) * distance, math.sin(h) * distance,
-                  math.cos(a) * math.cos(h) * distance)
-        position = tuple(centre[i] + offset[i] for i in range(3))
-        lights.append({"name": name, "position": position, "rotate": aim(_sub(centre, position)),
-                       "size": radius * scale, "stops": stops, "distance": distance,
-                       "angle_from_camera": abs(turn)})
+        towards = (math.sin(a) * math.cos(h), math.sin(h), math.cos(a) * math.cos(h))
+        lights.append(move_light({"name": name, "towards": towards, "centre": centre,
+                                  "size": radius * scale, "stops": stops,
+                                  "angle_from_camera": abs(turn)}, distance))
     return lights
 
 
-def needs_ground(subject_lo, subject_hi, scene_lo, scene_hi) -> bool:
-    """True when nothing in the scene can be the ground the subject stands
-    on: the scene is hardly wider than the subject, or stops above its base.
-    A subject that is itself wide and flat (a terrain) is its own ground."""
-    width = max(subject_hi[0] - subject_lo[0], subject_hi[2] - subject_lo[2], 1e-6)
-    height = subject_hi[1] - subject_lo[1]
-    scene_width = min(scene_hi[0] - scene_lo[0], scene_hi[2] - scene_lo[2])
-    if scene_width >= 3.0 * width and scene_lo[1] <= subject_lo[1] + 0.05 * max(height, 1e-6):
-        return False
-    return not (width >= 20.0 and height <= 0.25 * width)
+def move_light(light: dict, distance: float) -> dict:
+    """The light at this distance from the subject, still aimed at it."""
+    centre, towards = light["centre"], light["towards"]
+    position = tuple(centre[i] + towards[i] * distance for i in range(3))
+    return dict(light, position=position, distance=distance, rotate=aim(_sub(centre, position)))
 
 
 def haze_density(distance: float) -> float:

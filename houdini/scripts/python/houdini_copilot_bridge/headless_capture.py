@@ -60,8 +60,10 @@ LIGHT_TYPES = ("hlight", "envlight", "light")
 # times dimmer than a grid of the same power. See _for_opengl.
 FLAT_ON_AXIS = 3.1
 # What stands in for a Karma physical sky's dome, whose colours only Karma
-# computes: a blue fill about two stops under the sun that comes with it.
-SKY_COLOUR, SKY_FILL = (0.5, 0.68, 1.0), 0.3
+# computes: a fill two stops under the sun that comes with it, blue under a
+# high sun and paler under a low one, or a pale grey when the sun is off.
+SKY_COLOUR, SKY_LOW, SKY_ALONE = (0.5, 0.68, 1.0), (0.8, 0.78, 0.85), (0.85, 0.9, 1.0)
+SKY_FILL = 0.25
 DISK_SHORTFALL = 4.7
 # Objects whose geometry is a control shape, not scenery.
 HELPERS = ("cam", "null", "bone", "rivet", "blend", "sticky", "pathcv", "path", "handle",
@@ -536,6 +538,9 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
     hidden |= {path for path in set(paths) - hidden if _is_fog(_usd_prim(stage, path))}
     if any(prim.IsA(UsdGeom.Gprim) and _is_fog(prim) for prim in stage.Traverse()):
         applied.append("NOT in the picture: fog and haze (a volume OpenGL does not draw)")
+    if any(prim.GetTypeName() == "KarmaSkyDomeLight" for prim in stage.Traverse()):
+        applied.append("the Karma physical sky as a plain fill light (its real colours and "
+                       "level are worked out by Karma only)")
     doomed = [prim for index, prim in enumerate(geo.prims())
               if prim.intrinsicValue("typename") not in drawable
               or (has_path and paths[index] in hidden)]
@@ -684,10 +689,21 @@ def _object_light(obj, prim, time):
     if prim.GetTypeName() == "KarmaSkyDomeLight":
         # The physical sky's dome computes its colours in Karma. Stand in for
         # it with a sky-blue fill about two stops under its sun.
+        from pxr import Gf, UsdGeom
         light = obj.createNode("envlight", prim.GetName())
-        light.parmTuple("light_color").set(SKY_COLOUR)
-        light.parm("light_intensity").set(
-            value(api.GetIntensityAttr(), 1.0) * SKY_FILL)
+        colour, level = SKY_ALONE, SKY_FILL
+        for sun in prim.GetParent().GetChildren():
+            power = value(UsdLux.LightAPI(sun).GetIntensityAttr(), 0.0)
+            if (sun.GetTypeName() != "DistantLight" or not power or UsdGeom.Imageable(sun)
+                    .ComputeVisibility(time) == UsdGeom.Tokens.invisible):
+                continue
+            shines = UsdGeom.Xformable(sun).ComputeLocalToWorldTransform(time).TransformDir(
+                Gf.Vec3d(0, 0, -1)).GetNormalized()
+            high = max(0.0, min(1.0, -shines[1] / 0.5))        # all blue from 30 degrees up
+            colour = tuple(SKY_LOW[i] + (SKY_COLOUR[i] - SKY_LOW[i]) * high for i in range(3))
+            level = power * SKY_FILL
+        light.parmTuple("light_color").set(colour)
+        light.parm("light_intensity").set(value(api.GetIntensityAttr(), 1.0) * level)
         light.parm("light_exposure").set(value(api.GetExposureAttr(), 0.0))
         return light
     if prim.GetTypeName().startswith("DomeLight"):  # DomeLight_1 is no DomeLight to IsA

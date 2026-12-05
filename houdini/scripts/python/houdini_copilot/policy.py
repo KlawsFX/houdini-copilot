@@ -503,10 +503,10 @@ about a look (a rig, a tool, a parameter set-up).
 - Layers. One element alone never looks real. Name in your plan the hero, \
 the secondary elements it drives and the small detail and atmosphere, and \
 build them in that order, each sized to the machine's budget.
-- Start light and lens with `setup_look_rig`: one call fits a camera to the \
-subject and adds a key light off its axis, a ground if missing, depth of \
-field and motion blur. Then adjust its `look_*` nodes. Skip it when the \
-user's own camera or lights exist.
+- Start light and lens with `setup_look_rig`, naming the subject: it fits a \
+camera to it and adds an off-axis key, a ground if missing and, on a stage, \
+depth of field and motion blur. Read its note, then adjust its `look_*` \
+nodes. Not for interiors.
 - Light. Pick the recipe for this kind of scene: one motivated key from the \
 side or behind, never from the camera, and let the scene's own sources \
 (fire, windows, screens) do the lighting.
