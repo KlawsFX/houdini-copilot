@@ -662,7 +662,8 @@ def _capture_headless(output_path: str, look: bool) -> dict:
         "note": ("Houdini has no window here, so this is an OpenGL render, "
                  "not the viewport and not Karma. It shows: "
                  + "; ".join(shows) + ". "
-                 "Unlike Karma it has no bounced light (shadows are pure black), "
+                 "Unlike Karma it has no bounced light (shadows are pure black, with "
+                 "hard edges), "
                  "no reflections of other objects (metals reflect only an "
                  "environment light's map), no depth of field or motion blur, and "
                  "its brightness is not Karma's: judge framing, light direction, "
@@ -673,6 +674,10 @@ def _capture_headless(output_path: str, look: bool) -> dict:
         result["stats"] = stats
         result["stats_cover"] = ("only the pixels the scene covers ('covered' is "
                                  "their share of the frame); the backdrop is left out")
+        if not stats.get("covered"):
+            result["note"] = ("NOTHING IS IN FRAME: this camera sees none of the "
+                              "scene (it may be inside an object or point away). "
+                              + result["note"])
     if look:
         result["look"] = [label for label in shows if label == "ambient occlusion"]
     return result

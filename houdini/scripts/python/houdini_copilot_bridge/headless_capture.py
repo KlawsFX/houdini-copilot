@@ -15,10 +15,11 @@ unsaved state and its node graph are never touched, and nothing is saved.
 
 The picture shows the scene as it was set up, as far as OpenGL can:
 
-- Geometry: the display node of /stage when its stage holds geometry
-  (flattened to a USD file, which the child turns into polygons), because
-  that is what a render sees. Otherwise every displayed geometry object in
-  /obj, its display SOP in world space.
+- Geometry: the display node of /stage when its stage holds geometry a
+  render would show (flattened to a USD file, which the child turns into
+  polygons), because that is what a render sees. Otherwise, or when the
+  camera that was named is an /obj camera, every displayed geometry object
+  in /obj, its display SOP in world space.
 - Camera: the one named with set_viewport_camera, else the scene's only
   camera (for a stage: the render settings' camera first). With none, or with
   several and none named, a three-quarter view that fits everything.
@@ -52,6 +53,13 @@ TIMEOUT = 90                    # seconds; tool calls give up at about 120
 KEY, FILL = 1.0, 0.4            # the default lights' intensities
 BACKGROUND = (90, 94, 100)      # empty pixels: dark objects stay visible on it
 LIGHT_TYPES = ("hlight", "envlight", "light")
+# How OpenGL draws area lights, measured on 22.0.368 through this file's own
+# render settings (a ground 7 units under a light, against a point light of
+# the same intensity): a normalised grid reads 3.1 times the point light,
+# which is the pi a flat emitter gives straight ahead, and a disk reads 4.7
+# times dimmer than a grid of the same power. See _for_opengl.
+FLAT_ON_AXIS = 3.1
+DISK_SHORTFALL = 4.7
 # Objects whose geometry is a control shape, not scenery.
 HELPERS = ("cam", "null", "bone", "rivet", "blend", "sticky", "pathcv", "path", "handle",
            "fetch", "switcher", "microphone", "sound", "stereocamrig", "ambient")
@@ -307,10 +315,15 @@ def _write_materials(work: str) -> list[dict]:
 
 def _write_lop(path: str) -> dict | None:
     """The stage at /stage's display node, flattened, and its camera. None
-    when there is no stage with geometry in it."""
-    from pxr import UsdGeom, UsdRender
+    when there is no stage with geometry a render would show (a stage of
+    lights only, or with everything hidden, draws nothing)."""
+    import hou
+    from pxr import Usd, UsdGeom, UsdRender
     stage = _display_stage()
-    if stage is None or not any(prim.IsA(UsdGeom.Boundable) for prim in stage.Traverse()):
+    time = Usd.TimeCode(hou.frame())
+    if stage is None or not any(
+            (prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer))
+            and not _prim_not_rendered(prim, time) for prim in stage.Traverse()):
         return None
     stage.Export(path)
     cameras = [str(prim.GetPath()) for prim in stage.Traverse() if prim.IsA(UsdGeom.Camera)]
@@ -351,24 +364,33 @@ def capture(output_path: str, look: bool = False) -> tuple[list[str], dict | Non
         job = {"image": output_path, "frame": hou.frame(), "look": bool(look),
                "hip": hou.text.expandString("$HIP"), "job": hou.text.expandString("$JOB")}
         # A stage with geometry is what a render sees, so it is drawn even
-        # when /obj shows geometry too (often the same, imported into it).
-        scene = os.path.join(work, "scene.usd")
-        stage = _write_lop(scene)
+        # when /obj shows geometry too (often the same, imported into it),
+        # unless the camera that was named is an /obj camera.
+        named = hou.node(chosen_camera) if chosen_camera else None
+        obj_first = isinstance(named, hou.ObjNode)
+        usd_file = os.path.join(work, "scene.usd")
+        sop_file = os.path.join(work, "scene.bgeo.sc")
+        nested = _write_sop(sop_file, work) if obj_first else None
+        stage = _write_lop(usd_file) if nested is None else None
         if stage is not None:
-            job.update(kind="lop", scene=scene, camera=stage["camera"])
+            job.update(kind="lop", scene=usd_file, camera=stage["camera"])
             shows = ["the USD stage at /stage's display node"
                      + (" (the objects in /obj are not drawn on their own: only what "
-                        "the stage imports is in the picture)" if _obj_shows_geometry() else "")]
+                        "the stage imports is in the picture; name an /obj camera with "
+                        "set_viewport_camera to draw /obj instead)"
+                        if _obj_shows_geometry() else "")]
         else:
-            scene = os.path.join(work, "scene.bgeo.sc")
-            nested = _write_sop(scene, work)
+            if nested is None and not obj_first:
+                nested = _write_sop(sop_file, work)
             if nested is None:
                 raise RuntimeError(
                     "Nothing is displayed: no display node in /stage and no "
                     "object in /obj shows any geometry.")
-            job.update(kind="sop", scene=scene, camera=_obj_camera(), nested=nested,
+            job.update(kind="sop", scene=sop_file, camera=_obj_camera(), nested=nested,
                        lights=_write_lights(work), materials=_write_materials(work))
-            shows = ["the geometry objects displayed in /obj"]
+            shows = ["the geometry objects displayed in /obj"
+                     + (" (the camera that was named is an /obj camera, so the stage "
+                        "is not drawn)" if obj_first and _display_stage() is not None else "")]
         job_file = os.path.join(work, "job.json")
         with open(job_file, "w", encoding="utf-8") as handle:
             json.dump(job, handle)
@@ -485,10 +507,12 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
     loader = obj.createNode("geo", "stage_loader")
     packed = loader.createNode("lopimport")
     packed.parm("loppath").set(layer.path())
-    packed.parm("primpattern").set("%type:Boundable")
+    # An instancer brings its instances; its prototypes are not scenery.
+    packed.parm("primpattern").set("%type:Boundable - %descendants(%type:PointInstancer)")
     polygons = loader.createNode("unpackusd")
     polygons.setInput(0, packed)
     polygons.parm("output").set("polygons")
+    polygons.parm("limititerations").set(0)     # down to polygons, instances included
     last = polygons
     for owner in ("point", "vertex"):           # a display colour, per face
         found = (polygons.geometry().findPointAttrib("Cd") if owner == "point"
@@ -509,7 +533,7 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
               or (has_path and paths[index] in hidden)]
     if doomed:                      # camera and light shapes are not scenery
         geo.deletePrims(doomed)
-    if not geo.intrinsicValue("primitivecount"):
+    if not geo.intrinsicValue("pointcount"):
         raise RuntimeError("The stage holds no visible geometry that can be drawn.")
     read, used = _colour_from_materials(stage, geo)
     if used:
@@ -535,6 +559,7 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
     if lost:
         applied.append(f"NOT in the picture: {len(lost)} light(s) of a kind OpenGL cannot "
                        f"draw ({', '.join(sorted(set(lost)))})")
+        job["lights_lost"] = len(lost)
     camera = None
     if job["camera"]:
         prim = stage.GetPrimAtPath(job["camera"])
@@ -546,6 +571,9 @@ def _usd_to_scene(job: dict, work: str, applied: list) -> None:
         camera = {"path": job["camera"], "xform": [v for row in matrix for v in row],
                   "focal": usd.GetFocalLengthAttr().Get(time) or 50.0, "aperture": wide,
                   "res": [wide, high], "near": clip[0], "far": clip[1]}
+        if usd.GetProjectionAttr().Get(time) == UsdGeom.Tokens.orthographic:
+            # USD apertures are in tenths of a scene unit.
+            camera["window"] = {"projection": 1, "orthowidth": wide / 10.0}
     job.update(scene=scene, camera=camera, stage_lights=lights)
 
 
@@ -557,11 +585,13 @@ def _usd_prim(stage, path: str):
 
 
 def _not_rendered(stage, path: str, time) -> bool:
+    prim = _usd_prim(stage, path)
+    return prim is not None and _prim_not_rendered(prim, time)
+
+
+def _prim_not_rendered(prim, time) -> bool:
     """Hidden, or a proxy or guide: a render leaves it out."""
     from pxr import UsdGeom
-    prim = _usd_prim(stage, path)
-    if prim is None:
-        return False
     shown = UsdGeom.Imageable(prim)
     return (shown.ComputeVisibility(time) == UsdGeom.Tokens.invisible
             or shown.ComputePurpose() in (UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide))
@@ -630,7 +660,6 @@ def _object_light(obj, prim, time):
         got = attr.Get(time) if attr else None
         return default if got is None else got
 
-    power = 1.0
     if prim.IsA(UsdLux.DomeLight):
         light = obj.createNode("envlight", prim.GetName())
         texture = UsdLux.DomeLight(prim).GetTextureFileAttr().Get(time)
@@ -659,30 +688,55 @@ def _object_light(obj, prim, time):
         elif shape == "tube":
             tube = UsdLux.CylinderLight(prim)
             size = (value(tube.GetLengthAttr(), 1.0), 2 * value(tube.GetRadiusAttr(), 0.5))
+        light.parm("light_type").set(shape)
+        if size:
+            light.parmTuple("areasize").set(size)
         # USD lights are not normalised unless they say so; object lights are.
-        normalised = bool(value(api.GetNormalizeAttr(), False))
+        light.parm("normalizearea").set(int(bool(value(api.GetNormalizeAttr(), False))))
         shaping = UsdLux.ShapingAPI(prim)
         cone = value(shaping.GetShapingConeAngleAttr(), 90.0)
-        if shape != "distant" and cone < 90.0:
-            # A spot. OpenGL draws a cone on a point light only, so the light
-            # loses its size here (soft shadow edges) and keeps its power.
-            if size and not normalised:
-                area = {"grid": size[0] * size[1], "disk": math.pi * size[0] ** 2 / 4,
-                        "sphere": math.pi * size[0] ** 2, "tube": math.pi * size[0] * size[1]}
-                power = area[shape]
-            shape, size, normalised = "point", None, True
+        spot = shape != "distant" and cone < 90.0
+        if spot:
             soft = value(shaping.GetShapingConeSoftnessAttr(), 0.0)
             light.parm("coneenable").set(1)
             light.parm("coneangle").set(2 * cone)       # USD gives the half angle
             light.parm("conedelta").set(max(2 * cone * soft, 0.5))
-        light.parm("light_type").set(shape)
-        if size:
-            light.parmTuple("areasize").set(size)
-        light.parm("normalizearea").set(int(normalised))
-    light.parm("light_intensity").set(value(api.GetIntensityAttr(), 1.0) * power)
+            light.parm("coneroll").set(0)               # USD cones do not dim towards the edge
+        _for_opengl(light, spot)
+    light.parm("light_intensity").set(
+        value(api.GetIntensityAttr(), 1.0) * light.evalParm("light_intensity"))
     light.parm("light_exposure").set(value(api.GetExposureAttr(), 0.0))
     light.parmTuple("light_color").set(tuple(value(api.GetColorAttr(), (1.0, 1.0, 1.0))))
     return light
+
+
+def _for_opengl(light, spot: bool = False) -> None:
+    """Rewrite an area light so OpenGL shows about the power a render would.
+    Its intensity is multiplied; set the light's own intensity after this.
+
+    Measured on 22.0.368: OpenGL draws a sphere light some 15 times dimmer
+    than the point light it nearly is, draws a tube light as nothing, a disk
+    4.7 times dimmer than a grid, scales a light that is not normalised by
+    far less than its area, and draws a cone on a point light only. So a
+    sphere, a tube and any spot become a point light (the soft shadow edge
+    is lost, the power is kept), and every light is drawn normalised with
+    its area folded into the intensity."""
+    kind = light.parm("light_type")
+    shape = kind.evalAsString() if kind is not None else ""
+    if shape not in ("grid", "disk", "sphere", "tube"):
+        return
+    wide, high = light.evalParmTuple("areasize")
+    area = {"grid": wide * high, "disk": math.pi * wide * high / 4,
+            "sphere": math.pi * wide * high, "tube": math.pi * wide * high}[shape]
+    power = 1.0 if light.evalParm("normalizearea") else area
+    if spot or shape in ("sphere", "tube"):
+        if shape in ("grid", "disk"):
+            power *= FLAT_ON_AXIS       # what the flat light gave straight ahead
+        kind.set("point")
+    elif shape == "disk":
+        power *= DISK_SHORTFALL
+    light.parm("normalizearea").set(1)
+    light.parm("light_intensity").set(light.evalParm("light_intensity") * power)
 
 
 def _build_scene(job: dict, rop, applied: list) -> None:
@@ -717,6 +771,8 @@ def _build_scene(job: dict, rop, applied: list) -> None:
             node.setInput(0, None)
             _set_parms(node, saved.get("parms", ()))
             node.setWorldTransform(hou.Matrix4(saved["xform"]))
+            if _kind(node) == "hlight":
+                _for_opengl(node)
             lights.append(node.path())
         except (hou.Error, StopIteration):
             continue
@@ -755,7 +811,9 @@ def _build_scene(job: dict, rop, applied: list) -> None:
         key.parm("light_intensity").set(KEY)
         fill = obj.createNode("envlight", "fill")
         fill.parm("light_intensity").set(FILL)
-        applied.append("a default key and fill light (the scene has no lights)")
+        applied.append("a default key and fill light ("
+                       + ("none of the scene's lights can be drawn" if job.get("lights_lost")
+                          else "the scene has no lights") + ")")
     camera.parmTuple("res").set(size)
     rop.parm("res1").set(size[0])
     rop.parm("res2").set(size[1])

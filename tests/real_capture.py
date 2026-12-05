@@ -52,6 +52,7 @@ def Xform "world"
     )
     {
         double radius = 1
+        color3f[] primvars:displayColor = [(0, 0, 1)]
         rel material:binding = </mats/red>
     }
 
@@ -144,6 +145,48 @@ def Camera "cam"
 }
 """
 
+# One prototype cube, instanced three times in a row.
+INSTANCES = """#usda 1.0
+(
+    upAxis = "Y"
+)
+
+def Xform "world"
+{
+    def PointInstancer "scatter"
+    {
+        point3f[] positions = [(-3, 0, 0), (0, 0, 0), (3, 0, 0)]
+        int[] protoIndices = [0, 0, 0]
+        rel prototypes = </world/scatter/protos/block>
+
+        def Scope "protos"
+        {
+            def Cube "block"
+            {
+                double size = 2
+            }
+        }
+    }
+}
+
+def Camera "cam"
+{
+    float focalLength = 30
+    float horizontalAperture = 20.955
+    float verticalAperture = 11.787
+    double3 xformOp:translate = (0, 0, 12)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+}
+"""
+
+# How many pixels are clearly blue.
+BLUE = """
+from PIL import Image
+with Image.open({path!r}) as _im:
+    _blue = sum(1 for r, g, b in _im.convert('RGB').getdata()
+                if b > 60 and b > 2 * r and b > 2 * g)
+"""
+
 
 def setUpModule():
     global houdini
@@ -158,7 +201,7 @@ def tearDownModule():
 
 
 class HeadlessCapture(unittest.TestCase):
-    def capture(self, path: str, look: bool, expect_size=(960, 540)) -> dict:
+    def capture(self, path: str, look: bool, expect_size=(960, 540), plain=False) -> dict:
         started = time.time()
         reply = houdini.execute("viewport.capture_screenshot",
                                 {"output_path": path, "look": look}, timeout=150)
@@ -170,8 +213,9 @@ class HeadlessCapture(unittest.TestCase):
         self.assertGreater(len(base64.b64decode(data["image_base64"])), 2000)
         size, spread, colours = houdini.value(PIXELS.format(path=data["output_path"]), "_pixels")
         self.assertEqual(size, list(expect_size))
-        self.assertTrue(all(s > 8 for s in spread), f"nearly flat image: {spread}")
-        self.assertGreater(colours, 200)
+        if not plain:           # a few flat faces have few colours
+            self.assertTrue(all(s > 8 for s in spread), f"nearly flat image: {spread}")
+            self.assertGreater(colours, 200)
         return data
 
     def test_captures_in_a_row_leave_the_scene_alone(self):
@@ -340,12 +384,14 @@ class HeadlessCapture(unittest.TestCase):
             self.assertIn("/obj are not drawn", full["note"])
             self.assertNotIn("/obj are not drawn", bare["note"])
             stats = full["stats"]
-            # The bound materials: a green ground and a red ball, and the cube
-            # with no material keeps its own blue without taking theirs away.
+            # The bound materials: a green ground and a red ball (whose own blue
+            # display colour gives way to its material), and the cube with no
+            # material keeps its blue without taking theirs away.
             red, green, blue = stats["mean_rgb"]
             self.assertGreater(green, red * 1.5, stats)
             self.assertGreater(red, blue * 1.5, stats)
-            self.assertGreater(blue, 0.01, stats)
+            # The blue cube is in the picture, on its lit faces at least.
+            self.assertGreater(houdini.value(BLUE.format(path=full["output_path"]), "_blue"), 300)
             # A spot: the ground outside its cone is unlit.
             self.assertGreater(stats["clipped_black"], 0.3, stats)
             self.assertGreater(stats["luminance_p5_p50_p95"][2], 0.2, stats)
@@ -359,6 +405,60 @@ class HeadlessCapture(unittest.TestCase):
             self.assertEqual(reply.get("status"), "success", str(reply)[:300])
             reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": "/world/ball"})
             self.assertNotEqual(reply.get("status"), "success", str(reply)[:300])
+
+    def test_which_network_is_drawn(self):
+        # A stage with lights only draws nothing: /obj is shown.
+        self.clear(
+            "ball = hou.node('/obj').createNode('geo', 'ball')\n"
+            "ball.createNode('sphere').parm('type').set('polymesh')\n"
+            "light = hou.node('/stage').createNode('light'); light.setDisplayFlag(True)\n")
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.capture((Path(folder) / "lights.png").as_posix(), False)
+            self.assertIn("geometry objects displayed in /obj", data["note"])
+
+            # A stage with geometry wins, until an /obj camera is named.
+            file = Path(folder) / "stage.usda"
+            file.write_text(STAGE, encoding="utf-8")
+            self.clear(
+                "obj = hou.node('/obj')\n"
+                "ball = obj.createNode('geo', 'ball')\n"
+                "ball.createNode('sphere').parm('type').set('polymesh')\n"
+                "cam = obj.createNode('cam', 'objcam'); cam.parmTuple('t').set((0, 0, 5))\n"
+                "layer = hou.node('/stage').createNode('sublayer')\n"
+                f"layer.parm('filepath1').set({file.as_posix()!r})\n"
+                "layer.setDisplayFlag(True)\n")
+            staged = self.capture((Path(folder) / "staged.png").as_posix(), False)
+            self.assertIn("USD stage", staged["note"])
+            self.assertIn("camera /cam", staged["note"])
+            reply = houdini.execute("viewport.set_viewport_camera", {"camera_path": "/obj/objcam"})
+            self.assertEqual(reply.get("status"), "success", str(reply)[:300])
+            modelled = self.capture((Path(folder) / "modelled.png").as_posix(), False)
+            self.assertIn("geometry objects displayed in /obj", modelled["note"])
+            self.assertIn("camera /obj/objcam", modelled["note"])
+            self.assertIn("the stage is not drawn", modelled["note"])
+            # The white ball alone: no green ground, no red ball.
+            red, green, blue = modelled["stats"]["mean_rgb"]
+            self.assertAlmostEqual(red, green, delta=0.02)
+
+    def test_a_stage_s_instances_are_drawn(self):
+        # Three cubes from one prototype, against the same stage with one.
+        with tempfile.TemporaryDirectory() as folder:
+            covered = {}
+            for name, text in (("three", INSTANCES), ("one", INSTANCES.replace(
+                    "[(-3, 0, 0), (0, 0, 0), (3, 0, 0)]", "[(0, 0, 0)]").replace(
+                    "[0, 0, 0]", "[0]"))):
+                file = Path(folder) / f"{name}.usda"
+                file.write_text(text, encoding="utf-8")
+                self.clear("layer = hou.node('/stage').createNode('sublayer')\n"
+                           f"layer.parm('filepath1').set({file.as_posix()!r})\n"
+                           "layer.setDisplayFlag(True)\n")
+                data = self.capture((Path(folder) / f"{name}.png").as_posix(), False,
+                                    plain=True)
+                self.assertIn("camera /cam", data["note"])
+                covered[name] = data["stats"]["covered"]
+            self.assertGreater(covered["one"], 0.002, covered)
+            self.assertGreater(covered["three"], covered["one"] * 2.5, covered)
+            self.assertLess(covered["three"], covered["one"] * 3.5, covered)
 
     def test_nothing_displayed_is_a_clear_error(self):
         # A null's control shape and a camera are not scenery.
