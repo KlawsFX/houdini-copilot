@@ -757,6 +757,67 @@ def fracture_proof():
     return [before[0], max(packed, after), share, volume / before[1] if before[1] else 0.0]
 
 
+def held_up(gap=0.002):
+    """Share of pieces held up: on the floor (lowest point at the scene's
+    bottom) or touching, box to box, a piece that is. 1.0 when nothing floats."""
+    import numpy as np
+    t = topo()
+    if not t.F:
+        return 0.0
+    lo, hi, _closed, _vol, _lab = _piece_arrays()
+    k = len(lo)
+    held = lo[:, 1] <= lo[:, 1].min() + gap
+    near = ((lo[:, None, :] <= hi[None] + gap) & (lo[None] <= hi[:, None, :] + gap)).all(axis=2)
+    while True:
+        grown = held | (near & held[None]).any(axis=1)
+        if (grown == held).all():
+            break
+        held = grown
+    return float(held.sum()) / k
+
+
+def texel_spread():
+    """p90 / p10 of sqrt(uv area / surface area) over the faces: 1.0 when every
+    face gets the same texture density, large when some are stretched."""
+    import numpy as np
+    t = topo()
+    if not t.F or not t.has_uv:
+        return 1e9
+    ua, va = t.uvp[:, 0], t.uvp[:, 1]
+    s = ua * va[t.nxt] - ua[t.nxt] * va
+    uvarea = np.abs(0.5 * np.bincount(t.fid, s, minlength=t.F))
+    ok = (~t.degen) & (t.area > 1e-10) & (uvarea > 1e-14)
+    if not ok.any():
+        return 1e9
+    d = np.sqrt(uvarea[ok] / t.area[ok])
+    lo, hi = np.percentile(d, [10, 90])
+    return float(hi / lo) if lo > 0 else 1e9
+
+
+def material_colour():
+    """[base colour of the first assigned material, whether a node drives it],
+    from shop_materialpath; None when nothing is assigned."""
+    paths = [p for p in _prim_strings("shop_materialpath") if p]
+    node = hou.node(paths[0]) if paths else None
+    if node is None:
+        return None
+    candidates = [node] + list(node.allSubChildren())
+    for n in candidates:
+        for name in ("basecolor", "base_color"):
+            pt = n.parmTuple(name)
+            if pt is not None and len(pt) == 3:
+                driven = False
+                for i, inp in enumerate(n.inputNames() if hasattr(n, "inputNames") else []):
+                    if inp in (name, "base_color", "basecolor") and n.input(i) is not None:
+                        driven = True
+                return [list(pt.eval()), driven]
+    return None
+
+
+def luminance(rgb):
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+
 def run_checks(checks):
     _CACHE.clear()
     out = []

@@ -23,7 +23,8 @@ async def check_parts_spec(
 ) -> dict:
     """Check a parts file (a big model as numbers: sections with envelopes,
     items, attachments, interfaces) by arithmetic before building: items
-    outside envelopes, clashes, joints with no gap rule or owner. Pass the
+    outside envelopes, clashes, sections nothing holds up, attached sections
+    whose items do not meet, joints with no owner. Pass the
     file, or geo_path of a laid-out model. Playbook: modeling-by-parts.
 
     Args:
@@ -56,8 +57,8 @@ async def build_part_standins(
 @mcp.tool()
 async def check_parts_assembly(ctx: Context, geo_path: str) -> dict:
     """Check built sections against the parts file stored on the geo object:
-    outside the envelope, attached sections not touching, unattached ones
-    whose surfaces intersect. Each issue names the section to fix.
+    outside the envelope, attached sections not touching, sections left
+    hanging, unattached ones whose surfaces intersect. Each issue names the section to fix.
 
     Args:
         geo_path: The geo object laid out by build_part_standins.
