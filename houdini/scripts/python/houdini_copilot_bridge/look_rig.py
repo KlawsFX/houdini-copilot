@@ -92,9 +92,24 @@ def lies_flat(size) -> bool:
     return is_flat(size) or (max(width, depth) >= 200.0 and height <= 0.4 * max(width, depth))
 
 
-def is_terrain(size) -> bool:
-    """Shaped like ground one can stand on: lying flat and at least 20 m wide."""
-    return lies_flat(size) and max(size[0], size[2]) >= 20.0
+def is_terrain(size, tops=None, base_y: float = 0.0) -> bool:
+    """Ground one can stand on: at least 20 m wide both ways and low for its
+    width. tops: the heights of its own top surface on a grid over its
+    footprint, None where it has none there. With them, land is told from a
+    row of houses (which has gaps) and from a building (whose top never
+    comes down near its base), so hills on a small plot count too."""
+    width, height, depth = size
+    wide, narrow = max(width, depth), min(width, depth)
+    if wide < 20.0 or narrow < 0.25 * wide:
+        return False                        # a train, a wall, a street front
+    if tops is None:
+        return lies_flat(size)
+    found = [top for top in tops if top is not None]
+    if not tops or len(found) < 0.9 * len(tops):
+        return False
+    if is_flat(size):
+        return True
+    return height <= 0.4 * narrow and min(found) <= base_y + height / 3.0
 
 
 def guess_subject(boxes: dict) -> list:
@@ -107,12 +122,17 @@ def guess_subject(boxes: dict) -> list:
         lo, hi = boxes[name]
         return tuple(hi[i] - lo[i] for i in range(3))
 
+    # The two lowest and two highest of every axis, so "everything but this
+    # one" costs nothing per name (a stage can hold thousands of prims).
+    lows = [sorted((boxes[name][0][i], name) for name in boxes)[:2] for i in range(3)]
+    highs = [sorted(((boxes[name][1][i], name) for name in boxes), reverse=True)[:2]
+             for i in range(3)]
+
     def backdrop(name) -> bool:
-        rest = [boxes[other] for other in boxes if other != name]
-        if not rest:
+        if len(boxes) < 2:
             return False
-        lo = [min(box[0][i] for box in rest) for i in range(3)]
-        hi = [max(box[1][i] for box in rest) for i in range(3)]
+        lo = [next(value for value, owner in lows[i] if owner != name) for i in range(3)]
+        hi = [next(value for value, owner in highs[i] if owner != name) for i in range(3)]
         mine = boxes[name]
         around = all(mine[0][i] <= lo[i] + 1e-6 and mine[1][i] >= hi[i] - 1e-6 for i in range(3))
         return around and max(size(name)) >= 5.0 * max(max(hi[i] - lo[i] for i in range(3)), 1e-6)
@@ -236,7 +256,8 @@ def sight_points(lo, hi):
 def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASPECT,
                  focal: float | None = None, fstop: float | None = None,
                  ground_at=None, scene=None, airborne: bool = False,
-                 max_distance: float | None = None, base_y: float | None = None) -> dict:
+                 max_distance: float | None = None, base_y: float | None = None,
+                 within: bool = False) -> dict:
     """Where the camera for this shot stands and how its lens is set.
 
     lo, hi: the subject's bounding box. view_from: the side the camera
@@ -253,7 +274,9 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     the camera may stand from the subject's centre (the walls of a room);
     the lens is widened to fit, and at the widest lens the subject is cut.
     base_y: the level the subject stands on when that is above its lowest
-    point (a boulder half in the ground).
+    point (a boulder half in the ground). within: the subject is land, so
+    the camera stands on it, most of the way out to its edge, and looks back
+    across it instead of holding all of it from outside.
     """
     spec = SHOTS[shot]
     wanted = float(focal or spec["focal"])
@@ -313,8 +336,19 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
                 farthest *= 1.1
         return farthest
 
-    lens, distance, cut = wanted, fit(wanted), False
-    if max_distance is not None and distance > max_distance:
+    lens, cut = wanted, False
+    if within:
+        out_x = (hi[0] - lo[0]) / 2.0 / max(abs(math.sin(side)), 1e-9)
+        out_z = (hi[2] - lo[2]) / 2.0 / max(abs(math.cos(side)), 1e-9)
+        distance, cut, framing = 0.8 * min(out_x, out_z), True, "the land, from a point on it"
+        for _ in range(12):                 # inwards, past where it has a hole
+            spot = position(distance, False)
+            if ground_at is None or ground(spot[0], spot[2]) is not None:
+                break
+            distance *= 0.8
+    else:
+        distance = fit(wanted)
+    if not within and max_distance is not None and distance > max_distance:
         for wider in (70.0, 50.0, 35.0, 28.0, 24.0, 20.0, 16.0, WIDEST):
             if wider >= lens:
                 continue
@@ -326,16 +360,22 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
 
     where = position(distance, real=True)
     under = ground(where[0], where[2])
+    if within:                              # at the land in the middle, not the box's middle
+        middle = ground(centre[0], centre[2])
+        centre = (centre[0], centre[1] if middle is None else middle, centre[2])
     forward = _unit(_sub(centre, where))
     to_centre = math.sqrt(_dot(_sub(centre, where), _sub(centre, where)))
     extent, near, far = frame_extent(where, centre, flo, fhi, lens, aspect)
     _, whole_near, whole_far = frame_extent(where, centre, lo, hi, lens, aspect)
+    if within:                              # some of it is behind the camera
+        whole_far = max(math.sqrt(_dot(_sub(corner, where), _sub(corner, where)))
+                        for corner in _corners(lo, hi))
     # A thin focus sits on the near face, where the eyes are, not in the middle.
     focus = near + 0.25 * (far - near) if shot in SHALLOW else to_centre
     focus = max(focus, 1e-3)
 
     chosen = float(fstop or spec["fstop"])
-    if fstop is None and shot not in SHALLOW:
+    if fstop is None and shot not in SHALLOW and not within:
         # A big subject half out of focus reads as a miniature: stop down
         # until all of it is sharp.
         for stop in STOPS:
@@ -351,7 +391,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     # camera's feet and whatever stands behind.
     height = None if (ground_at is not None and under is None) else (
         where[1] - (floor if under is None else under))
-    clip_near = max(whole_near, 1e-3) * 0.2
+    clip_near = 0.5 if within else max(whole_near, 1e-3) * 0.2
     if height is not None and height > 0.02:
         clip_near = min(clip_near, height * 0.5)
     reach = max(whole_far, to_centre)

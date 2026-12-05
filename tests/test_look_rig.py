@@ -537,5 +537,119 @@ class WhatWasFound(unittest.TestCase):
         self.assertEqual(len(set(points)), 9)
 
 
+class ThirdLook(unittest.TestCase):
+    """The third judge's cases."""
+
+    FULL = [50.0] * 25                      # a top surface everywhere, at one height
+
+    def test_land_is_told_from_houses_and_buildings_by_its_own_top(self):
+        hills = [0.0, 4.0, 9.0, 15.0, 30.0] * 5
+        self.assertTrue(look_rig.is_terrain((120.0, 30.0, 120.0), hills, 0.0))
+        self.assertTrue(look_rig.is_terrain((60.0, 20.0, 60.0), [1.0, 8.0, 14.0, 20.0, 5.0] * 5, 0.0))
+        # A hall as wide and high: its roof never comes down near its base.
+        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [30.0] * 25, 0.0))
+        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [12.0, 30.0] * 12 + [30.0], 0.0))
+        # Too steep for its width to be stood on.
+        self.assertFalse(look_rig.is_terrain((60.0, 30.0, 60.0), [0.0, 30.0] * 12 + [5.0], 0.0))
+        # Houses with streets between them: a quarter of it has no top.
+        gaps = [6.0] * 18 + [None] * 7
+        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), gaps, 0.0))
+        self.assertTrue(look_rig.is_terrain((60.0, 6.0, 60.0), [6.0] * 23 + [None] * 2, 0.0))
+        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), [], 0.0))
+        # A train, a street front, a wall: long, not wide.
+        for size in ((120.0, 4.0, 3.0), (68.0, 6.0, 10.0), (200.0, 12.0, 0.5)):
+            self.assertFalse(look_rig.is_terrain(size), size)
+            self.assertFalse(look_rig.is_terrain(size, self.FULL, 0.0), size)
+        # The base is where it is, not at zero.
+        self.assertTrue(look_rig.is_terrain((120.0, 30.0, 120.0), [h + 400.0 for h in hills], 400.0))
+        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [h + 400.0 for h in hills], 0.0))
+        self.assertFalse(look_rig.is_terrain((15.0, 0.1, 15.0), [0.1] * 25, 0.0))     # a patio
+
+    def test_guessing_among_thousands_is_quick_and_the_same(self):
+        import time
+        boxes = {"dome": ((-15000.0, -15000.0, -15000.0), (15000.0, 15000.0, 15000.0)),
+                 "ground": ((-2000.0, -0.2, -2000.0), (2000.0, 0.0, 2000.0))}
+        for i in range(4000):
+            x, z = (i % 64) * 20.0 - 640.0, (i // 64) * 20.0 - 640.0
+            boxes["crate_%04d" % i] = ((x, 0.0, z), (x + 2.0, 2.0, z + 2.0))
+        started = time.perf_counter()
+        guessed = look_rig.guess_subject(boxes)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertEqual(len(guessed), 4000)
+        self.assertNotIn("dome", guessed)
+        self.assertNotIn("ground", guessed)
+        # Two things as big as each other: neither is the other's backdrop.
+        twins = {"a": ((-1.0, 0.0, -1.0), (1.0, 2.0, 1.0)), "b": ((-1.0, 0.0, -1.0), (1.0, 2.0, 1.0))}
+        self.assertEqual(look_rig.guess_subject(twins), ["a", "b"])
+
+    def test_a_camera_on_the_land_stands_near_its_edge_and_looks_across_it(self):
+        lo, hi = (-500.0, 0.0, -300.0), (500.0, 200.0, 300.0)
+
+        def ground(x, z):
+            return 100.0 + 0.1 * x if abs(x) <= 500.0 and abs(z) <= 300.0 else None
+
+        for view in (0.0, 25.0, 90.0, 200.0, -90.0):
+            camera = look_rig.place_camera(lo, hi, "establishing", view, ground_at=ground,
+                                           within=True)
+            x, y, z = camera["position"]
+            self.assertTrue(abs(x) < 500.0 and abs(z) < 300.0, (view, x, z))
+            self.assertAlmostEqual(y, ground(x, z) + 1.6, places=6)
+            self.assertAlmostEqual(camera["height_above_ground"], 1.6, places=6)
+            self.assertEqual(camera["target"], (0.0, 100.0, 0.0))      # the land in the middle
+            self.assertGreater(camera["distance"], 200.0)
+            self.assertTrue(camera["cut"])
+            self.assertIn("from a point on it", camera["framing"])
+            self.assertEqual(camera["near"], 0.5)
+            self.assertGreater(camera["far"], 1000.0)
+            self.assertEqual((camera["focal"], camera["fstop"]), (20.0, 8.0))
+            self.assertTrue(math.isinf(camera["sharp_to"]))
+            # On the side asked for.
+            self.assertGreater(x * math.sin(math.radians(view)) + z * math.cos(math.radians(view)), 0.0)
+        # Land with a hole where the camera would stand: it steps in to where there is ground.
+        camera = look_rig.place_camera(lo, hi, "establishing", 0.0, within=True,
+                                       ground_at=lambda x, z: 100.0 if abs(z) < 150.0 else None)
+        self.assertLess(abs(camera["position"][2]), 150.0)
+        self.assertIsNotNone(camera["height_above_ground"])
+
+    def test_the_subject_rule_keeps_the_camera_over_its_own_ground(self):
+        # From up the slope the ground under the camera is above the height
+        # the subject alone would give: the camera is still above that ground.
+        lo, hi = BOXES["car"]
+        camera = look_rig.place_camera(lo, hi, "medium", ground_at=lambda x, z: 5.0)
+        self.assertGreaterEqual(camera["height_above_ground"], 0.2 - 1e-9)
+        self.assertAlmostEqual(camera["position"][1], 5.2, places=6)
+
+    def test_a_sunk_subject_is_seen_from_its_level_without_any_ground_given(self):
+        lo, hi = (-2.0, -2.4, -2.0), (2.0, 1.6, 2.0)
+        camera = look_rig.place_camera(lo, hi, "medium", base_y=0.0)
+        self.assertAlmostEqual(camera["position"][1], 0.6 * 1.6, places=6)
+        tower = look_rig.place_camera((-4.0, -5.0, -4.0), (4.0, 25.0, 4.0), "huge", base_y=0.0)
+        self.assertAlmostEqual(tower["position"][1], 1.4, places=6)
+        self.assertAlmostEqual(tower["height_above_ground"], 1.4, places=6)
+
+    def test_the_near_plane_is_a_fifth_of_the_way_to_the_subject(self):
+        lo, hi = BOXES["off_origin"]
+        camera = look_rig.place_camera(lo, hi, "product", ground_at=lambda x, z: None)
+        nearest = look_rig.frame_extent(camera["position"], camera["target"], lo, hi,
+                                        camera["focal"])[1]
+        self.assertAlmostEqual(camera["near"], 0.2 * nearest, places=6)
+
+    def test_only_a_standing_figure_gets_head_and_shoulders(self):
+        whole = "the whole subject"
+        self.assertEqual(look_rig.framed_box((-0.5, 0.0, -0.5), (0.5, 1.5, 0.5), "portrait")[2], whole)
+        self.assertEqual(look_rig.framed_box((-0.15, 0.0, -0.15), (0.15, 1.0, 0.15), "portrait")[2], whole)
+        self.assertNotEqual(look_rig.framed_box((-0.3, 0.0, -0.3), (0.3, 1.3, 0.3), "portrait")[2], whole)
+        self.assertEqual(look_rig.framed_box(*PERSON, "medium")[2], whole)
+
+    def test_sharpness_reaches_infinity_only_past_the_hyperfocal_distance(self):
+        near, far = look_rig.depth_of_field(20.0, 8.0, 100.0)
+        self.assertTrue(math.isinf(far) and 1.5 < near < 1.8)
+        near, far = look_rig.depth_of_field(85.0, 2.2, 3.0)
+        self.assertTrue(2.9 < near < 3.0 < far < 3.1, (near, far))
+        hyperfocal = 0.05 * 0.05 / (4.0 * 0.00003) + 0.05
+        self.assertTrue(math.isinf(look_rig.depth_of_field(50.0, 4.0, hyperfocal + 0.01)[1]))
+        self.assertFalse(math.isinf(look_rig.depth_of_field(50.0, 4.0, hyperfocal - 0.5)[1]))
+
+
 if __name__ == "__main__":
     unittest.main()

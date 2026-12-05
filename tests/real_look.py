@@ -174,6 +174,83 @@ def Xform "world"
 """
 
 
+# A person on a floor with three walls in front of them that no render shows
+# (hidden, a guide, a class), and trees from an instancer whose prototype
+# stands in the same place while its instances are far off.
+UNSEEN = """#usda 1.0
+(
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+class Xform "template"
+{
+    def Cube "wall"
+    {
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 4, 2.2)
+        float3 xformOp:scale = (14, 8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+}
+def Xform "world"
+{
+    def Cube "floor"
+    {
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, -0.1, 0)
+        float3 xformOp:scale = (80, 0.2, 80)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def Cube "person"
+    {
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 0.9, 0)
+        float3 xformOp:scale = (0.5, 1.8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def Cube "hidden_wall"
+    {
+        token visibility = "invisible"
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 4, 2.5)
+        float3 xformOp:scale = (14, 8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def Cube "guide_wall"
+    {
+        uniform token purpose = "guide"
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 4, 2.8)
+        float3 xformOp:scale = (14, 8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+    def PointInstancer "trees"
+    {
+        point3f[] positions = [(30, 0, -30), (33, 0, -30)]
+        int[] protoIndices = [0, 0]
+        rel prototypes = </world/trees/Prototypes/tree>
+        float3[] extent = [(29, 0, -31), (34, 8, -29)]
+        def Scope "Prototypes"
+        {
+            def Cube "tree"
+            {
+                double size = 1
+                float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+                double3 xformOp:translate = (0, 4, 3.1)
+                float3 xformOp:scale = (14, 8, 0.3)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+        }
+    }
+}
+"""
+
 # Three houses that are instances of one, each with a lamp, and trees from a
 # point instancer whose prototype sits at the origin.
 STREET = """#usda 1.0
@@ -440,6 +517,27 @@ class LookRig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             stats = self.capture(folder, "boulder")["stats"]
         self.assertGreater(stats["luminance_p5_p50_p95"][1], 0.15, stats)
+        # With only its top half a metre showing it is the same, and what is
+        # framed is the part above the ground.
+        houdini.value("hou.node('/obj/boulder').parm('ty').set(-1.5)", "1")
+        data = self.rig(subject="/obj/boulder")
+        self.assertFalse(data["ground_added"])
+        self.assertIn("a surface", data["subject_stands_on"])
+        height = houdini.value(OBJ, "_where(_cam())[1]")
+        self.assertTrue(0.2 <= height <= 1.8, height)
+        self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
+        self.assertGreater(data["camera"]["looks_at"][1], 0.0)
+        self.assertLess(data["camera"]["distance_to_subject_m"], 12.0)
+        # A hat is not ground: someone alone under one still gets a ground at their feet.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "man = obj.createNode('geo', 'person'); man.parm('ty').set(0.9)\n"
+            "man.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n"
+            "hat = obj.createNode('geo', 'hat'); hat.parm('ty').set(1.72)\n"
+            "hat.createNode('box').parmTuple('size').set((0.6, 0.04, 0.6))\n")
+        data = self.rig(subject="/obj/person")
+        self.assertTrue(data["ground_added"])
+        self.assertAlmostEqual(houdini.value(OBJ, "_box('/obj/look_ground')[1][1]"), 0.0, delta=0.01)
         # A wide, low aircraft high over the land is in the air, not a terrain.
         houdini.value(
             CLEAR + "obj = hou.node('/obj')\n"
@@ -471,10 +569,59 @@ class LookRig(unittest.TestCase):
         data = self.rig(subject="/obj/land")
         self.assertEqual((data["shot"], data["ground_added"]), ("establishing", False))
         self.assertIn("itself", data["subject_stands_on"])
-        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
-        if abs(x) < 500 and abs(z) < 500:           # over the land: standing on it
-            self.assertAlmostEqual(y, eval(ground) + 1.6, delta=3.0)
+        # The camera stands on the land, at eye height over the hill under it.
+        for side in (25.0, 0.0, 90.0, 200.0):
+            data = self.rig(subject="/obj/land", view_from=side)
+            x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+            self.assertTrue(abs(x) < 500 and abs(z) < 500, (side, x, z))
+            self.assertGreater(math.hypot(x, z), 300.0, side)       # out near its edge
+            self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0, msg=side)
+            self.assertAlmostEqual(data["camera"]["height_above_ground_m"], 1.6, delta=0.01)
+            self.assertNotIn("no ground under the camera", data["note"])
+            self.assertIn("from a point on it", data["camera"]["frames"])
         self.assertLess(data.get("ground_size_m", 0), 1.0)
+        # A small plot with steep hills is land too; a hall of the same size is a building.
+        houdini.value(
+            CLEAR + "land = hou.node('/obj').createNode('geo', 'land')\n"
+            "grid = land.createNode('grid'); grid.parmTuple('size').set((120, 120))\n"
+            "grid.parm('rows').set(60); grid.parm('cols').set(60)\n"
+            "lift = land.createNode('attribwrangle'); lift.setInput(0, grid)\n"
+            "lift.parm('snippet').set('@P.y = 15 + 15 * sin(@P.x * 0.04) * cos(@P.z * 0.03);')\n"
+            "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n")
+        data = self.rig(subject="/obj/land")
+        self.assertIn("itself", data["subject_stands_on"])
+        self.assertFalse(data["ground_added"])
+        houdini.value(
+            CLEAR + "hall = hou.node('/obj').createNode('geo', 'hall'); hall.parm('ty').set(15)\n"
+            "hall.createNode('box').parmTuple('size').set((120, 30, 120))\n")
+        data = self.rig(subject="/obj/hall")
+        self.assertNotIn("itself", data["subject_stands_on"])
+        self.assertTrue(data["ground_added"])
+        # A warehouse wide and low enough to be land, standing on a wider ground, is not.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "shed = obj.createNode('geo', 'warehouse'); shed.parm('ty').set(4)\n"
+            "shed.createNode('box').parmTuple('size').set((60, 8, 60))\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((600, 600))\n")
+        data = self.rig(subject="/obj/warehouse")
+        self.assertIn("a surface", data["subject_stands_on"])
+        self.assertAlmostEqual(houdini.value(OBJ, "_where(_cam())[1]"), 1.6, delta=0.01)
+        self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/warehouse')"), 0.86)
+        # A row of houses in one mesh is not land either: what hides it is seen.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "row = obj.createNode('geo', 'village'); merge = row.createNode('merge')\n"
+            "for i, x in enumerate((-30, 0, 30)):\n"
+            "    box = row.createNode('box'); box.parmTuple('size').set((8, 6, 10))\n"
+            "    box.parmTuple('t').set((x, 3, 0)); merge.setInput(i, box)\n"
+            "merge.setDisplayFlag(True); merge.setRenderFlag(True)\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((600, 600))\n"
+            "board = obj.createNode('geo', 'billboard'); board.parmTuple('t').set((0, 10, 30))\n"
+            "board.createNode('box').parmTuple('size').set((200, 20, 0.5))\n")
+        data = self.rig(subject="/obj/village", view_from=0.0)
+        self.assertIn("a surface", data["subject_stands_on"])
+        self.assertIn("blocked", data["note"])
+        houdini.value(CLEAR + hills)
         # A person on that land: the person is the subject, and whoever holds
         # the camera stands on the slope.
         houdini.value(
@@ -491,6 +638,181 @@ class LookRig(unittest.TestCase):
         self.assertTrue(0.2 <= data["camera"]["height_above_ground_m"] <= 1.81)
         self.assertLess(data["camera"]["distance_to_subject_m"], 12.0)
         self.assertGreater(data["camera"]["clip_near_far_m"][1], 4000.0)    # the dome is in
+        # A dome that far off is a backdrop, not a room: the shot is lit as
+        # the outdoors, and the reply says the dome stands before the sun.
+        self.assertEqual(data["lighting"], "afternoon")
+        self.assertNotIn("enclosed", data["note"])
+        self.assertIn("between the subject and the sun", data["note"])
+
+    def test_a_crowd_is_not_a_room_and_a_big_room_is_one(self):
+        # People a metre apart all round, open sky: hidden, but outdoors.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((100, 100))\n"
+            "for i in range(-4, 5):\n"
+            "    for j in range(-4, 5):\n"
+            "        name = 'hero' if (i, j) == (0, 0) else 'extra_%d_%d' % (i + 4, j + 4)\n"
+            "        one = obj.createNode('geo', name); one.parmTuple('t').set((i, 0.9, j))\n"
+            "        one.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n")
+        data = self.rig(subject="/obj/hero")
+        self.assertEqual(data["lighting"], "afternoon")
+        self.assertNotIn("enclosed", data["note"])
+        self.assertIn("hides much of the subject", data["note"])
+        # Someone in a hall ten metres square, one shell with its normals
+        # outwards: the first camera fits inside and sees them, and it is
+        # still a room. No sun is put outside it, the lamps and the camera
+        # are inside, and the camera stands on the floor, not on the roof.
+        for size, hall in (((10, 3, 10), "(-5, 0, -5), (5, 3, 5)"), ((6, 3, 6), "(-3, 0, -3), (3, 3, 3)")):
+            houdini.value(
+                CLEAR + "obj = hou.node('/obj')\n"
+                "room = obj.createNode('geo', 'room'); room.parm('ty').set(1.5)\n"
+                f"room.createNode('box').parmTuple('size').set({size})\n"
+                "man = obj.createNode('geo', 'person'); man.parm('ty').set(0.9)\n"
+                "man.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n")
+            data = self.rig(subject="/obj/person")
+            self.assertIn("enclosed", data["note"], size)
+            self.assertEqual((data["lighting"], data["shot"], data["ground_added"]),
+                             ("studio", "medium", False))
+            self.assertEqual(houdini.value(OBJ, "_rig('/obj')"),
+                             ["look_ambient", "look_cam", "look_fill", "look_key", "look_rim"])
+            for node in ("look_cam", "look_key", "look_fill", "look_rim"):
+                self.assertTrue(houdini.value(OBJ, f"_inside('/obj/{node}', {hall})"), (node, size))
+            height = houdini.value(OBJ, "_where(_cam())[1]")
+            self.assertTrue(0.9 <= height <= 1.8, height)
+            self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
+            self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/person')"), 0.75)
+        self.assertIn("the camera stands inside", data["note"])     # the small one moved it in
+        # A studio lit from the right when asked.
+        self.rig(subject="/obj/person", sun_side="right")
+        self.assertGreater(houdini.value(OBJ, "_from_lamp('/obj/look_key', '/obj/person')"), 0.0)
+        self.assertLess(houdini.value(OBJ, "_from_lamp('/obj/look_fill', '/obj/person')"), 0.0)
+        # On a stage a named golden hour is given, with no fog box filling the room.
+        houdini.value(
+            CLEAR + "stage = hou.node('/stage')\n"
+            "room = stage.createNode('cube', 'room'); room.parm('primpath').set('/world/room')\n"
+            "room.parm('size').set(1); room.parmTuple('s').set((10, 3, 10)); room.parm('ty').set(1.5)\n"
+            "man = stage.createNode('cube', 'person'); man.setInput(0, room)\n"
+            "man.parm('primpath').set('/world/person'); man.parm('size').set(1)\n"
+            "man.parmTuple('s').set((0.5, 1.8, 0.3)); man.parm('ty').set(0.9)\n"
+            "man.setDisplayFlag(True)\n")
+        data = self.rig(subject="/world/person")
+        self.assertEqual(data["lighting"], "studio")
+        self.assertIn("enclosed", data["note"])
+        data = self.rig(subject="/world/person", lighting="golden_hour")
+        self.assertIn("enclosed", data["note"])
+        self.assertNotIn("look_haze", houdini.value(STAGE, "_rig('/stage')"))
+
+    def test_hidden_parts_copies_of_rig_lights_and_blank_names(self):
+        # A character's subnet with a hidden 60 m collision proxy: the body is framed.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((200, 200))\n"
+            "rig = obj.createNode('subnet', 'hero_rig')\n"
+            "body = rig.createNode('geo', 'body'); body.parm('ty').set(0.9)\n"
+            "body.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n"
+            "proxy = rig.createNode('geo', 'collision_proxy'); proxy.parm('ty').set(5)\n"
+            "proxy.createNode('box').parmTuple('size').set((60, 10, 60))\n"
+            "proxy.setDisplayFlag(False)\n")
+        data = self.rig(subject="/obj/hero_rig")
+        self.assertEqual(data["shot"], "medium")
+        for got, wanted in zip(data["subject_size_m"], (0.5, 1.8, 0.3)):
+            self.assertAlmostEqual(got, wanted, delta=0.01)
+        self.assertNotIn("hidden", data["note"])
+        # A subject that is all hidden is still framed, and the reply says it will not render.
+        houdini.value("hou.node('/obj/hero_rig/body').setDisplayFlag(False)", "1")
+        self.assertIn("hidden and will not render", self.rig(subject="/obj/hero_rig")["note"])
+        houdini.value("hou.node('/obj/hero_rig/body').setDisplayFlag(True)", "1")
+        # A light the user copied from the rig and renamed is theirs from then on.
+        self.rig(subject="/obj/hero_rig", lighting="studio")
+        houdini.value("copy = hou.copyNodesTo([hou.node('/obj/look_key')], hou.node('/obj'))[0]\n"
+                      "copy.setName('my_kicker')", "1")
+        data = self.rig(subject="/obj/hero_rig", lighting="studio")
+        self.assertEqual(houdini.value(OBJ, "_rig('/obj')"),
+                         ["look_ambient", "look_cam", "look_fill", "look_key", "look_rim"])
+        self.assertIsNotNone(houdini.value("pass", "hou.node('/obj/my_kicker').path()"))
+        self.assertIn("/obj/my_kicker", data["note"])               # a light of the scene's own
+        # A subject of spaces or commas is no subject: it is guessed.
+        houdini.value("hou.node('/obj/my_kicker').destroy()", "1")
+        for blank in (" ", " , "):
+            data = self.rig(subject=blank)
+            self.assertIn("it was guessed", data["note"])
+            self.assertEqual(data["subject"], ["/obj/hero_rig/body"])
+
+    def test_a_failed_build_in_obj_puts_back_lights_and_leaves_no_files(self):
+        state = ("(_rig('/obj'), hou.node('/obj/look_key').evalParm('light_intensity'),"
+                 " hou.node('/obj/look_cam').evalParm('focal'),"
+                 " hou.node('/stage/to_disk').inputs()[0].name())")
+        files = "len(glob.glob(os.path.join(tempfile.gettempdir(), '*.cpio')))"
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "cup = obj.createNode('geo', 'cup'); cup.parm('ty').set(0.15)\n"
+            "cup.createNode('box').parmTuple('size').set((0.2, 0.3, 0.2))\n"
+            "stage = hou.node('/stage')\n"
+            "ball = stage.createNode('sphere', 'ball')\n"
+            "rop = stage.createNode('usdrender_rop', 'to_disk'); rop.setInput(0, ball)\n")
+        self.rig(subject="/obj/cup")
+        houdini.value("hou.node('/obj/look_key').parm('light_intensity').set(7.5)", "1")
+        before = houdini.value(OBJ, state)
+        count = houdini.value("import glob, os, tempfile", files)
+        patch = ("from houdini_copilot_bridge.handlers import look_handlers\n"
+                 "if not hasattr(look_handlers, '_real_set'):\n"
+                 "    look_handlers._real_set = look_handlers._set\n"
+                 "def _bad(node, values):\n"
+                 "    if node.name() == 'look_rim':\n"
+                 "        raise hou.OperationFailed('the lamp fell')\n"
+                 "    look_handlers._real_set(node, values)\n")
+        houdini.value(patch + "look_handlers._set = _bad", "1")
+        try:
+            self.refused("the lamp fell", subject="/obj/cup")
+        finally:
+            houdini.value(patch + "look_handlers._set = look_handlers._real_set", "1")
+        self.assertEqual(houdini.value(OBJ, state), before)
+        self.assertEqual(before[1], 7.5)                            # the user's own change
+        self.assertEqual(houdini.value("import glob, os, tempfile", files), count)
+        self.rig(subject="/obj/cup")                                # and it still replaces itself
+        self.assertEqual(len(houdini.value(OBJ, "_rig('/obj')")), 6)
+        self.assertEqual(houdini.value("import glob, os, tempfile", files), count)
+
+    def test_what_no_render_shows_does_not_block_and_a_heavy_stage_is_met_as_boxes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "unseen.usda"
+            path.write_text(UNSEEN)
+            houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                          f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                          "layer.setDisplayFlag(True)\n")
+            # A hidden wall, a guide, a class and an instancer's prototype
+            # all stand before the camera, and none of them is there.
+            data = self.rig(subject="/world/person", view_from=0.0)
+            self.assertNotIn("blocked", data["note"])
+            self.assertNotIn("hides", data["note"])
+            self.assertNotIn("between the subject and the sun", data["note"])
+            self.assertGreater(houdini.value(STAGE, "_usd_cam()")[2], 4.0)
+            self.assertAlmostEqual(houdini.value(STAGE, "_usd_cam()")[0], 0.0, delta=0.01)
+
+            path = Path(folder) / "street.usda"
+            path.write_text(STREET)
+            houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                          f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                          "layer.setDisplayFlag(True)\n")
+            # From the side, the next house stands in the way.
+            whole = self.rig(subject="/world/house1", view_from=90.0, shot="portrait")
+            self.assertIn("was blocked", whole["note"])
+            self.assertNotIn("met as their boxes", whole["note"])
+            # With a budget this stage is over, instanced things are met as
+            # their boxes, and the answer is the same.
+            patch = "from houdini_copilot_bridge.handlers import look_handlers\n"
+            houdini.value(patch + "look_handlers.POLYGONS = 300", "1")
+            try:
+                boxed = self.rig(subject="/world/house1", view_from=90.0, shot="portrait")
+                trees = self.rig(subject="/world/trees")
+            finally:
+                houdini.value(patch + "look_handlers.POLYGONS = 4000000", "1")
+            self.assertIn("met as their boxes", boxed["note"])
+            self.assertIn("was blocked", boxed["note"])
+            self.assertEqual(boxed["camera"]["position"], whole["camera"]["position"])
+            self.assertFalse(boxed["ground_added"])
+            self.assertIn("a surface", trees["subject_stands_on"])
+            self.assertAlmostEqual(trees["camera"]["looks_at"][0], 327.5, delta=1.0)
 
     def test_a_stage_gets_a_physical_sky_and_render_settings(self):
         houdini.value(CLEAR + HERO)
@@ -885,7 +1207,7 @@ class LookRig(unittest.TestCase):
             slow = self.rig(subject="/obj/car", shot="action")
         finally:
             houdini.value(patch + "look_handlers.BUDGET = 5.0", "1")
-        self.assertIn("only frames up to 1 were looked at", slow["note"])
+        self.assertIn("only the current frame was looked at", slow["note"])
         # A stage animated by its nodes is measured by cooking it at other frames.
         houdini.value(CLEAR + HERO + "hero.parm('tx').setExpression('($F - 1) * 0.25')\n"
                       "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
