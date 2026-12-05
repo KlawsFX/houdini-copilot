@@ -295,12 +295,12 @@ class RunnerTests(unittest.TestCase):
         later = runner.build_args(policy.BUILD, Path("m.json"), "sid", True, "opus")
         self.assertEqual(later[later.index("--resume") + 1], "sid")
         self.assertEqual(later[later.index("--model") + 1], "opus")
-        self.assertLess(len(" ".join(first)), 30000)  # Windows command limit
+        self.assertLess(len(subprocess.list2cmdline(first)), runner.COMMAND_LIMIT - 1000)  # inline, with room to grow
         self.assertIn("--system-prompt", first)
         teach = runner.build_args(policy.TEACH, Path("m.json"), "sid", False)
         self.assertEqual(teach[teach.index("--allowedTools") + 1],
                          first[first.index("--allowedTools") + 1])
-        self.assertLess(len(" ".join(teach)), 30000)
+        self.assertLess(len(subprocess.list2cmdline(teach)), runner.COMMAND_LIMIT - 1000)
 
     def test_a_long_prompt_goes_through_a_file(self):
         # The user's own tools and asset libraries are appended to the prompt

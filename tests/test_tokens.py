@@ -29,7 +29,7 @@ from mcp.types import ImageContent, TextContent  # noqa: E402
 
 from houdini_copilot_mcp import tools as _tools_registered  # noqa: E402,F401
 from houdini_copilot_mcp import server  # noqa: E402
-from houdini_copilot_mcp.tools import more, result_with_image, takes  # noqa: E402
+from houdini_copilot_mcp.tools import more, parts, result_with_image, takes  # noqa: E402
 from houdini_copilot import policy, runner  # noqa: E402
 
 # How many tools the model is shown, the characters of their definitions and
@@ -181,10 +181,10 @@ class Hidden(unittest.TestCase):
     def setUp(self):
         self.bridge = FakeBridge()
         self._get_bridge = takes._get_bridge
-        takes._get_bridge = lambda ctx: self.bridge
+        takes._get_bridge = parts._get_bridge = lambda ctx: self.bridge
 
     def tearDown(self):
-        takes._get_bridge = self._get_bridge
+        takes._get_bridge = parts._get_bridge = self._get_bridge
 
     def call(self, name, arguments):
         return asyncio.run(server.mcp.call_tool(name, arguments))
@@ -238,6 +238,20 @@ class Hidden(unittest.TestCase):
             self.assertEqual(content[0].text, '{"takes":["Main"],"count":1}')
             self.assertEqual(len(self.bridge.calls), 1)
             self.assertTrue(self.bridge.calls[0][0].startswith("takes."))
+
+    def test_the_parts_tools_run_through_them(self):
+        for proxy, name, args in (
+                ("use_read_tool", "check_parts_spec", {"geo_path": "/obj/a"}),
+                ("use_read_tool", "check_parts_assembly", {"geo_path": "/obj/a"}),
+                ("use_tool", "build_part_standins",
+                 {"geo_path": "/obj/a", "spec": {"sections": {}}})):
+            self.bridge.calls.clear()
+            self.call(proxy, {"name": name, "arguments": args})
+            self.assertEqual(self.bridge.calls[0][0], f"parts.{name}")
+        with self.assertRaises(Exception) as caught:
+            self.call("use_read_tool", {"name": "build_part_standins",
+                                        "arguments": {"geo_path": "/obj/a", "spec": {}}})
+        self.assertIn("use_tool", str(caught.exception))
 
     def test_wrong_arguments_come_back_as_an_error(self):
         with self.assertRaises(Exception):

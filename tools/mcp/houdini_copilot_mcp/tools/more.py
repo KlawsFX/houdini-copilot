@@ -92,7 +92,7 @@ if policy is not None:
         """List the Houdini tools that are not in your tool list: PDG and
         TOPs, CHOPs, takes, digital asset files and sections, caches,
         Copernicus and DOP inspection, USD layers and composition, viewport
-        and pane settings, playback.
+        and pane settings, playback, parts-file modeling of big models.
 
         Returns one line a tool; [read] marks the ones that only read the
         scene. Call a [read] tool with use_read_tool and any other with
