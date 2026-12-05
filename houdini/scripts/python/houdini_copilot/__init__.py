@@ -1,6 +1,6 @@
 """Houdini Copilot: an Ask/Teach/Build assistant panel for Houdini."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from . import guard
 
