@@ -31,9 +31,19 @@ and the same file checks the built model afterwards.
       }
     }
 
-An item gives its box as `min` and `max`, or as `center` and `size`; items
-without a box are read by people and skipped by the arithmetic. Any other
-field (count, angles, note) is free.
+An item gives its box as `min` and `max`, or as `center` and `size`, or is
+a cylinder: `"shape": "cylinder"` with `center`, `axis` ("x", "y" or "z"),
+`radius` and `length`. Either may be turned about its own centre with
+`"rotate": {"axis": "z", "degrees": 30}` (an angled strut), and repeated round
+an axis with `"repeat": {"count": 6, "axis": "y", "about": [0, 0, 0],
+"start": 0, "step": 60}` (a bolt circle, vanes; `about` defaults to the
+origin, `start` to 0, `step` to 360 / count). Items without a shape are read
+by people and skipped by the arithmetic. Any other field (note) is free.
+
+A section that reaches the ground is held up; any other must attach, through
+other sections, to one that does, unless it says `"floats": true` (something
+outside the model holds it). The ground is `"ground": y`, else the bottom of
+`bounds`, else the lowest envelope.
 
 inspect() checks a file. assembly() checks the measured boxes of what was
 built against it. Pure Python, no Houdini.
@@ -144,6 +154,167 @@ def _between(entry: dict) -> tuple[str, str] | None:
     return None
 
 
+###### Shapes: boxes and cylinders, turned and repeated
+
+_AXIS = {"x": 0, "y": 1, "z": 2}
+
+
+def _rot(axis: int, degrees: float):
+    """A 3x3 rotation matrix (rows) about a world axis."""
+    a = math.radians(degrees)
+    c, s = math.cos(a), math.sin(a)
+    if axis == 0:
+        return [[1, 0, 0], [0, c, -s], [0, s, c]]
+    if axis == 1:
+        return [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+    return [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+
+
+def _mul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+def _apply(m, v):
+    return [sum(m[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def _dot(a, b) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _unit(v):
+    n = _dot(v, v) ** 0.5
+    return [x / n for x in v] if n > 1e-9 else None
+
+
+_I = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+
+class Shape:
+    """A box (half sizes along its own axes) or a cylinder (radius, half
+    length along one of its own axes), placed by a centre and a rotation."""
+
+    def __init__(self, center, rot, half=None, radius=None, axis=None):
+        self.c, self.r = list(center), rot
+        self.half, self.radius, self.axis = half, radius, axis
+
+    def dirs(self):
+        """Its own axes in world space."""
+        return [[self.r[i][j] for i in range(3)] for j in range(3)]
+
+    def turned(self, m, about):
+        c = [self.c[i] - about[i] for i in range(3)]
+        c = [x + about[i] for i, x in enumerate(_apply(m, c))]
+        return Shape(c, _mul(m, self.r), self.half, self.radius, self.axis)
+
+    def reach(self, n) -> float:
+        """Half its extent along the unit direction n."""
+        d = self.dirs()
+        if self.radius is None:
+            return sum(abs(_dot(d[j], n)) * self.half[j] for j in range(3))
+        k = _dot(d[self.axis], n)
+        return abs(k) * self.half + self.radius * max(0.0, 1 - k * k) ** 0.5
+
+    def box(self):
+        """Its axis-aligned bounds, exactly."""
+        e = [self.reach(v) for v in _I]
+        return [self.c[i] - e[i] for i in range(3)], [self.c[i] + e[i] for i in range(3)]
+
+    def corners(self):
+        if self.radius is not None:
+            return []
+        d = self.dirs()
+        return [[self.c[i] + sx * self.half[0] * d[0][i] + sy * self.half[1] * d[1][i]
+                 + sz * self.half[2] * d[2][i] for i in range(3)]
+                for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+
+
+def _axes(a: Shape, b: Shape):
+    """Directions that can separate two convex shapes: the box faces, the
+    cylinder axes, their cross products, and for a cylinder the directions
+    from its axis toward the other shape's centre and corners."""
+    da = a.dirs() if a.radius is None else [a.dirs()[a.axis]]
+    db = b.dirs() if b.radius is None else [b.dirs()[b.axis]]
+    out = list(da) + list(db) + [_cross(x, y) for x in da for y in db]
+    for cyl, other in ((a, b), (b, a)):
+        if cyl.radius is None:
+            continue
+        d = cyl.dirs()[cyl.axis]
+        for p in [other.c] + other.corners():
+            v = [p[i] - cyl.c[i] for i in range(3)]
+            k = _dot(v, d)
+            out.append([v[i] - k * d[i] for i in range(3)])
+        if other.radius is not None:  # nearest points of two axis lines
+            e = other.dirs()[other.axis]
+            w = [cyl.c[i] - other.c[i] for i in range(3)]
+            bb, dd, ee = _dot(d, e), _dot(d, w), _dot(e, w)
+            den = 1 - bb * bb
+            if den > 1e-9:
+                s, u = (bb * ee - dd) / den, (ee - bb * dd) / den
+                pa = [cyl.c[i] + s * d[i] for i in range(3)]
+                pb = [other.c[i] + u * e[i] for i in range(3)]
+                out.append([pb[i] - pa[i] for i in range(3)])
+    return [u for u in map(_unit, out) if u]
+
+
+def _penetration(a: Shape, b: Shape) -> float:
+    """How deep two shapes pass into each other along the shallowest of the
+    tested directions; negative is the gap they at least have."""
+    best = math.inf
+    for n in _axes(a, b):
+        d = abs(_dot([b.c[i] - a.c[i] for i in range(3)], n))
+        best = min(best, a.reach(n) + b.reach(n) - d)
+    return best
+
+
+def _shape(item: dict, where: str) -> list[Shape] | None:
+    """The item as shapes (one per copy), or None when it gives no shape."""
+    if item.get("shape") == "cylinder":
+        c = _vec(item.get("center"), f"{where} center")
+        axis = _AXIS.get(item.get("axis"))
+        if axis is None:
+            raise SpecError(f'{where}: a cylinder needs "axis": "x", "y" or "z"')
+        radius, length = item.get("radius"), item.get("length")
+        if not (_number(radius) and _number(length)) or radius < 0 or length < 0:
+            raise SpecError(f"{where}: a cylinder needs a radius and a length of 0 or more metres")
+        shape = Shape(c, _I, half=float(length) / 2, radius=float(radius), axis=axis)
+    elif "shape" in item and item["shape"] != "box":
+        raise SpecError(f'{where}: "shape" is "box" or "cylinder"')
+    else:
+        b = _box(item, where)
+        if b is None:
+            return None
+        lo, hi = b
+        shape = Shape([(lo[i] + hi[i]) / 2 for i in range(3)], _I,
+                      half=[(hi[i] - lo[i]) / 2 for i in range(3)])
+    turn = item.get("rotate")
+    if turn is not None:
+        if (not isinstance(turn, dict) or turn.get("axis") not in _AXIS
+                or not _number(turn.get("degrees"))):
+            raise SpecError(f'{where}: "rotate" is {{"axis": "x", "y" or "z", "degrees": n}}')
+        shape = shape.turned(_rot(_AXIS[turn["axis"]], turn["degrees"]), shape.c)
+    rep = item.get("repeat")
+    if rep is None:
+        return [shape]
+    if not isinstance(rep, dict):
+        raise SpecError(f'{where}: "repeat" is {{"count": n, "axis": "y", ...}}')
+    count = rep.get("count")
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 512:
+        raise SpecError(f"{where}: repeat count must be a whole number from 1 to 512")
+    if rep.get("axis") not in _AXIS:
+        raise SpecError(f'{where}: repeat needs "axis": "x", "y" or "z"')
+    about = _vec(rep.get("about", [0, 0, 0]), f"{where} repeat about")
+    start, step = rep.get("start", 0), rep.get("step", 360.0 / count)
+    if not (_number(start) and _number(step)):
+        raise SpecError(f"{where}: repeat start and step are degrees")
+    axis = _AXIS[rep["axis"]]
+    return [shape.turned(_rot(axis, start + k * step), about) for k in range(count)]
+
+
 ###### Box arithmetic
 
 def _overlap(a, b) -> list[float]:
@@ -238,7 +409,8 @@ def inspect(spec: Any) -> dict:
         issues.append('"interfaces" must be an object of named entries.')
 
     env: dict[str, Any] = {}
-    items: dict[str, list[tuple[str, Any]]] = {}
+    items: dict[str, list[tuple[str, Any, str]]] = {}
+    unboxed: set[str] = set()
     for name, sec in sections.items():
         if not NAME_RE.match(name):
             issues.append(f"{name!r}: not a usable node name. Use letters, "
@@ -281,18 +453,39 @@ def inspect(spec: Any) -> dict:
                 issues.append(f"{name}: item {n + 1} must be an object.")
                 continue
             label = str(item.get("id") or f"item {n + 1}")
-            ibox = _box(item, f"{name}.{label}")
-            if ibox is None:
+            shapes = _shape(item, f"{name}.{label}")
+            if shapes is None:
+                unboxed.add(name)
                 continue
-            mine.append((label, ibox))
+            if "count" in item and "repeat" not in item:
+                notes.append(f"{name}.{label}: has a count but no repeat; the "
+                             "arithmetic checks one copy. Give repeat with the "
+                             "axis and angles to check them all.")
+            many = len(shapes) > 1
+            for k, s in enumerate(shapes):
+                mine.append((f"{label}#{k + 1}" if many else label, s, label))
+            ibox = _union([s.box() for s in shapes])
             if box and (out := _outside(ibox, box, tol)):
                 issues.append(f"{name}.{label}: leaves its section's envelope by "
                               f"{', '.join(out)} m.")
-            if any(ibox[1][i] - ibox[0][i] <= 0 for i in range(3)):
+            s0 = shapes[0]
+            if (min(s0.half) <= 0 if s0.radius is None
+                    else s0.radius <= 0 or s0.half <= 0):
                 issues.append(f"{name}.{label}: has no thickness on one axis; "
                               "it cannot be built as a solid.")
-        for (la, ba), (lb, bb) in combinations(mine, 2):
-            if _same(ba, bb, tol):
+            for (k, a), (j, b) in combinations(enumerate(shapes), 2):
+                if _same(a.box(), b.box(), tol):
+                    issues.append(f"{name}.{label}: copies {k + 1} and {j + 1} "
+                                  "land in the same place; check count and step.")
+                    break
+                if (depth := _penetration(a, b)) > tol:
+                    issues.append(f"{name}.{label}: copies {k + 1} and {j + 1} pass "
+                                  f"{depth:.4g} m into each other; fewer copies, "
+                                  "a bigger radius or a smaller piece.")
+                    break
+        for (la, sa, ga), (lb, sb, gb) in combinations(mine, 2):
+            if ga != gb and _same(sa.box(), sb.box(), tol) and \
+                    (sa.radius is None) == (sb.radius is None):
                 issues.append(f"{name}.{la} and {name}.{lb} are the same box; "
                               "one is a duplicate.")
         items[name] = mine
@@ -323,6 +516,9 @@ def inspect(spec: Any) -> dict:
             if gap > tol:
                 issues.append(f"{a} and {b} attach, but their envelopes are "
                               f"{gap:.4g} m apart. Move one, or drop the attachment.")
+            elif (edge := _edge_only(env[a], env[b], tol)):
+                issues.append(f"{a} and {b} attach, but their envelopes only meet "
+                              f"{edge}. Let them share a face.")
             if pair not in covered:
                 issues.append(f"{a} and {b} attach, but no interface says where "
                               "they meet or who builds the joint.")
@@ -348,16 +544,106 @@ def inspect(spec: Any) -> dict:
     # Items of different sections passing through each other, joined or not:
     # joined pieces touch, they do not interpenetrate.
     for a, b in combinations([n for n in names if items.get(n)], 2):
-        for la, ba in items[a]:
-            for lb, bb in items[b]:
-                depth = _clash(ba, bb, tol)
-                if depth:
-                    issues.append(f"{a}.{la} and {b}.{lb} pass {depth:.4g} m "
-                                  "into each other.")
+        nearest = (math.inf, "", "")
+        for la, sa, _ga in items[a]:
+            for lb, sb, _gb in items[b]:
+                if _gap(sa.box(), sb.box()) > tol:
+                    gap = _gap(sa.box(), sb.box())
+                else:
+                    depth = _penetration(sa, sb)
+                    if depth > tol:
+                        issues.append(f"{a}.{la} and {b}.{lb} pass {depth:.4g} m "
+                                      "into each other.")
+                    gap = max(0.0, -depth)
+                if gap < nearest[0]:
+                    nearest = (gap, la, lb)
+        # Face-fit: attached sections join through their pieces.
+        if frozenset((a, b)) in attached and nearest[0] > tol:
+            text = (f"{a} and {b} attach, but none of their items meet: the "
+                    f"nearest, {a}.{nearest[1]} and {b}.{nearest[2]}, are at "
+                    f"least {nearest[0]:.4g} m apart.")
+            if unboxed & {a, b}:
+                notes.append(text + " An item without a shape may make the joint.")
+            else:
+                issues.append(text + " Add the piece that joins them, and say "
+                              "in the interface who builds it.")
+
+    issues += _unsupported(spec, sections, env, attached, tol,
+                           lambda a, b: _gap(env[a], env[b]) <= tol, "envelope")
 
     return {"name": spec.get("name", ""), "sections": names,
             "tolerance": tol, "issues": issues, "notes": notes,
             "ok": not issues}
+
+
+def _union(boxes):
+    return ([min(b[0][i] for b in boxes) for i in range(3)],
+            [max(b[1][i] for b in boxes) for i in range(3)])
+
+
+def _edge_only(a, b, tol: float) -> str:
+    """'along an edge' or 'at a corner' when two touching boxes share no face."""
+    thin = sum(1 for d in _overlap(a, b) if d <= tol)
+    return {2: "along an edge", 3: "at a corner"}.get(thin, "")
+
+
+def _ground(spec: dict, env: dict) -> float | None:
+    g = spec.get("ground")
+    if _number(g):
+        return float(g)
+    try:
+        b = _box(spec.get("bounds"), "bounds")
+    except SpecError:
+        b = None
+    if b:
+        return b[0][1]
+    return min((e[0][1] for e in env.values()), default=None)
+
+
+def _unsupported(spec, sections, boxes, attached, tol, joined, what) -> list[str]:
+    """Sections that neither reach the ground nor attach, through joined
+    sections, to one that does. `joined(a, b)` says an attached pair really
+    holds; `boxes` gives each section's bottom."""
+    ground = _ground(spec, boxes)
+    if ground is None:
+        return []
+    held = {n for n, b in boxes.items() if b[0][1] <= ground + tol}
+    links = [tuple(p) for p in attached if all(n in boxes for n in p) and joined(*p)]
+    grew = True
+    while grew:
+        grew = False
+        for a, b in links:
+            if (a in held) != (b in held):
+                held |= {a, b}
+                grew = True
+    out = []
+    for n, b in boxes.items():
+        sec = sections.get(n)
+        if n in held or (isinstance(sec, dict) and sec.get("floats") is True):
+            continue
+        out.append(f"{n} is not held up: its {what} starts at y {b[0][1]:.4g}, "
+                   f"above the ground at {ground:.4g}, and nothing it attaches to "
+                   "leads down to the ground. Attach it to what carries it, or "
+                   'set "floats": true if something outside the model holds it.')
+    return out
+
+
+def _tips(a, b, ba, bb, tol) -> str:
+    """a sits on top of b with its centre beyond b's top: how far, else ''."""
+    if abs(ba[0][1] - bb[1][1]) > tol:
+        return ""
+    o = _overlap(ba, bb)
+    if o[0] <= 0 or o[2] <= 0:
+        return ""
+    beyond = 0.0
+    for i in (0, 2):
+        c = (ba[0][i] + ba[1][i]) / 2
+        beyond = max(beyond, bb[0][i] - c, c - bb[1][i])
+    if beyond <= tol:
+        return ""
+    return (f"{a} rests on {b} with its centre {beyond:.4g} m beyond {b}'s top: "
+            "it tips unless the joint is fixed. Say how in the interface, or "
+            "move it.")
 
 
 ###### The built model
@@ -416,10 +702,14 @@ def assembly(spec: Any, measured: dict[str, dict | None],
         if name not in sections:
             notes.append(f"{name}: built, but not in the parts file.")
 
+    apart: set[frozenset] = set()
     for a, b in combinations([n for n in sections if n in built], 2):
         pair = frozenset((a, b))
         c = contacts.get(pair) or {}
         if pair in attached:
+            for top, low in ((a, b), (b, a)):
+                if top_note := _tips(top, low, built[top], built[low], tol):
+                    notes.append(top_note)
             gap = _gap(built[a], built[b])
             distance = c.get("distance")
             if gap > tol:
@@ -427,6 +717,7 @@ def assembly(spec: Any, measured: dict[str, dict | None],
             elif c.get("hits") or distance is None or distance <= tol:
                 distance = None
             if distance is not None:
+                apart.add(pair)
                 issues.append(f"{a} and {b} should touch but are {distance:.4g} m "
                               f"apart. {_owner(spec, covered, a, b)}")
             elif c.get("skipped"):
@@ -447,6 +738,20 @@ def assembly(spec: Any, measured: dict[str, dict | None],
                          f"({c['skipped']}).")
         elif "hits" not in c and _clash(built[a], built[b], tol):
             notes.append(f"{a} and {b}: boxes overlap; surfaces not measured.")
+
+    # Held up: built sections by what was built, the rest by their envelopes.
+    boxes = dict(built)
+    for name, sec in sections.items():
+        if name not in boxes and isinstance(sec, dict):
+            try:
+                if (e := _box(sec.get("envelope"), name)):
+                    boxes[name] = e
+            except SpecError:
+                pass
+    issues += [s for s in _unsupported(
+        spec, sections, boxes, attached, tol,
+        lambda a, b: frozenset((a, b)) not in apart, "built geometry")
+        if s.split(" ", 1)[0] in built]
 
     return {"name": spec.get("name", ""), "sections": rows, "issues": issues,
             "notes": notes, "clean": not issues}

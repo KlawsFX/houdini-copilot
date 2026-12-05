@@ -1707,5 +1707,122 @@
       "out.setDisplayFlag(True)",
       "out.setRenderFlag(True)"
     ]
+  },
+  {
+    "id": "model_by_parts_fan",
+    "mode": "build",
+    "prompt": "Build a desk fan in /obj as one model: a round weighted base on the floor (y = 0), a column, a motor housing on top, a hub facing +z with five blades round it, and a round guard ring in front of the blades, held to the housing by a strut. About 0.35 m wide and 0.65 m tall. Every part is held by what it is fixed to: nothing floats and nothing passes through another part. Make the fan the displayed geometry.",
+    "checks": [
+      {
+        "name": "about 0.65 tall and 0.35 wide",
+        "expr": "near(bbox()[1], 0.65, 0.1) and near(bbox()[0], 0.35, 0.1)"
+      },
+      {
+        "name": "it stands on the floor",
+        "expr": "abs(min_y()) < 0.01"
+      },
+      {
+        "name": "built from many separate parts (at least 9 pieces)",
+        "expr": "pieces() >= 9"
+      },
+      {
+        "name": "nothing floats: every piece is held up through what it touches",
+        "expr": "held_up() == 1.0"
+      },
+      {
+        "name": "no part passes through another",
+        "expr": "interpenetrations() <= 2"
+      },
+      {
+        "name": "the parts are closed solids",
+        "expr": "closed_piece_share() >= 0.9"
+      }
+    ],
+    "solution": [
+      "import math",
+      "g = hou.node('/obj').createNode('geo', 'fan')",
+      "m = g.createNode('merge')",
+      "def tube(name, r, h, t, axis='y'):",
+      "    n = g.createNode('tube', name)",
+      "    n.parm('type').set(1)",
+      "    n.parm('cap').set(1)",
+      "    n.parm('rad1').set(r); n.parm('rad2').set(r)",
+      "    n.parm('height').set(h)",
+      "    n.parm('orient').set({'x': 0, 'y': 1, 'z': 2}[axis])",
+      "    n.parm('cols').set(24)",
+      "    n.parmTuple('t').set(t)",
+      "    m.setNextInput(n)",
+      "def box(name, size, t, rz=0):",
+      "    n = g.createNode('box', name)",
+      "    n.parmTuple('size').set(size)",
+      "    n.parmTuple('t').set(t)",
+      "    n.parm('rz').set(rz)",
+      "    m.setNextInput(n)",
+      "    return n",
+      "tube('base', 0.15, 0.03, (0, 0.015, 0))",
+      "tube('column', 0.015, 0.4, (0, 0.23, 0))",
+      "box('housing', (0.12, 0.1, 0.12), (0, 0.48, 0))",
+      "tube('hub', 0.03, 0.04, (0, 0.48, 0.08), 'z')",
+      "for k in range(5):",
+      "    b = g.createNode('box', 'blade%d' % k)",
+      "    b.parmTuple('size').set((0.12, 0.04, 0.005))",
+      "    b.parmTuple('t').set((0.09, 0, 0))",
+      "    x = g.createNode('xform', 'turn%d' % k)",
+      "    x.setFirstInput(b)",
+      "    x.parm('rz').set(72 * k)",
+      "    x.parmTuple('t').set((0, 0.48, 0.08))",
+      "    m.setNextInput(x)",
+      "ring = g.createNode('torus', 'ring')",
+      "ring.parm('type').set(1)",
+      "ring.parmTuple('rad').set((0.17, 0.006))",
+      "ring.parm('orient').set(2)",
+      "ring.parmTuple('t').set((0, 0.48, 0.08))",
+      "m.setNextInput(ring)",
+      "box('strut', (0.016, 0.114, 0.075), (0, 0.587, 0.0375))",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "texture_crate",
+    "mode": "build",
+    "prompt": "Make a 1 m wooden crate in /obj standing on the floor (y = 0), ready to texture: UVs with even texture density across the faces and nothing flipped, and a wood material assigned to it, either a flat wood colour or a procedural pattern, no image files. Make it the displayed geometry.",
+    "checks": [
+      {
+        "name": "about a metre cube on the floor",
+        "expr": "near(bbox()[0], 1.0, 0.15) and near(bbox()[1], 1.0, 0.15) and abs(min_y()) < 0.01"
+      },
+      {
+        "name": "it has UVs and none are flipped",
+        "expr": "uv_state()[0] and (uv_state()[3] < 0.02 or uv_state()[3] > 0.98)"
+      },
+      {
+        "name": "even texture density (p90 / p10 under 2)",
+        "expr": "texel_spread() < 2.0"
+      },
+      {
+        "name": "a material is assigned",
+        "expr": "material_colour() is not None"
+      },
+      {
+        "name": "its base colour reads as wood, or a pattern drives it",
+        "expr": "material_colour()[1] or (0.04 < luminance(material_colour()[0]) < 0.6 and material_colour()[0][0] > material_colour()[0][2])"
+      }
+    ],
+    "solution": [
+      "mat = hou.node('/mat').createNode('principledshader::2.0', 'wood')",
+      "mat.parmTuple('basecolor').set((0.45, 0.3, 0.18))",
+      "mat.parm('rough').set(0.6)",
+      "g = hou.node('/obj').createNode('geo', 'crate')",
+      "b = g.createNode('box')",
+      "b.parm('ty').set(0.5)",
+      "uv = g.createNode('uvunwrap')",
+      "uv.setFirstInput(b)",
+      "m = g.createNode('material')",
+      "m.setFirstInput(uv)",
+      "m.parm('shop_materialpath1').set(mat.path())",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ]
   }
 ]

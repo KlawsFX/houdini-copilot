@@ -42,7 +42,8 @@ def with_ring() -> dict:
     spec = beacon()
     spec["sections"]["40_ring"] = {
         "what": "Clamp ring round the post.",
-        "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]}}
+        "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]},
+        "floats": True}  # held off the post by something outside the test
     spec["interfaces"]["ring_on_post"] = {
         "between": ["20_post", "40_ring"],
         "note": "The ring wraps the post with 5 mm clearance; it never touches it."}

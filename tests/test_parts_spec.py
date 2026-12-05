@@ -105,7 +105,8 @@ class InspectTests(unittest.TestCase):
     def test_shared_space_written_in_an_interface_is_a_note(self):
         spec = beacon()
         spec["sections"]["40_sign"] = {
-            "envelope": {"min": [0.0, 0.2, -0.01], "max": [0.1, 0.3, 0.01]}}
+            "envelope": {"min": [0.0, 0.2, -0.01], "max": [0.1, 0.3, 0.01]},
+            "floats": True}
         spec["interfaces"]["sign_on_post"] = {
             "between": ["20_post", "40_sign"], "note": "The sign clamps round the post."}
         report = parts_spec.inspect(spec)
@@ -250,7 +251,8 @@ class AssemblyTests(unittest.TestCase):
     def test_surfaces_decide_unattached_overlaps(self):
         spec = beacon()
         spec["sections"]["40_ring"] = {
-            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]}}
+            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]},
+            "floats": True}
         measured = measured_as_designed(spec)
         pair = frozenset(("20_post", "40_ring"))
         ring_round_post = parts_spec.assembly(spec, measured, {pair: {"hits": 0}})
@@ -266,7 +268,8 @@ class AssemblyTests(unittest.TestCase):
     def test_an_intersect_issue_quotes_the_interface(self):
         spec = beacon()
         spec["sections"]["40_ring"] = {
-            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]}}
+            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]},
+            "floats": True}
         spec["interfaces"]["ring"] = {"between": ["20_post", "40_ring"],
                                       "note": "40_ring keeps 5 mm clear of the post."}
         measured = measured_as_designed(spec)
@@ -278,7 +281,8 @@ class AssemblyTests(unittest.TestCase):
     def test_meeting_standins_are_a_note(self):
         spec = beacon()
         spec["sections"]["40_ring"] = {
-            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]}}
+            "envelope": {"min": [-0.06, 0.2, -0.06], "max": [0.06, 0.24, 0.06]},
+            "floats": True}
         measured = measured_as_designed(spec)
         measured["40_ring"]["standin"] = True
         report = parts_spec.assembly(spec, measured,
@@ -328,6 +332,142 @@ class AssemblyTests(unittest.TestCase):
         notes = parts_spec.assembly(spec, measured)["notes"]
         self.assertIn("10_base: still the stand-in box.", notes)
         self.assertIn("99_extra: built, but not in the parts file.", notes)
+
+
+# A small fan: a hub, six vanes round it, a guard ring held by four struts.
+def fan() -> dict:
+    return {
+        "name": "fan",
+        "tolerance": 0.002,
+        "bounds": {"min": [-0.5, 0, -0.5], "max": [0.5, 0.2, 0.5]},
+        "sections": {
+            "10_hub": {
+                "envelope": {"min": [-0.1, 0, -0.1], "max": [0.1, 0.2, 0.1]},
+                "items": [{"id": "hub", "shape": "cylinder", "axis": "y",
+                           "center": [0, 0.1, 0], "radius": 0.1, "length": 0.2}],
+            },
+            "20_vanes": {
+                "envelope": {"min": [-0.4, 0.05, -0.4], "max": [0.4, 0.15, 0.4]},
+                "attaches_to": ["10_hub"],
+                "items": [{"id": "vane", "min": [0.1, 0.09, -0.02],
+                           "max": [0.4, 0.11, 0.02],
+                           "repeat": {"count": 6, "axis": "y"}}],
+            },
+        },
+        "interfaces": {"hub_vanes": {"between": ["10_hub", "20_vanes"],
+                                     "note": "Vanes butt onto the hub wall."}},
+    }
+
+
+class ShapeTests(unittest.TestCase):
+    def test_vanes_round_a_round_hub_pass(self):
+        # Boxes for the hub would cry clash at the corners; a cylinder does not.
+        report = parts_spec.inspect(fan())
+        self.assertTrue(report["ok"], report["issues"])
+
+    def test_too_many_copies_collide(self):
+        spec = fan()
+        spec["sections"]["20_vanes"]["items"][0]["repeat"]["count"] = 40
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("20_vanes.vane: copies" in i and "into each other" in i
+                            for i in issues), issues)
+
+    def test_a_turned_copy_leaves_the_envelope(self):
+        spec = fan()
+        spec["sections"]["20_vanes"]["envelope"] = {
+            "min": [-0.4, 0.05, -0.1], "max": [0.4, 0.15, 0.1]}
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("20_vanes.vane: leaves its section's envelope" in i
+                            for i in issues), issues)
+
+    def test_a_vane_through_the_hub_is_a_clash(self):
+        spec = fan()
+        spec["sections"]["20_vanes"]["items"][0]["min"][0] = 0.05
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("10_hub.hub and 20_vanes.vane#" in i for i in issues), issues)
+
+    def test_an_angled_strut_is_measured_turned(self):
+        spec = fan()
+        # A 0.3 m strut turned 45 degrees about z reaches about 0.21 m up.
+        spec["sections"]["20_vanes"]["items"].append(
+            {"id": "strut", "center": [0.25, 0.1, 0.3], "size": [0.3, 0.02, 0.02],
+             "rotate": {"axis": "z", "degrees": 45}})
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("20_vanes.strut: leaves" in i and "+y" in i
+                            for i in issues), issues)
+
+    def test_bad_shapes_are_clear_errors(self):
+        for item in ({"shape": "cylinder", "center": [0, 0, 0], "radius": 1, "length": 1},
+                     {"shape": "cone", "center": [0, 0, 0]},
+                     {"min": [0, 0, 0], "max": [1, 1, 1], "repeat": {"count": 0, "axis": "y"}},
+                     {"min": [0, 0, 0], "max": [1, 1, 1], "rotate": {"axis": "w", "degrees": 3}}):
+            spec = fan()
+            spec["sections"]["10_hub"]["items"] = [item]
+            with self.assertRaises(parts_spec.SpecError, msg=item):
+                parts_spec.inspect(spec)
+
+    def test_count_without_repeat_is_a_note(self):
+        spec = fan()
+        spec["sections"]["20_vanes"]["items"][0].pop("repeat")
+        spec["sections"]["20_vanes"]["items"][0]["count"] = 6
+        notes = parts_spec.inspect(spec)["notes"]
+        self.assertTrue(any("count but no repeat" in n for n in notes), notes)
+
+
+class SupportTests(unittest.TestCase):
+    def test_a_section_nothing_holds(self):
+        spec = beacon()
+        del spec["sections"]["30_lamp"]["attaches_to"]
+        del spec["interfaces"]["post_to_lamp"]
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any(i.startswith("30_lamp is not held up") for i in issues), issues)
+        spec["sections"]["30_lamp"]["floats"] = True
+        self.assertFalse(any("held up" in i for i in parts_spec.inspect(spec)["issues"]))
+
+    def test_envelopes_that_meet_only_at_an_edge(self):
+        spec = beacon()
+        spec["sections"]["30_lamp"]["envelope"] = {"min": [0.03, 0.45, -0.08],
+                                                   "max": [0.1, 0.6, 0.1]}
+        spec["sections"]["30_lamp"]["items"] = []
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("only meet along an edge" in i for i in issues), issues)
+
+    def test_attached_sections_whose_items_do_not_meet(self):
+        spec = beacon()
+        spec["sections"]["30_lamp"]["items"][0]["min"][1] = 0.47
+        issues = parts_spec.inspect(spec)["issues"]
+        self.assertTrue(any("none of their items meet" in i and "30_lamp.head" in i
+                            for i in issues), issues)
+        spec["sections"]["30_lamp"]["items"].append({"id": "socket", "note": "drawn"})
+        report = parts_spec.inspect(spec)
+        self.assertFalse(any("none of their items meet" in i for i in report["issues"]))
+        self.assertTrue(any("without a shape may make the joint" in n
+                            for n in report["notes"]))
+
+    def test_a_built_section_left_hanging(self):
+        spec = beacon()
+        measured = measured_as_designed(spec)
+        measured["20_post"]["max"] = [0.03, 0.40, 0.03]  # 5 cm short of the lamp
+        issues = parts_spec.assembly(spec, measured)["issues"]
+        self.assertTrue(any("should touch" in i for i in issues), issues)
+        self.assertTrue(any(i.startswith("30_lamp is not held up") for i in issues), issues)
+        self.assertFalse(any(i.startswith("20_post is not held") for i in issues))
+
+    def test_an_unbuilt_carrier_does_not_drop_what_it_holds(self):
+        spec = beacon()
+        measured = measured_as_designed(spec)
+        measured["20_post"] = None
+        issues = parts_spec.assembly(spec, measured)["issues"]
+        self.assertFalse(any("held up" in i for i in issues), issues)
+
+    def test_a_head_overhanging_its_post_tips(self):
+        spec = beacon()
+        measured = measured_as_designed(spec)
+        measured["30_lamp"]["min"] = [0.02, 0.45, -0.08]
+        measured["30_lamp"]["max"] = [0.3, 0.6, 0.08]
+        notes = parts_spec.assembly(spec, measured)["notes"]
+        self.assertTrue(any(n.startswith("30_lamp rests on 20_post") and "tips" in n
+                            for n in notes), notes)
 
 
 class WiringTests(unittest.TestCase):
