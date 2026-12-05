@@ -39,6 +39,7 @@ All of Houdini, in every mode:
 | Look | USD and Solaris layout, lights, MaterialX and Karma materials, textures in Copernicus |
 | Rendering | Karma CPU and XPU, faster and cleaner renders, AOVs and render passes |
 | The finished model | hard-surface, organic, curve-based and architectural modeling to a clean, bevelled, closed, UV-ready standard, measured by a model check |
+| Big models by parts | machines, vehicles and rigs of many sections, planned as a file of numbers, checked before modeling, laid out as boxes and built section by section |
 | The finished shot | layering effects and assets so they read as real, the lighting that suits each kind of scene, which lens and camera position to use |
 | Pipeline | caches, Alembic, USD and FBX export, PDG and TOP networks |
 

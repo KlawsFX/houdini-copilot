@@ -8,7 +8,7 @@ For the best results use Claude; that is what it is developed and tested on.
 
 Using it: [user guide](docs/user-guide.md) and [Teach mode](docs/teach-mode.md).
 
-**Status: free beta, version 0.3.0.** Install the Windows Setup from the
+**Status: free beta, version 0.3.1.** Install the Windows Setup from the
 [latest release](https://github.com/KlawsFX/houdini-copilot/releases/latest).
 Developed and tested on Houdini 22; older versions load it but are
 untested.
@@ -128,6 +128,19 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   `rbdmaterialfracture` runs (`tests/real_houdini.py` fractures the test
   shapes and compares). The `model_fracture_ready` golden task fractures
   the answer and checks that the pieces are closed and keep the volume.
+- **Big models by parts.** A machine, vehicle or rig of many sections is
+  written down before it is modeled (`modeling-by-parts` playbook,
+  `houdini_copilot_bridge/parts_spec.py`): a parts file of numbers with an
+  envelope per section, what attaches to what, and an `interfaces` block
+  that says who builds each joint. `check_parts_spec` checks the file by
+  arithmetic (sections leaving the bounds, attached sections that do not
+  meet, unattached ones that clash, joints no interface covers);
+  `build_part_standins` lays it out as one subnet per section holding a box
+  of its envelope, merged into `OUT`, in one undo step, and on a re-layout
+  resizes only untouched stand-ins; `check_parts_assembly` measures the
+  built model surface to surface and names the section that must change,
+  quoting its interface. The three tools are reached through `more_tools`;
+  `tests/real_parts.py` runs the whole flow in hython.
 - **Licence.** `license.py` detects the licence tier and tells the assistant
   what it cannot do, so it does not attempt a restricted render size or
   export.
