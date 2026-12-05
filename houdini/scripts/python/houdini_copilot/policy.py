@@ -42,6 +42,8 @@ READ_ONLY = frozenset({
     "get_groups", "get_group_members", "get_bounding_box",
     "get_attribute_info", "sample_geometry", "get_prim_intrinsics",
     "find_nearest_point", "check_model",
+    # parts-file modeling
+    "check_parts_spec", "check_parts_assembly",
     # graph
     "verify_network", "get_node_card", "find_expensive_nodes",
     # hdas
@@ -118,6 +120,8 @@ HIDDEN = frozenset({
     # node cosmetics and odds and ends
     "set_node_color", "set_node_position", "reorder_inputs",
     "compare_snapshots", "get_env_variable", "render_quad_view",
+    # parts-file modeling (playbook modeling-by-parts)
+    "check_parts_spec", "build_part_standins", "check_parts_assembly",
 })
 
 MORE_TOOLS = "more_tools"
