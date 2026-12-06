@@ -59,4 +59,5 @@ from houdini_copilot_mcp.tools import chops  # noqa: F401
 from houdini_copilot_mcp.tools import cache  # noqa: F401
 from houdini_copilot_mcp.tools import takes  # noqa: F401
 from houdini_copilot_mcp.tools import parts  # noqa: F401
+from houdini_copilot_mcp.tools import realism  # noqa: F401
 from houdini_copilot_mcp.tools import more  # noqa: F401  (last: it reads the others)

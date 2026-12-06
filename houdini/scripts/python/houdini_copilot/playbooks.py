@@ -111,7 +111,8 @@ _TRIGGERS = {
                        "lens", "focal length", "depth of field", "photographer",
                        "framing", "dolly", "crane shot"),
     "layering-fx": ("secondary element", "secondary detail", "embers", "look real",
-                    "looks real", "dust and debris"),
+                    "looks real", "dust and debris", "real scale", "real-world scale",
+                    "upres"),
     "lighting-scenes": ("golden hour", "time of day", "sunset", "sunrise", "overcast",
                         "moonlight", "night scene", "light shafts", "god rays",
                         "studio lighting", "product shot"),
@@ -153,7 +154,8 @@ _TRIGGERS = {
     "pdg-tops": ("top network", "pdg", "wedge", "work item"),
     "python-and-hdas": ("digital asset", "hda", "python sop", "shelf tool"),
     "animation": ("keyframe", "animate", "animated", "kinefx", "skeleton", "motion clip",
-                  "retarget", "mocap", "bvh"),
+                  "retarget", "mocap", "bvh", "ragdoll", "secondary motion",
+                  "walk cycle", "foot slide", "feet slide", "jiggle"),
     "vex": ("vex", "wrangle"),
     # The modeling kinds count only in a request to model something (below):
     # "rock" in a set-dressing request is a source shape, not a model to make.

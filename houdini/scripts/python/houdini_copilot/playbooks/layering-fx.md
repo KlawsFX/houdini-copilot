@@ -1,7 +1,7 @@
 ---
 title: Layering effects (hero, secondary, detail)
 when: Making an FX shot look real: stacking secondary and detail elements (dust, debris, embers, spray, haze) driven by the main sim.
-nodes: Sop/rbdbulletsolver, Sop/debrissource, Sop/volumerasterizeattributes, Sop/pyrosolver, Sop/pyrobakevolume, Sop/flipsolver, Sop/whitewatersource, Sop/whitewatersolver, Sop/scatter, Sop/dopnet, Dop/popsource, Dop/popadvectbyvolumes, Dop/popwind, Dop/popkill, Sop/dopimport, Sop/copytopoints, Sop/attribtransfer, Sop/solver, Sop/timeshift, Sop/filecache, Lop/sopimport, Lop/rendergeometrysettings, Lop/light, Lop/karmafogbox
+nodes: Sop/rbdbulletsolver, Sop/debrissource, Sop/volumerasterizeattributes, Sop/pyrosolver, Sop/pyrobakevolume, Sop/flipsolver, Sop/whitewatersource, Sop/whitewatersolver, Sop/scatter, Sop/dopnet, Dop/popsource, Dop/popadvectbyvolumes, Dop/popwind, Dop/popkill, Sop/dopimport, Sop/copytopoints, Sop/attribtransfer, Sop/solver, Sop/timeshift, Sop/filecache, Lop/sopimport, Lop/rendergeometrysettings, Lop/light, Lop/karmafogbox, Sop/ml_volumeupres
 ---
 ## Workflow
 
@@ -45,9 +45,20 @@ One simulation reads as a beginner's shot. Build a stack at three scales: the he
 - Bound every container to where the camera sees the element. Kill particles outside it.
 - Short Life Expectancy (`life`) on embers and rain keeps counts flat.
 
+## Real scale, measured
+
+`check_sim` is not in your tool list: call it through `use_read_tool` with `node_path` (the cache; an uncached sim cooks up to the last frame read), `start`, `end`. It reads frames spread over the range, changes nothing, and returns numbers with `notes`:
+
+- `size` in metres. Decide the real size first: a campfire is 1 m, a burning car 4 m, a building-size blast 20 m and up.
+- `own_height_fall_seconds`: how long a thing that tall takes to fall its own height (1 m 0.45 s, 10 m 1.4 s, 100 m 4.5 s). Big things look slow: a collapse or splash much quicker than this reads as a miniature.
+- `fall.of_gravity`: about 1 for debris and spray. Far under 1 is floaty, far over 1 a wrong scale.
+- `speed.voxels_per_frame`: tens are normal in a blast. If fast parts smear or step, raise Max Substeps (`substeps`).
+- `points` and `volumes` (`voxels_most`, `empty_frames`) against the budget.
+
+Upres: approve the motion coarse, then lower Voxel Size (`divsize`) by a third at a time. Halving costs eight times and shifts the shape, so compare reports. `ml_volumeupres` needs a trained Model File (`modelfile`).
+
 ## Check the result
 
-- Cook each layer from its start frame. Point and voxel counts should stay within budget at the busiest frame.
 - Secondaries must move with the hero: compare their `v` direction and bounding box with the primary at the same frame.
 - Look at the timing: dust after impact, embers still alive when the flame dies.
 - Read the dust volume at a mid frame with `get_geometry_info`: under `volumes` its `density` has a `max` above zero. If it is empty, the source points carry no `density` (Density Attribute off) or the rasterize still has a Coverage Attribute.
@@ -58,4 +69,4 @@ One simulation reads as a beginner's shot. Build a stack at three scales: the he
 - Faking a volume layer (dust, smoke, mist) with spheres or sprites copied to points, or leaving it out to save time. A coarse sim cooks in seconds and reads as real.
 - Secondaries sourced from a live, uncached hero.
 - Secondaries at hero resolution.
-- Merging layers before render. Bring each cache in with its own `sopimport`, use `rendergeometrysettings` Holdout Mode (`xn__primvarskarmaobjectholdoutmode_zpbfg`) Matte for layers that only block others, and finish in comp (`render-passes`, `copernicus`). Light setup belongs in `lighting-scenes`, framing in `cinematography`.
+- Merging layers before render. Bring each cache in with its own `sopimport`, use `rendergeometrysettings` Holdout Mode (`xn__primvarskarmaobjectholdoutmode_zpbfg`) Matte for layers that only block others, and finish in comp (`render-passes`, `copernicus`).

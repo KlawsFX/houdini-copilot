@@ -130,6 +130,18 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   as bump, geometry without UVs), and `check_model` measures how evenly UVs
   spread a texture (`uv_density_spread`, `uv_stretched`, `uv_overlap`). Both
   report; neither decides.
+- **Realism per area, measured.** Three read-only reports, found through
+  `more_tools` and announced by their playbooks, state numbers and `notes`
+  and decide nothing. `check_scatter` (`set-dressing`, `terrain`): density,
+  evenness of spacing, size bands, variants in blocks, facing, lean, overlap,
+  and copies that float or are buried. `check_sim` (`layering-fx`): size in
+  metres, the time a thing that tall takes to fall its own height, how fast
+  falling points fall against 9.81 m/s2, speed in voxels a frame, what each
+  volume holds. `check_motion` (`animation`): eases, constant velocity, fall
+  against gravity, landings, and how far a foot slides while it is down.
+  The playbooks add erosion at more than one scale, real-scale FX and
+  upres, and weight, contact and secondary motion
+  (`houdini_copilot_bridge/scatter_stats.py`, `motion_stats.py`).
 - **Fracture-ready models.** A model made to be destroyed is built as closed
   solids that meet flush or are joined, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,

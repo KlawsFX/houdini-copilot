@@ -983,6 +983,193 @@ true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
         self.assertLess(seconds, 3.0)
         self.assertLess(len(json.dumps(report)), 2000)
 
+    def test_the_check_scatter_tells_a_beginners_scatter_from_a_dressed_one(self):
+        value("""
+geo = hou.node("/obj").createNode("geo", "set")
+grid = geo.createNode("grid"); grid.parmTuple("size").set((40, 40)); grid.parm("rows").set(60); grid.parm("cols").set(60)
+mount = geo.createNode("mountain"); mount.setInput(0, grid); mount.parm("height").set(2)
+ground = geo.createNode("null", "GROUND"); ground.setInput(0, mount)
+even = geo.createNode("scatter", "even"); even.setInput(0, ground); even.parm("npts").set(400)
+box = geo.createNode("box")
+lift = geo.createNode("xform"); lift.setInput(0, box); lift.parm("ty").set(0.7)
+plain = geo.createNode("copytopoints::2.0", "plain"); plain.setInput(0, lift); plain.setInput(1, even); plain.parm("pack").set(1)
+loose = geo.createNode("scatter", "loose"); loose.setInput(0, ground); loose.parm("npts").set(600); loose.parm("relaxpoints").set(0)
+dress = geo.createNode("attribwrangle", "dress"); dress.setInput(0, loose)
+dress.parm("snippet").set(
+    "float r = rand(@ptnum);\\n"
+    "float cls = r < 0.02 ? 3.0 : (r < 0.2 ? 1.0 : 0.3);\\n"
+    "f@pscale = cls * fit01(rand(@ptnum + 11), 0.7, 1.4);\\n"
+    "i@variant = int(rand(@ptnum + 7) * 3);\\n"
+    "vector axis = normalize(set(rand(@ptnum + 1) - 0.5, 0, rand(@ptnum + 2) - 0.5));\\n"
+    "p@orient = qmultiply(quaternion(radians(rand(@ptnum + 5) * 8), axis),"
+    " quaternion(radians(rand(@ptnum + 3) * 360), {0, 1, 0}));\\n"
+    "@P.y -= 0.02 * f@pscale;\\n"
+    "if (noise(@P * 0.15) < 0.45) removepoint(0, @ptnum);")
+shapes = geo.createNode("merge")
+for i, kind in enumerate(("box", "sphere", "tube")):
+    shape = geo.createNode(kind)
+    base = geo.createNode("matchsize"); base.setInput(0, shape); base.parm("justify_y").set(1)
+    tag = geo.createNode("attribwrangle"); tag.setInput(0, base); tag.parm("class").set(1)
+    tag.parm("snippet").set("i@variant = %d;" % i)
+    shapes.setInput(i, tag)
+dressed = geo.createNode("copytopoints::2.0", "dressed"); dressed.setInput(0, shapes); dressed.setInput(1, dress)
+dressed.parm("pack").set(1); dressed.parm("useidattrib").set(1); dressed.parm("idattrib").set("variant")
+""", "1")
+        # Not inside locked assets: their contents are made on the first cook.
+        state = ("seen = [len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False)),"
+                 " [n.path() for n in hou.selectedNodes()], hou.hipFile.hasUnsavedChanges()]")
+        before = value(state, "seen")
+        plain = data(houdini.execute("realism.check_scatter", {
+            "node_path": "/obj/set/plain", "ground_path": "/obj/set/GROUND"}))
+        notes = " | ".join(plain["notes"])
+        self.assertEqual((plain["count"], plain["copies"]), (400, "packed"))
+        for said in ("evenly spaced", "same size", "one variant", "face the same way",
+                     "exactly upright", "float above the ground"):
+            self.assertIn(said, notes)
+        self.assertGreater(plain["spacing"]["evenness"], 1.4)
+        self.assertAlmostEqual(plain["ground"]["floating"], 1.0, delta=0.05)
+
+        dressed = data(houdini.execute("realism.check_scatter", {
+            "node_path": "/obj/set/dressed", "ground_path": "/obj/set/GROUND"}))
+        notes = " | ".join(dressed["notes"])
+        for said in ("evenly spaced", "same size", "one size class", "one variant",
+                     "face the same way", "exactly upright", "float above", "buried"):
+            self.assertNotIn(said, notes)
+        self.assertLess(dressed["spacing"]["evenness"], 1.2)
+        self.assertEqual(dressed["variants"]["kinds"], 3)
+        self.assertGreater(dressed["sizes"]["spread"], 8.0)
+        self.assertGreater(len(dressed["sizes"]["bands"]), 2)
+        self.assertEqual(dressed["ground"]["floating"], 0.0)
+        self.assertGreater(dressed["lean"]["median"], 1.0)
+
+        bare = data(houdini.execute("realism.check_scatter", {"node_path": "/obj/set/dress"}))
+        self.assertEqual((bare["copies"], bare["sizes"]["unit"]), ("points", "pscale"))
+        self.assertIn("no ground_path was given", " | ".join(bare["notes"]))
+        self.assertEqual(value(state, "seen"), before)
+        self.assertLess(len(json.dumps(dressed)), 2500)
+
+    def test_the_check_motion_measures_falls_eases_landings_and_sliding_feet(self):
+        value("""
+obj = hou.node("/obj")
+ball = obj.createNode("geo", "ball"); ball.createNode("sphere").parm("scale").set(0.5)
+ball.parm("ty").setExpression("max(0.5, 10 - 0.5 * 9.81 * $T * $T)")
+slow = obj.createNode("geo", "slow"); slow.createNode("sphere")
+slow.parm("ty").setExpression("20 - 0.5 * 2.0 * $T * $T")
+cart = obj.createNode("geo", "cart"); cart.createNode("box")
+cart.parm("tx").setExpression("clamp($F - 10, 0, 30) * 0.2")
+eased = obj.createNode("geo", "eased"); eased.createNode("box")
+for frame, v in ((1, 0.0), (48, 6.0)):
+    key = hou.Keyframe(); key.setFrame(frame); key.setValue(v); key.setExpression("bezier()")
+    key.setSlope(0.0); key.setAccel(0.65)
+    eased.parm("tx").setKeyframe(key)
+plain = obj.createNode("geo", "plain"); plain.createNode("box")
+walk = obj.createNode("geo", "walker")
+pts = walk.createNode("add"); pts.parm("points").set(2); pts.parm("usept0").set(1); pts.parm("usept1").set(1)
+feet = walk.createNode("attribwrangle", "feet"); feet.setInput(0, pts)
+feet.parm("snippet").set(
+    "s@name = @ptnum == 0 ? 'l_foot' : 'r_foot';\\n"
+    "float phase = @Frame / 12.0 + @ptnum * 0.5;\\n"
+    "float cycle = phase - floor(phase);\\n"
+    "@P = set(floor(phase) * 0.6 + (cycle > 0.5 ? (cycle - 0.5) * 1.2 : 0)"
+    " + (@ptnum == 0 && cycle <= 0.5 ? cycle * 0.6 : 0),"
+    " cycle > 0.5 ? sin((cycle - 0.5) * 2 * 3.14159) * 0.15 : 0, @ptnum * 0.2);")
+""", "1")
+
+        def report(**arguments):
+            return data(houdini.execute("realism.check_motion", arguments))
+
+        fall = report(node_path="/obj/ball", start=1, end=48, ground=0.0)
+        self.assertAlmostEqual(fall["fall"]["of_gravity"], 1.0, delta=0.05)
+        self.assertEqual(fall["ground"]["frames_below"], 0)
+        self.assertTrue(fall["landings"])
+        self.assertIn("still the next frame", " | ".join(fall["notes"]))
+
+        slow = report(node_path="/obj/slow", start=1, end=48)
+        self.assertAlmostEqual(slow["fall"]["of_gravity"], 0.2, delta=0.03)
+        said = " | ".join(slow["notes"])
+        self.assertIn("of gravity", said)
+        self.assertIn("no ground height was given", said)
+
+        cart = report(node_path="/obj/cart", start=1, end=60, ground=-0.5)
+        self.assertGreater(cart["constant_velocity_share"], 0.9)
+        self.assertIn("constant velocity", " | ".join(cart["notes"]))
+        eased = report(node_path="/obj/eased", start=1, end=60, ground=-0.5)
+        self.assertLess(eased["start_speed_share"], 0.3)
+        self.assertNotIn("constant velocity", " | ".join(eased["notes"]))
+        self.assertNotIn("top speed in one frame", " | ".join(eased["notes"]))
+        # Keys from the plugin's own tool with no accel move linearly, which
+        # is what playbook animation tells the model.
+        data(houdini.execute("animation.set_keyframes", {
+            "node_path": "/obj/plain", "parm_name": "tx",
+            "keyframes": [{"frame": 1, "value": 0}, {"frame": 48, "value": 6}]}))
+        plain = report(node_path="/obj/plain", start=1, end=60)
+        self.assertGreater(plain["constant_velocity_share"], 0.9)
+        data(houdini.execute("animation.set_keyframes", {
+            "node_path": "/obj/plain", "parm_name": "tx",
+            "keyframes": [{"frame": 1, "value": 0, "slope": 0, "accel": 0.65},
+                          {"frame": 48, "value": 6, "slope": 0, "accel": 0.65}]}))
+        plain = report(node_path="/obj/plain", start=1, end=60)
+        self.assertLess(plain["start_speed_share"], 0.3)
+
+        feet = report(node_path="/obj/walker/feet", start=1, end=48, ground=0.0,
+                      joints="l_foot r_foot")
+        self.assertGreater(feet["joints"]["l_foot"]["slide"], 0.5)
+        self.assertLess(feet["joints"]["r_foot"]["slide"], 0.01)
+        said = " | ".join(feet["notes"])
+        self.assertIn("l_foot travels", said)
+        self.assertNotIn("r_foot travels", said)
+        missing = houdini.execute("realism.check_motion", {
+            "node_path": "/obj/walker/feet", "start": 1, "end": 48, "ground": 0.0,
+            "joints": "hand"})
+        self.assertNotEqual(missing.get("status"), "success")
+        self.assertIn("l_foot", str(missing))
+        # Frames were read without moving the playbar. Asked in one call:
+        # here each request is served on its own thread, with its own time.
+        self.assertEqual(value(
+            "from houdini_copilot_bridge.handlers import realism_handlers\n"
+            "hou.setFrame(7)\n"
+            "realism_handlers._check_motion(node_path='/obj/ball', start=1, end=48, ground=0.0)\n"
+            "realism_handlers._check_motion(node_path='/obj/walker/feet', start=1, end=48,"
+            " ground=0.0, joints='l_foot')\n"
+            "f = hou.frame()", "f"), 7)
+
+    def test_the_check_sim_reads_a_fall_at_gravity_and_a_still_node_as_still(self):
+        value("""
+sim = hou.node("/obj").createNode("geo", "sim")
+box = sim.createNode("box", "still")
+pts = sim.createNode("grid"); pts.parmTuple("size").set((6, 6)); pts.parm("rows").set(4); pts.parm("cols").set(4)
+copies = sim.createNode("copytopoints::2.0"); copies.setInput(0, box); copies.setInput(1, pts)
+up = sim.createNode("xform"); up.setInput(0, copies); up.parm("ty").set(8)
+packed = sim.createNode("assemble"); packed.setInput(0, up); packed.parm("pack_geo").set(1)
+solver = sim.createNode("rbdbulletsolver", "solver"); solver.setInput(0, packed)
+solver.parm("useground").set(1)
+""", "1")
+        falling = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/solver", "start": 1, "end": 40, "samples": 6}, timeout=300))
+        self.assertTrue(falling["changes"])
+        self.assertEqual(falling["points"], {"first": 16, "most": 16, "last": 16})
+        self.assertAlmostEqual(falling["fall"]["of_gravity"], 1.0, delta=0.1)
+        self.assertGreater(falling["speed"]["fastest"], 5.0)
+        # The boxes are 1 m tall: 0.45 s to fall their own height.
+        self.assertAlmostEqual(falling["own_height_fall_seconds"], 0.45, delta=0.06)
+        self.assertEqual(falling["notes"], [])
+
+        value("hou.node('/obj/sim/solver').parm('gravityy').set(-3.0)", "1")
+        weak = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/solver", "start": 1, "end": 40, "samples": 6}, timeout=300))
+        self.assertAlmostEqual(weak["fall"]["of_gravity"], 0.31, delta=0.05)
+        self.assertIn("of gravity", " | ".join(weak["notes"]))
+
+        still = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/still", "start": 1, "end": 24}))
+        self.assertFalse(still["changes"])
+        self.assertIn("nothing changes", " | ".join(still["notes"]))
+        self.assertEqual(houdini.value(
+            "from houdini_copilot_bridge.handlers import realism_handlers\n"
+            "hou.setFrame(3)\n"
+            "realism_handlers._check_sim(node_path='/obj/sim/solver', start=1, end=30, samples=4)\n"
+            "f = hou.frame()", "f", timeout=300), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

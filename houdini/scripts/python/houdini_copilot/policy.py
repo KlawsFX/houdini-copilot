@@ -44,6 +44,8 @@ READ_ONLY = frozenset({
     "find_nearest_point", "check_model",
     # parts-file modeling
     "check_parts_spec", "check_parts_assembly",
+    # measured checks of realism
+    "check_scatter", "check_sim", "check_motion",
     # graph
     "verify_network", "get_node_card", "find_expensive_nodes",
     # hdas
@@ -122,6 +124,9 @@ HIDDEN = frozenset({
     "compare_snapshots", "get_env_variable", "render_quad_view",
     # parts-file modeling (playbook modeling-by-parts)
     "check_parts_spec", "build_part_standins", "check_parts_assembly",
+    # measured checks of a scatter, a simulation and a move (playbooks
+    # set-dressing, layering-fx, animation)
+    "check_scatter", "check_sim", "check_motion",
 })
 
 MORE_TOOLS = "more_tools"

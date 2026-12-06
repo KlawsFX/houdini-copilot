@@ -1,7 +1,7 @@
 ---
 title: Set dressing (layering assets into an environment)
 when: Dressing a landscape, street or set with many assets in layers: masks, clusters, scatter passes, variants, depth for the camera.
-nodes: Sop/heightfield_maskbyfeature, Sop/heightfield_scatter, Sop/maskbyfeature, Sop/attribnoise, Sop/attribwrangle, Sop/scatter, Sop/attribrandomize, Sop/distancefromtarget, Sop/matchsize, Sop/xform, Sop/file, Sop/usdimport, Sop/pack, Sop/copytopoints, Sop/ray, Lop/pointinstancer
+nodes: Sop/heightfield_maskbyfeature, Sop/heightfield_scatter, Sop/maskbyfeature, Sop/attribnoise, Sop/attribwrangle, Sop/scatter, Sop/attribrandomize, Sop/distancefromtarget, Sop/matchsize, Sop/xform, Sop/file, Sop/usdimport, Sop/pack, Sop/copytopoints, Sop/ray, Sop/labs::dirtskirt, Lop/pointinstancer
 ---
 ## Workflow
 
@@ -13,7 +13,7 @@ A beginner scatters one asset evenly. Build the scene in layers instead, each it
 4. Each later pass reads the earlier points on input 2 of an `attribwrangle`: `nearpoint` gives the distance, then `removepoint` inside the larger asset's radius (`pscale` times its size). Keep a band just outside it to gather medium and small things around the large ones.
 5. Variation per point with `attribrandomize`: `pscale` Uniform 0.7 to 1.4 times its class size, `orient` with Distribution (`distribution`) at Direction or Orientation and Use Cone Angle (`useconeangle`) at 5 to 10 degrees for lean. Pick a variant per point with an int, for example `i@variant = int(rand(@ptnum) * 3);`.
 6. `copytopoints` with Pack and Instance (`pack`) on. Give each variant a primitive attribute `variant` and turn on Piece Attribute (`useidattrib`, name in `idattrib`): each point then gets only its own variant. In Solaris use `pointinstancer` instead.
-7. Transitions, then atmosphere: see the layer lists. Atmosphere and its light belong to `lighting-scenes`; framing to `cinematography`; simulations to `layering-fx`.
+7. Transitions, then atmosphere: see the layer lists. `labs::dirtskirt` (object on input 1, ground on input 2) makes a strip of mesh where the two meet, to carry dirt or moss: Distance (`objdistance`) is how far it climbs the object, Distance (`gnddistance`) how far it spreads over the ground. Atmosphere and its light belong to `lighting-scenes`; framing to `cinematography`; simulations to `layering-fx`.
 
 ## Natural layers, in order
 
@@ -45,8 +45,19 @@ Hero buildings, secondary buildings, street furniture (lamps, benches, bins, bol
 
 - Point count per pass, and counts after each avoidance step.
 - `copytopoints` output: primitives are packed and equal the point count; all variants appear.
-- No copy intersects the hero; small things sit in the ground a little, not floating.
 - Capture with `look` from the camera. Look for even spacing, repeated variants side by side, bare joins between surfaces.
+
+## Measure the scatter
+
+`check_scatter` is not in your tool list: call it through `use_read_tool` with `node_path` (the packed copies, or a LOP node holding point instancers) and `ground_path` (the SOP node of the ground). It changes nothing and returns numbers, with `notes` on what stands out:
+
+- `spacing.evenness`: 1 is random, under 1 clumped, towards 2 a grid. Natural scatters sit at or under 1; from 1.4 it reads as planted.
+- `sizes.spread` is largest over smallest, `sizes.bands` the count per doubling of size. A spread under 2 is one size class; the three classes above span ten times and more.
+- `variants.shares`, and `same_variant_neighbours` against `by_chance`: far above chance means the variants sit in blocks.
+- `facing_one_way` and `lean.upright` near 1: nothing was turned or tilted.
+- `overlapping`: copies standing inside their neighbour. `ground.floating`, `sunk`, `buried`: nothing floats, small things sink a little, nothing is buried.
+
+It states, you judge against the brief: an orchard, a car park or a crowd is even and aligned on purpose.
 
 ## Avoid
 
