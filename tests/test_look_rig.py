@@ -691,33 +691,66 @@ class FourthLook(unittest.TestCase):
         self.assertGreater(outside["position"][2], 500.0)
         self.assertFalse(outside["cut"])
 
-    def test_frames_that_cost_the_same_are_spread_over_the_whole_range(self):
+    def test_frames_are_measured_in_an_order_that_is_spread_wherever_it_stops(self):
         frames = [1 + 20 * i for i in range(13)]            # 1 to 241
-        self.assertEqual(look_rig.frames_to_measure(frames, 1, 0.01, 0.0, 5.0), frames)
-        some = look_rig.frames_to_measure(frames, 1, 1.2, 0.0, 5.0)
-        self.assertEqual(len(some), 4)                      # what five seconds pay for
-        self.assertEqual((some[0], some[-1]), (1, 241))     # from end to end
-        self.assertEqual(look_rig.frames_to_measure(frames, 1, 3.0, 0.0, 5.0), [241])
-        self.assertEqual(look_rig.frames_to_measure(frames, 241, 3.0, 0.0, 5.0), [1])
-        self.assertEqual(look_rig.frames_to_measure(frames, 1, 6.0, 0.0, 5.0), [])
-        self.assertEqual(look_rig.frames_to_measure(frames, 1, 0.1, 0.0, 0.0), [])
-        self.assertEqual(look_rig.frames_to_measure([], 1, 0.1, 0.0, 5.0), [])
+        order = look_rig.spread(frames, 1)
+        self.assertEqual(sorted(order), frames[1:])         # the current frame is known
+        self.assertEqual(order[:4], [241, 121, 61, 181])    # the far end, then halves
+        # Wherever the measuring stops, no stretch of the range is left
+        # unlooked at that is much wider than an even spread would leave.
+        for taken in range(1, len(order) + 1):
+            have = sorted([1] + order[:taken])
+            widest = max(b - a for a, b in zip(have, have[1:]))
+            self.assertLessEqual(widest, 3 * 240.0 / taken, taken)
+        # From the middle, the far end is the one farther off; from the end, the start.
+        self.assertEqual(look_rig.spread(frames, 101)[0], 241)
+        self.assertEqual(look_rig.spread(frames, 241)[0], 1)
+        # A current frame that is not one of them: all are measured.
+        self.assertEqual(sorted(look_rig.spread(frames, 7)), frames)
+        self.assertEqual(look_rig.spread([], 1), [])
+        self.assertEqual(look_rig.spread([5], 5), [])
 
-    def test_a_simulation_is_followed_forwards_as_far_as_the_time_pays_for(self):
-        frames = [1 + 20 * i for i in range(13)]
-        # 0.3 s for every frame on the way: 4 s reach 13 frames on, never behind.
-        looks = look_rig.frames_to_measure(frames, 5, 0.0, 0.3, 4.0)
-        self.assertEqual(max(looks), 18)
-        self.assertTrue(all(frame > 5 for frame in looks))
-        self.assertEqual(looks, sorted(looks))
-        # A look that costs something of its own leaves less for the way.
-        dear = look_rig.frames_to_measure(frames, 5, 1.0, 0.3, 4.0)
-        self.assertTrue(dear and max(dear) < 18)
-        self.assertLessEqual(len(dear) * 1.0 + (max(dear) - 5) * 0.3, 4.0 + 1e-9)
-        # A cheap one reaches the end of the range and stops there.
-        self.assertEqual(max(look_rig.frames_to_measure(frames, 5, 0.0, 0.001, 4.0)), 241)
-        self.assertEqual(look_rig.frames_to_measure(frames, 5, 0.0, 5.0, 4.0), [])
-        self.assertEqual(look_rig.frames_to_measure(frames, 241, 0.0, 0.3, 4.0), [])
+    def test_a_footprint_is_as_big_whichever_way_the_subject_faces(self):
+        def turned(points, degrees):
+            c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+            return [(x * c - z * s + 7.0, x * s + z * c - 3.0) for x, z in points]
+
+        chair = [(-0.7, -0.4), (0.7, -0.4), (0.7, 0.4), (-0.7, 0.4), (0.1, 0.2)]
+        flat = look_rig.footprint(chair)
+        self.assertEqual((flat["turn"], flat["size"]), (0.0, (1.4, 0.8)))   # as its box
+        self.assertEqual(flat["centre"], (0.0, 0.0))
+        for degrees in (5.0, 10.0, 20.0, 33.3, 45.0, 89.0, 100.0, 160.0, 271.5):
+            found = look_rig.footprint(turned(chair, degrees))
+            self.assertAlmostEqual(max(found["size"]), 1.4, places=4, msg=degrees)
+            self.assertAlmostEqual(min(found["size"]), 0.8, places=4, msg=degrees)
+            self.assertAlmostEqual(found["centre"][0], 7.0, places=4, msg=degrees)
+            self.assertAlmostEqual(found["centre"][1], -3.0, places=4, msg=degrees)
+            self.assertTrue(0.0 <= found["turn"] < 90.0)
+            # The rectangle's sides lie along the chair's.
+            self.assertAlmostEqual((found["turn"] - degrees) % 90.0 % 89.9999, 0.0, delta=1e-3,
+                                   msg=degrees)
+            self.assertEqual(look_rig.pick_shot((found["size"][0], 0.9, found["size"][1])), "product")
+        # The world's box of it turned 20 degrees is wider, and would pick another shot.
+        xs, zs = zip(*turned(chair, 20.0))
+        self.assertEqual(look_rig.pick_shot((max(xs) - min(xs), 0.9, max(zs) - min(zs))), "medium")
+        # A round thing has no way it faces: the same size at any turn.
+        disc = [(math.cos(math.radians(a)) * 3.0, math.sin(math.radians(a)) * 3.0)
+                for a in range(0, 360, 5)]
+        for degrees in (0.0, 12.0, 47.0):
+            found = look_rig.footprint(turned(disc, degrees))
+            self.assertAlmostEqual(found["size"][0], 6.0, delta=0.01)
+            self.assertAlmostEqual(found["size"][1], 6.0, delta=0.01)
+        # A line, and a single point.
+        line = look_rig.footprint([(0.0, 0.0), (3.0, 4.0), (1.5, 2.0)])
+        self.assertAlmostEqual(max(line["size"]), 5.0, places=4)
+        self.assertAlmostEqual(min(line["size"]), 0.0, places=4)
+        self.assertEqual(look_rig.footprint([(2.0, 5.0)])["size"], (0.0, 0.0))
+
+    def test_square_on_to_a_face_the_key_comes_from_the_left_whatever_the_rounding(self):
+        for view in (0.0, 90.0, -90.0, 180.0, 1e-7, -1e-7, 89.99999, 90.00001):
+            self.assertEqual(look_rig.key_side(view), "left", view)
+        self.assertEqual(look_rig.key_side(-0.5), "right")
+        self.assertEqual(look_rig.key_side(0.5), "left")
 
     def test_sky_rays_cover_the_whole_sky_from_the_horizon_up(self):
         rays = look_rig.sky_rays()

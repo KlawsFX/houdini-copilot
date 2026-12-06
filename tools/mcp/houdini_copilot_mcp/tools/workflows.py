@@ -299,32 +299,33 @@ async def setup_look_rig(
     sun_side: str = "auto",
     ground: str = "auto",
     context: str = "auto",
+    ignore: str = "",
 ) -> dict:
     """Build the camera, light and ground a realistic shot starts from, measured from the subject.
 
-    One call makes a camera (lens, height, f-stop, focus, clipping, 180
-    degree shutter), a sun and sky or studio lights off the camera's axis, a
+    One call makes a camera (lens, height, f-stop, focus, clipping,
+    shutter), a sun and sky or studio lights off the camera's axis, a
     ground when nothing holds the subject up, and on a stage Karma render
-    settings with depth of field and motion blur on (in /obj, turn those on
-    in the render node). It keeps the scene's own lights, cameras and render
-    settings, moves the camera when the view is blocked (inside walls all
-    round), raises or lowers a shaded sun, and frames a moving subject's path. Nodes are named look_*;
-    calling again replaces only those. A Z-up stage is refused.
-
-    Read the reply's note: it says what was guessed, kept or not done.
+    settings with depth of field and motion blur on (in /obj the reply says
+    how). It keeps the scene's own lights, cameras and render
+    settings, moves the camera and a shaded sun to where they reach the
+    subject, and holds a keyframed path (simulations are not cooked). The
+    reply says how much sun and sky reach the subject and what is in the
+    way, by path: act on it (studio indoors, or ignore). Nodes are named
+    look_*; calling again replaces only those. A Z-up stage is refused.
 
     Args:
-        subject: Object, subnet or SOP paths (/obj) or prim paths (stage). Name it:
-            empty guesses whatever stands on the ground. Indoors name a thing in the
-            room, not the room. Named land is stood on, not framed.
+        subject: Object, subnet or SOP paths (/obj) or prim paths (stage). Name it,
+            with what it wears: empty guesses. Indoors name a thing in the room, not
+            the room. Named land is stood on, not framed.
         shot: auto, establishing, environment, medium, portrait, product, huge, macro or action.
-        lighting: auto (none when the scene has lights; studio when no sun or sky
-            reaches the subject), midday, afternoon, golden_hour, overcast, night or studio.
-        view_from: Camera side in degrees around the subject from its front (+Z), positive to +X.
-        sun_side: Side of the picture the key comes from: auto (lights the face the camera
-            sees), left or right.
+        lighting: auto (by shot, studio for small subjects; none when the scene has
+            lights), midday, afternoon, golden_hour, overcast, night or studio.
+        view_from: Camera side, degrees around the subject from its front (+Z), positive to +X.
+        sun_side: Key from the picture's left or right; auto lights the face the camera sees.
         ground: auto, yes or no.
         context: auto, solaris or obj.
+        ignore: Paths the checks leave out (sky dome, glass); they still render.
     """
     bridge = _get_bridge(ctx)
     return await bridge.execute(
@@ -337,5 +338,6 @@ async def setup_look_rig(
             "sun_side": sun_side,
             "ground": ground,
             "context": context,
+            "ignore": ignore,
         },
     )

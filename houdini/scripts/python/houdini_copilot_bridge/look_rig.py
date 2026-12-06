@@ -149,6 +149,45 @@ def guess_subject(boxes: dict) -> list:
                   if name in standing or max(size(name)[0], size(name)[2]) <= 1.5 * reach)
 
 
+def footprint(points) -> dict:
+    """The smallest upright rectangle round the points (x, z) of a subject
+    seen from above. "turn": the degrees, 0 up to 90, its first side is
+    turned from +X towards +Z; "centre": its middle (x, z); "size": its
+    length along the first side and along the other.
+
+    How big a subject is, and whether it is land, must not hang on which
+    way it faces: the box along the world's axes of a chair turned 30
+    degrees is a third wider than the chair. A rectangle along the world's
+    axes that is within a hair of the smallest is taken, so a subject that
+    lies along them measures as its box does."""
+    points = [(float(x), float(z)) for x, z in points]
+
+    def measure(angle: float):
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        along = [x * c + z * s for x, z in points]
+        across = [z * c - x * s for x, z in points]
+        return ((max(along) - min(along)) * (max(across) - min(across)),
+                (min(along), max(along), min(across), max(across)))
+
+    best = min(range(90), key=lambda angle: (measure(angle)[0], angle))
+    low, high = best - 1.0, best + 1.0
+    for _ in range(40):                     # the smallest near the best whole degree
+        a, b = low + (high - low) / 3.0, high - (high - low) / 3.0
+        if measure(a)[0] <= measure(b)[0]:
+            high = b
+        else:
+            low = a
+    turn = (low + high) / 2.0
+    scale = max(max(abs(x), abs(z)) for x, z in points) if points else 0.0
+    if measure(0.0)[0] <= measure(turn)[0] * (1.0 + 1e-6) + 1e-12 * scale * scale:
+        turn = 0.0
+    turn %= 90.0
+    _, (u0, u1, v0, v1) = measure(turn)
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    u, v = (u0 + u1) / 2.0, (v0 + v1) / 2.0
+    return {"turn": turn, "centre": (u * c - v * s, u * s + v * c), "size": (u1 - u0, v1 - v0)}
+
+
 def stands_on(gaps, height: float, base_y: float) -> str:
     """What holds the subject up. gaps: for points under it, how far below
     its base the nearest other surface is (negative when the subject is sunk
@@ -165,39 +204,19 @@ def stands_on(gaps, height: float, base_y: float) -> str:
     return "nothing" if abs(base_y) <= max(height, 2.0) else "air"
 
 
-def frames_to_measure(frames, current: float, each: float, per_step: float,
-                      seconds: float) -> list:
-    """The frames to measure a moving subject at in the time there is.
-    frames: the ones wanted, in order. each: seconds one look costs.
-    per_step: seconds more for every frame it lies ahead of the last one
-    cooked, which is what a simulation costs. When any frame costs the same,
-    as many of the wanted ones as the time pays for are taken, spread over
-    all of them. A simulation is only followed forwards from `current`, as
-    far as the time reaches, with a few looks on the way."""
-    frames = list(frames)
-    if seconds <= 0.0 or not frames:
-        return []
-    if per_step <= max(0.02 * each, 1e-4):
-        count = min(len(frames), int(seconds / max(each, 1e-6)))
-        if count <= 0:
-            return []
-        if count == 1:
-            return [max(frames, key=lambda frame: abs(frame - current))]
-        return sorted({frames[round(i * (len(frames) - 1) / (count - 1.0))] for i in range(count)})
-    last = frames[-1]
-
-    def reach(count: int) -> float:
-        return min(last, current + math.floor((seconds - count * each) / per_step))
-
-    farthest = reach(1)
-    if farthest <= current:
-        return []
-    count = 1
-    while (count < len([frame for frame in frames if frame > current])
-           and reach(count + 1) - current >= 0.8 * (farthest - current)):
-        count += 1
-    farthest = reach(count)
-    return sorted({current + round((farthest - current) * i / count) for i in range(1, count + 1)})
+def spread(frames, current: float) -> list:
+    """The frames in the order to measure a moving subject at, so that
+    wherever the measuring stops the ones taken are spread over the range:
+    first the one farthest from the current frame, then each time the one
+    farthest from all taken before it. The current frame itself is known."""
+    left = [frame for frame in frames if frame != current]
+    taken, order = [current], []
+    while left:
+        best = max(left, key=lambda frame: (min(abs(frame - one) for one in taken), -frame))
+        order.append(best)
+        taken.append(best)
+        left.remove(best)
+    return order
 
 
 def key_side(view_from: float) -> str:
@@ -205,7 +224,7 @@ def key_side(view_from: float) -> str:
     the face the camera mostly sees: a camera that has stepped to the right
     of a face is lit from its left, and the other way round."""
     off = ((view_from + 45.0) % 90.0) - 45.0
-    return "left" if off >= 0.0 else "right"
+    return "left" if off >= -1e-3 else "right"      # square on to a face: from the left
 
 
 def _sub(a, b):
