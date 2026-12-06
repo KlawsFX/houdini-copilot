@@ -205,17 +205,37 @@ def girth(ring) -> tuple:
         return 0.0, 0.0
     if len(ring) == 2:
         return math.hypot(ring[0][0] - ring[1][0], ring[0][1] - ring[1][1]), 0.0
+    count = len(ring)
+    if sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(ring, ring[1:] + ring[:1])) < 0.0:
+        ring = ring[::-1]                   # counter-clockwise from here on
     width, area, lying = float("inf"), float("inf"), 0.0
+    far = fore = back = None
     for i, a in enumerate(ring):
-        b = ring[(i + 1) % len(ring)]
+        b = ring[(i + 1) % count]
         ux, uz = b[0] - a[0], b[1] - a[1]
         length = math.hypot(ux, uz)
         if length <= 0.0:
             continue
         ux, uz = ux / length, uz / length
-        along = [x * ux + z * uz for x, z in ring]
-        across = [z * ux - x * uz for x, z in ring]
-        long_, wide = max(along) - min(along), max(across) - min(across)
+        measures = (lambda p: p[1] * ux - p[0] * uz,        # across, away from this side
+                    lambda p: p[0] * ux + p[1] * uz,        # along it, forwards
+                    lambda p: -p[0] * ux - p[1] * uz)       # and backwards
+        if far is None:
+            far, fore, back = (max(range(count), key=lambda j: measure(ring[j]))
+                               for measure in measures)
+        else:
+            # Side after side the outline turns one way, and so does the
+            # corner that lies farthest each way: it is found from the last.
+            found = []
+            for at, measure in zip((far, fore, back), measures):
+                for _ in range(count):
+                    if measure(ring[(at + 1) % count]) <= measure(ring[at]):
+                        break
+                    at = (at + 1) % count
+                found.append(at)
+            far, fore, back = found
+        wide = measures[0](ring[far]) - measures[0](a)
+        long_ = measures[1](ring[fore]) + measures[2](ring[back])
         if wide < width:
             width, lying = wide, long_
         area = min(area, long_ * wide)

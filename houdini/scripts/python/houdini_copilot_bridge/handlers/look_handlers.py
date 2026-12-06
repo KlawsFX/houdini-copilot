@@ -108,26 +108,47 @@ def _geo_box(geo, matrix):
     return _points_box(_geo_points(geo, matrix))
 
 
+def _outermost(flat):
+    """Which of the (x, z) points can be corners of their outline seen from
+    above: all but those well inside a ring drawn through some of them.
+    Which ring does not matter (here: through the outermost in a few
+    directions, then in many), since no corner of the outline lies inside
+    any ring of the points. So the outline that comes of it is the true
+    one, whichever way the points are turned."""
+    import numpy
+    index = numpy.arange(len(flat))
+    for count in (8, 90):
+        if len(index) <= 64:
+            break
+        some = flat[index]
+        angles = numpy.radians(numpy.arange(count) * 360.0 / count)
+        along = some @ numpy.stack([numpy.cos(angles), numpy.sin(angles)])
+        ring = look_rig.outline(some[numpy.unique(along.argmax(axis=0))].tolist())
+        if len(ring) < 3:
+            continue
+        ring = numpy.array(ring)            # counter-clockwise: inside is to the left
+        hair = 1e-9 * max(float(numpy.abs(some).max()), 1e-12)
+        inside = numpy.ones(len(some), dtype=bool)
+        for (ax, az), (bx, bz) in zip(ring, numpy.roll(ring, -1, axis=0)):
+            ex, ez = bx - ax, bz - az
+            inside &= (ex * (some[:, 1] - az) - ez * (some[:, 0] - ax)
+                       > hair * float(numpy.hypot(ex, ez)))
+        index = index[~inside]
+    return index
+
+
 def _outer(points, unit: float = 1.0) -> dict:
     """What a shape is made from, of world points (n-by-3): "xz", in
-    metres, those that lie outermost seen from above (only they can be on
-    the outline), and "low" and "high". A dense mesh has neighbours as far
-    out as any point left aside, so of more than 200,000 a part is read."""
+    metres, those that can be corners of its outline seen from above, and
+    "low" and "high". A dense mesh has neighbours as far out as any point
+    left aside, so of more than 200,000 every second, third... is read
+    (which ones does not hang on how the mesh is turned)."""
     import numpy
     points = numpy.asarray(points, dtype=numpy.float64).reshape(-1, 3)
     flat = points[:, (0, 2)]
     if len(flat) > 64:
-        keep = {int(flat[:, axis].argmin()) for axis in (0, 1)}
-        keep |= {int(flat[:, axis].argmax()) for axis in (0, 1)}
-        step = len(flat) // 200_000 + 1
-        some = flat[::step]
-        angles = numpy.radians(numpy.arange(0.0, 180.0, 3.0))
-        for start in range(0, len(angles), 20):
-            part = angles[start:start + 20]
-            along = some @ numpy.stack([numpy.cos(part), numpy.sin(part)])
-            keep.update(int(i) * step for i in along.argmax(axis=0))
-            keep.update(int(i) * step for i in along.argmin(axis=0))
-        flat = flat[sorted(keep)]
+        flat = flat[::len(flat) // 200_000 + 1]
+        flat = flat[_outermost(flat)]
     return {"xz": flat * unit, "low": float(points[:, 1].min()) * unit,
             "high": float(points[:, 1].max()) * unit}
 
@@ -451,6 +472,94 @@ def _placed(instancer, at):
     if not len(indices) or len(xforms) != len(indices):
         return None
     return indices, xforms, [str(path) for path in instancer.GetPrototypesRel().GetTargets()]
+
+
+def _box_corners(points):
+    """The eight corners (8-by-4, w of 1) of the box along the axes of the
+    space the points (n-by-3) are in."""
+    import numpy
+    low, high = points.min(axis=0), points.max(axis=0)
+    return numpy.array([(x, y, z, 1.0) for x in (low[0], high[0])
+                        for y in (low[1], high[1]) for z in (low[2], high[2])])
+
+
+def _own_corners(root, at, transforms, depth: int = 0):
+    """The corners (8-by-4) of the box round what a prototype shows, along
+    the prototype's own axes and before its own transform: worked out from
+    the extents of its pieces. (USD's box of a prototype, like its box of
+    an instancer with no extent written, follows the world's axes: it
+    grows and shrinks as the scene is turned.) None when it shows nothing."""
+    import numpy
+    from pxr import Usd, UsdGeom
+    found = []
+    walk = iter(Usd.PrimRange(root, Usd.TraverseInstanceProxies()))
+    for part in walk:
+        seen = UsdGeom.Imageable(part)
+        if seen and (seen.GetVisibilityAttr().Get(at) == UsdGeom.Tokens.invisible
+                     or seen.ComputePurpose() in (UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide)):
+            walk.PruneChildren()
+            continue
+        points = None
+        if part.IsA(UsdGeom.PointInstancer):
+            walk.PruneChildren()
+            placed = _placed(UsdGeom.PointInstancer(part), at) if depth < 8 else None
+            for number, target in enumerate(placed[2] if placed else ()):
+                inner = part.GetStage().GetPrimAtPath(target)
+                chosen = placed[1][placed[0] == number]
+                corners = _own_corners(inner, at, transforms, depth + 1) if (
+                    inner and len(chosen)) else None
+                if corners is not None:
+                    inside = numpy.einsum("kj,njl->nkl", corners, chosen)[:, :, :3].reshape(-1, 3)
+                    inside = _box_corners(inside)[:, :3]
+                    points = inside if points is None else numpy.concatenate([points, inside])
+        elif part.IsA(UsdGeom.Boundable):
+            extent = UsdGeom.Boundable(part).GetExtentAttr().Get(at)
+            if extent is None or len(extent) != 2:
+                extent = UsdGeom.Boundable.ComputeExtentFromPlugins(UsdGeom.Boundable(part), at)
+            if extent is not None and len(extent) == 2:
+                points = _box_corners(numpy.array(extent, dtype=numpy.float64))[:, :3]
+        if points is None:
+            continue
+        if part != root:                    # the root's own transform comes with each instance
+            m = numpy.array(transforms.ComputeRelativeTransform(part, root)[0],
+                            dtype=numpy.float64)
+            points = points @ m[:3, :3] + m[3, :3]
+        found.append(points)
+    return _box_corners(numpy.concatenate(found)) if found else None
+
+
+def _instancer_points(prim, at, bounds, transforms):
+    """World points that bound what a point instancer shows, n-by-3: the
+    corners of each prototype's own box at every instance of it. Of very
+    many instances, the outermost seen from above are kept, at the lowest
+    and the highest any of them reaches. None when it shows nothing."""
+    import numpy
+    from pxr import UsdGeom
+    placed = _placed(UsdGeom.PointInstancer(prim), at)
+    if placed is None:
+        return None
+    indices, xforms, targets = placed
+    stage = prim.GetStage()
+    outer = numpy.array(transforms.GetLocalToWorldTransform(prim), dtype=numpy.float64)
+    found = []
+    for number, target in enumerate(targets):
+        root = stage.GetPrimAtPath(target)
+        which = numpy.nonzero(indices == number)[0]
+        if not root or not len(which):
+            continue
+        corners = _own_corners(root, at, transforms)
+        if corners is None:
+            continue
+        for start in range(0, len(which), 100_000):
+            part = which[start:start + 100_000]
+            world = numpy.einsum("kj,njl->nkl", corners, xforms[part] @ outer
+                                 )[:, :, :3].reshape(-1, 3)
+            if len(which) > 100_000:
+                rim = world[_outermost(world[:, (0, 2)])]
+                world = numpy.concatenate([rim, rim])
+                world[:len(rim), 1], world[len(rim):, 1] = world[:, 1].min(), world[:, 1].max()
+            found.append(world)
+    return numpy.concatenate(found) if found else None
 
 
 def _instance_boxes(prim, placed, bounds, transforms, weigh):
@@ -902,6 +1011,13 @@ def _read_stage(base, subject: str, ignore: str = "", hold_path: bool = False) -
             if points is not None and len(points):
                 m = numpy.array(transforms.GetLocalToWorldTransform(prim), dtype=numpy.float64)
                 return numpy.asarray(points, dtype=numpy.float64) @ m[:3, :3] + m[3, :3]
+        if prim.IsA(UsdGeom.PointInstancer):
+            try:
+                points = _instancer_points(prim, at, bounds, transforms)
+            except Exception:
+                points = None               # then as USD says it is
+            if points is not None:
+                return points
         bound = bounds.ComputeWorldBound(prim)
         if bound.GetRange().IsEmpty():
             return None
@@ -1499,7 +1615,12 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                 if tried["ground_under_camera"] is None:
                     continue
                 clear = caster.free(tried["position"], tried["forward"])
-                reach = tried["distance"] if clear is None else min(clear, tried["distance"])
+                # The land met where the camera looks is what it looks at,
+                # not something in the way: short of there by a hair or
+                # less is all the way (as for what hides a subject).
+                reach = tried["distance"]
+                if clear is not None and clear < reach - max(1e-3, 1e-4 * reach):
+                    reach = clear
                 enough = reach >= min(tried["distance"], max(10.0, 0.1 * tried["distance"]))
                 if enough or reach > best + 1e-6:
                     camera, best = tried, reach
@@ -1515,8 +1636,9 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                          f"{best:.3g} m: a slope, or things on it, are in the way): move the "
                          "camera by hand.")
         elif camera["view_from"] != view_from:
-            notes.append(f"From {view_from:g} degrees the land rises in front of the camera: "
-                         f"it stands at {camera['view_from']:g} instead.")
+            notes.append(f"From {view_from:g} degrees the view across the land is short (it "
+                         "rises in front of the camera, or something stands there): the camera "
+                         f"stands at {camera['view_from']:g} instead.")
     else:
         camera = place(view_from)
     if not land and hidden(camera):
@@ -1675,6 +1797,21 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
             if clear is not None and clear < lamp["distance"] / 0.85:
                 lamp = look_rig.move_light(lamp, clear * 0.85)    # inside the walls
             studio.append(lamp)
+        # A lamp is a rectangle, and only its middle was kept clear of the
+        # walls: where its corners are not, that is said.
+        cut = []
+        for lamp in studio:
+            _, right, up = look_rig._basis(lamp["position"], lamp["centre"])
+            half = lamp["size"] / 2.0
+            corners = [tuple(lamp["position"][i] + half * (a * right[i] + b * up[i])
+                             for i in range(3)) for a in (-1.0, 1.0) for b in (-1.0, 1.0)]
+            if any(caster.blocked(lamp["position"], corner) for corner in corners):
+                cut.append(lamp["name"])
+        if cut:
+            notes.append("The space is tight for the studio lamps: part of the "
+                         + ", ".join(cut) + " rectangle" + ("s lie" if len(cut) > 1 else " lies")
+                         + " in or behind other geometry (a wall, the floor). Make them "
+                         "smaller or move them by hand.")
     return {
         "context": read["context"], "unit": read["unit"], "base": read.get("base"),
         "camera": camera, "shot": chosen_shot, "lighting": chosen_light,
@@ -1719,6 +1856,9 @@ def _setup_look_rig(
     either. /obj is read whole, so its time grows with its polygons; a
     stage is read within the budgets at the top of this file. Things in
     `ignore` are left out of every check: the camera can end up inside one.
+    Studio lamps are kept inside a room by their middles only: in a tight
+    one their rectangles can reach into a wall or the floor, and the reply
+    says which.
 
     Args:
         subject: What the shot is about: object, subnet or SOP paths in /obj,

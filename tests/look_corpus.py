@@ -129,7 +129,7 @@ CASES = [
       "indoors": True}),
     # The caller says it is a room.
     ("shell, studio asked", HALL, {"subject": "/obj/person", "lighting": "studio"},
-     {"lighting": "studio", "stands": ON + "/obj/room", "sun": None, "over": ["/obj/room"],
+     {"lamps_cut": False, "lighting": "studio", "stands": ON + "/obj/room", "sun": None, "over": ["/obj/room"],
       "sky": 0, "indoors": False}),
     # The caller says to look through it: the shell held the subject up.
     ("shell, ignored", HALL, {"subject": "/obj/person", "ignore": "/obj/room"},
@@ -272,7 +272,7 @@ CASES = [
      {"subject": "/obj/wall", "view_from": 70.0},
      {"stands": ON + "/obj/ground", "size": [8.0, 2.5, 0.2]}),
     ("two things named", FIELD + "box('a', (1, 1, 1), (-2, 0.5, 0.5)); box('b', (0.6, 1.6, 0.6), (1.5, 0.8, -1))\n",
-     {"subject": "/obj/a /obj/b"}, {"stands": ON + "/obj/ground"}),
+     {"subject": "/obj/a /obj/b"}, {"stands": ON + "/obj/ground", "size": [4.819, 1.6, 1.275]}),
     # Other sides than 25 degrees: square on, three-quarter, from behind.
     ("a person, three-quarter view", OPEN, {"subject": "/obj/person", "view_from": 45.0},
      {"shot": "medium", "sun": ALL, "side": "left"}),
@@ -305,6 +305,36 @@ CASES = [
     ("a rubber toy alone", "toy('toy', 'testgeometry_rubbertoy')\n",
      {"subject": "/obj/toy", "view_from": -60.0},
      {"shot": "medium", "stands": NOTHING, "ground_added": True, "size": [1.786, 1.652, 1.755]}),
+    # A floor or a small set said to be the ground: the camera looks at the
+    # very surface it stands on, which is not in its own way.
+    ("a floor named as the ground", "grid('floor', (20, 20))\n",
+     {"subject": "/obj/floor", "ground": "subject"},
+     {"shot": "environment", "stands": LAND, "ground_added": False, "size": [20.0, 0.0, 20.0]}),
+    ("a small set named as the ground", "grid('floor', (8, 6)); box('crate', (1, 1, 1), (2.5, 0.5, -1.5))\n",
+     {"subject": "/obj/floor /obj/crate", "ground": "subject"},
+     {"stands": LAND, "ground_added": False, "size": [8.0, 1.0, 6.0]}),
+    # Round and long: its outline is the true one however it is turned.
+    ("a blimp", FIELD + "ball('blimp', 1.0, (0, 5, 0)).parmTuple('s').set((6, 0.8, 1.2))\n",
+     {"subject": "/obj/blimp"}, {"size": [11.998, 1.591, 2.4], "ground_added": False}),
+    # Held up only where it is looked for under it: at the middle and half
+    # way out, counted from the side the camera is on.
+    ("a block on four pads",
+     "box('block', (2, 1, 2), (0, 0.5, 0))\n"
+     "for i, (x, z) in enumerate(((0.5, 0.182), (0.182, -0.5), (-0.5, -0.182), (-0.182, 0.5))):\n"
+     "    box('pad%d' % i, (0.2, 0.1, 0.2), (x, -0.05, z))\n",
+     {"subject": "/obj/block"}, {"stands": "a surface in the scene", "ground_added": False}),
+    # A high wall on the side the key was asked from: the side stays as asked.
+    ("a wall on the side the sun was asked from",
+     OPEN + "box('wall', (0.3, 40, 60), (4, 20, 0))\n",
+     {"subject": "/obj/person", "sun_side": "right"},
+     {"side": "right", "altitude": 28.0, "sun": NONE, "shaded_by": ["/obj/wall"], "indoors": True}),
+    ("a chair in a small room, studio asked",
+     "box('chair', (1.4, 0.9, 0.8), (0, 0.45, 0)); box('room', (3.6, 2.6, 4), (0, 1.3, 0))\n",
+     {"subject": "/obj/chair", "lighting": "studio"}, {"lamps_cut": True, "nearer": True}),
+    ("a keyframed car, hold_path said as text", CAR, {"subject": "/obj/car", "hold_path": "false"},
+     {"moving": False, "animated": True}),
+    ("a keyframed car, hold_path said yes as text", CAR, {"subject": "/obj/car", "hold_path": "true"},
+     {"moving": True, "animated": False}),
     # Things that move. Nothing is looked at over time unless the caller
     # says the subject moves; then its whole path is held.
     ("a keyframed car, as it stands", CAR, {"subject": "/obj/car"},

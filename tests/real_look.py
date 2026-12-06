@@ -1260,6 +1260,21 @@ class LookRig(unittest.TestCase):
                     self.assertLess(data["light_on_subject"]["sky_seen_percent"], 60, seen)
                     self.assertEqual([one["path"] for one in data["over_camera"]],
                                      ["/world/posts"], seen)
+            # An instancer with no extent written is as big as its instances,
+            # whichever way the stage is turned (USD's own box of it is not).
+            before = self.rig(subject="/world/posts")
+            for got, wanted in zip(before["subject_size_m"], (0.2, 3.0, 0.2)):
+                self.assertAlmostEqual(got, wanted, delta=0.002)
+            houdini.value("turn = hou.node('/stage').createNode('xform', 'turn')\n"
+                          "turn.setInput(0, hou.node('/stage/asset'))\n"
+                          "turn.parm('primpattern').set('/world')\n"
+                          "turn.parmTuple('t').set((40, 0, -15)); turn.parm('ry').set(30)\n"
+                          "turn.setDisplayFlag(True)\n", "1")
+            after = self.rig(subject="/world/posts", view_from=55.0)
+            self.assertEqual(after["subject_size_m"], before["subject_size_m"])
+            self.assertEqual(after["shot"], before["shot"])
+            self.assertAlmostEqual(after["camera"]["distance_to_subject_m"],
+                                   before["camera"]["distance_to_subject_m"], delta=0.005)
 
     def test_only_its_own_nodes_are_replaced_and_a_failed_call_changes_nothing(self):
         state = "(_rig('/stage'), _rig('/obj'), hou.node('/stage').displayNode().name())"
@@ -2193,6 +2208,7 @@ class Corpus(unittest.TestCase):
             "indoors": "does not decide whether the subject is indoors" in data["note"],
             "size": data["subject_size_m"], "moving": "subject_path_size_m" in data,
             "animated": "changes with time" in data["note"],
+            "lamps_cut": "tight for the studio lamps" in data["note"],
             "land_asked": 'ground="subject"' in data["note"],
             "view": re.findall(r"the camera stands at ([-\d.]+) instead", data["note"]),
         }
@@ -2233,7 +2249,8 @@ class Corpus(unittest.TestCase):
 
         first, got = self.outcome(base), self.outcome(data)
         for key in ("shot", "lighting", "stands", "ground_added", "over", "nearer",
-                    "side", "altitude", "indoors", "sun", "moving", "animated", "land_asked"):
+                    "side", "altitude", "indoors", "sun", "moving", "animated", "land_asked",
+                    "lamps_cut"):
             self.assertEqual(got[key], first[key], key)
         for key in ("shaded_by", "in_the_way"):
             self.assertEqual(set(got[key] or ()), set(first[key] or ()), key)

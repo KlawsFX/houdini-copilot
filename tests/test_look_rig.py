@@ -732,6 +732,45 @@ class Shape(unittest.TestCase):
         self.assertAlmostEqual(blunt["radius"], 2.0, places=9)
         self.assertAlmostEqual(math.hypot(*blunt["centre"]), 0.0, places=9)
 
+    def test_girth_walks_the_outline_once_and_measures_what_looking_at_every_corner_does(self):
+        def slow(ring):
+            width, area, lying = float("inf"), float("inf"), 0.0
+            for i, a in enumerate(ring):
+                b = ring[(i + 1) % len(ring)]
+                length = math.hypot(b[0] - a[0], b[1] - a[1])
+                ux, uz = (b[0] - a[0]) / length, (b[1] - a[1]) / length
+                along = [x * ux + z * uz for x, z in ring]
+                across = [z * ux - x * uz for x, z in ring]
+                long_, wide = max(along) - min(along), max(across) - min(across)
+                if wide < width:
+                    width, lying = wide, long_
+                area = min(area, long_ * wide)
+            return area / width, width
+
+        import random
+        dice = random.Random(7)
+        for trial in range(300):
+            count = dice.choice((3, 4, 5, 8, 30, 200))
+            stretch, lean = dice.uniform(0.05, 1.0), dice.uniform(0.0, 180.0)
+            points = turned([(dice.gauss(0.0, 1.0), dice.gauss(0.0, 1.0) * stretch)
+                             for _ in range(count)], lean, (dice.uniform(-50, 50), dice.uniform(-50, 50)))
+            ring = look_rig.outline(points)
+            if len(ring) < 3:
+                continue
+            for way in (ring, ring[::-1], ring[2:] + ring[:2]):     # either way round, from any corner
+                got, wanted = look_rig.girth(way), slow(ring)
+                self.assertAlmostEqual(got[0], wanted[0], delta=1e-9, msg=(trial, count))
+                self.assertAlmostEqual(got[1], wanted[1], delta=1e-9, msg=(trial, count))
+        # A rectangle of many points along its sides, and a round thing of
+        # thousands: measured in the time of a walk round them.
+        import time
+        started = time.monotonic()
+        disc = look_rig.shape(ngon(20000, 5.0), 0.0, 1.0)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertAlmostEqual(disc["length"], 10.0, delta=1e-5)
+        self.assertAlmostEqual(disc["width"], 10.0, delta=1e-5)
+        self.assertAlmostEqual(disc["radius"], 5.0, delta=1e-9)
+
     def test_a_shape_turned_and_moved_measures_the_same(self):
         for name, points in self.SHAPES.items():
             first = look_rig.shape(points, 0.0, 1.0)
