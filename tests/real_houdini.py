@@ -312,8 +312,130 @@ class RealHoudini(unittest.TestCase):
             self.assertTrue(book["nodes"], book["slug"] + " lists no nodes")
             words = len(book["body"].split())
             # A workflow fits in 700 words; the playbooks that are a table of
-            # recipes per scene or shot (lighting-scenes, cinematography) get 1000.
-            self.assertTrue(120 <= words <= 1000, f"{book['slug']}: {words} words")
+            # recipes per scene or shot get 1000, and the two that also carry
+            # the look rig's arguments and limits 1100. The character budget
+            # (tests.test_look) is the one that counts tokens.
+            most = 1100 if book["slug"] in ("lighting-scenes", "cinematography") else 1000
+            self.assertTrue(120 <= words <= most, f"{book['slug']}: {words} words")
+
+    def test_the_material_report_reads_values_textures_and_what_stands_out(self):
+        folder = Path(tempfile.mkdtemp()).as_posix()
+        for name in ("wood_color.jpg", "wood_rough.exr", "wood_n.1001.exr", "grit.exr"):
+            Path(folder, name).write_bytes(b"")
+        value('''
+import voptoolutils
+stage = hou.node("/stage")
+ball = stage.createNode("sphere", "ball"); ball.parm("primpath").set("/world/ball")
+floor = stage.createNode("sopcreate", "floor"); floor.parm("pathprefix").set("/world/floor")
+inner = floor.node("sopnet/create")
+grid = inner.createNode("grid"); uv = inner.createNode("uvproject"); uv.setInput(0, grid)
+out = inner.createNode("output"); out.setInput(0, uv)
+crate = stage.createNode("cube", "crate"); crate.parm("primpath").set("/world/crate")
+merge = stage.createNode("merge")
+for i, node in enumerate((ball, floor, crate)):
+    merge.setInput(i, node)
+lib = stage.createNode("materiallibrary", "mats"); lib.setInput(0, merge)
+
+def builder(name):
+    sub = lib.createNode("subnet", name)
+    voptoolutils._setupMtlXBuilderSubnet(
+        subnet_node=sub, name=name, mask=voptoolutils.KARMAMTLX_TAB_MASK,
+        folder_label="Karma Material Builder", render_context="kma")
+    kinds = {c.type().name(): c for c in sub.children()}
+    return sub, kinds["mtlxstandard_surface"], kinds["mtlxdisplacement"]
+
+def image(sub, name, file, signature="color3", space=""):
+    node = sub.createNode("mtlximage", name)
+    node.parm("signature").set(signature); node.parm("file").set(FOLDER + "/" + file)
+    if space:
+        node.parm("filecolorspace").set(space)
+    return node
+
+sub, surface, displace = builder("wood")
+surface.setNamedInput("base_color", image(sub, "col", "wood_color.jpg", space="Raw"), 0)
+surface.setNamedInput("specular_roughness",
+                      image(sub, "rough", "wood_rough.exr", space="srgb_texture"), 0)
+bump = sub.createNode("mtlxnormalmap", "bump")
+bump.setNamedInput("in", image(sub, "nrm", "wood_n.<UDIM>.exr", "vector3"), 0)
+surface.setNamedInput("normal", bump, 0)
+displace.setNamedInput("displacement", image(sub, "hgt", "gone_h.exr", "float"), 0)
+grit = sub.createNode("kma_hextiled_triplanar", "grit"); grit.parm("file").set(FOLDER + "/grit.exr")
+surface.setNamedInput("coat_color", grit, 0)
+builder("plain")
+sub, surface, displace = builder("pebbles")
+displace.setNamedInput("displacement", sub.createNode("mtlxfractal3d", "bumps"), 0)
+surface.parmTuple("base_color").set((0.3, 0.3, 0.3)); surface.parm("specular_roughness").set(0.7)
+steel = lib.createNode("mtlxstandard_surface", "steel")
+steel.parmTuple("base_color").set((0.2, 0.2, 0.2)); steel.parm("metalness").set(0.5)
+glass = lib.createNode("mtlxstandard_surface", "glass")
+glass.parmTuple("base_color").set((1, 1, 1)); glass.parm("transmission").set(1)
+rows = (("wood", "/world/floor"), ("plain", ""), ("pebbles", "/world/ball"), ("steel", ""),
+        ("glass", ""))
+lib.parm("materials").set(len(rows))
+for i, (name, geo) in enumerate(rows, 1):
+    lib.parm("matnode%d" % i).set(name); lib.parm("matpath%d" % i).set(name)
+    if geo:
+        lib.parm("assign%d" % i).set(1); lib.parm("geopath%d" % i).set(geo)
+bumped = stage.createNode("karmarendersettings", "as_bump"); bumped.setInput(0, lib)
+bumped.parm("truedisplace").set(0)
+true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
+'''.replace("FOLDER", repr(folder)), "1")
+
+        def report(node):
+            reply = data(houdini.execute("lops.get_usd_materials", {"node_path": node}))
+            return reply, {m["name"]: m for m in reply["materials"]}
+
+        reply, mats = report("/stage/as_bump")
+        self.assertEqual((reply["count"], reply["displacement_style"]), (5, "bump"))
+        self.assertEqual(reply["without_material"], {"count": 1, "examples": ["/world/crate"]})
+        wood = mats["wood"]
+        # The shader Karma renders with, not the preview every renderer falls back to.
+        self.assertEqual(wood["surface_shader"], "/materials/wood/mtlxstandard_surface")
+        self.assertEqual(wood["displacement_shader"], "/materials/wood/mtlxdisplacement")
+        self.assertEqual((wood["values"]["base_color"], wood["values"]["roughness"],
+                          wood["values"]["metalness"]), ("driven", "driven", 0.0))
+        self.assertEqual((wood["bound_to"], wood["geometry"]), (["/world/floor"], 1))
+        seen = {t["input"]: (t["file"].rsplit("/", 1)[-1], t["colorspace"], t["found"])
+                for t in wood["textures"]}
+        self.assertEqual(seen, {
+            "base_color": ("wood_color.jpg", "Raw", True),
+            "specular_roughness": ("wood_rough.exr", "srgb_texture", True),
+            "normal": ("wood_n.<UDIM>.exr", None, True),
+            "coat_color": ("grit.exr", None, True),
+            "displacement": ("gone_h.exr", None, False)})
+        said = " | ".join(wood["notes"])
+        for words in ("wood_color.jpg is an 8-bit colour file read as Raw",
+                      "wood_rough.exr is read as sRGB colour and feeds specular_roughness",
+                      "texture not found on disk", "gone_h.exr", "renders as bump"):
+            self.assertIn(words, said)
+        self.assertEqual(len(wood["notes"]), 4, wood["notes"])      # the floor has UVs
+        # A builder nobody touched: no displacement, though the builder wires the node.
+        plain = mats["plain"]
+        self.assertNotIn("displacement_shader", plain)
+        self.assertEqual(plain["values"], {"base_color": [0.8, 0.8, 0.8], "metalness": 0.0,
+                                           "roughness": 0.2, "ior": 1.5, "transmission": 0.0})
+        self.assertEqual(len(plain["notes"]), 1)
+        self.assertIn("never set", plain["notes"][0])
+        # Scale 1 on a ball 2 across; a noise needs no UVs, so none are missed.
+        pebbles = " | ".join(mats["pebbles"]["notes"])
+        self.assertIn("displacement scale 1 on geometry 2 across", pebbles)
+        self.assertNotIn("st primvar", pebbles)
+        self.assertEqual(mats["steel"]["surface_shader"], "/materials/steel/steel")
+        self.assertIn("metalness 0.5", " | ".join(mats["steel"]["notes"]))
+        self.assertEqual(mats["glass"]["notes"], [])
+
+        reply, mats = report("/stage/as_true")
+        self.assertEqual(reply["displacement_style"], "true")
+        self.assertNotIn("bump", " | ".join(mats["wood"]["notes"]))
+        reply, mats = report("/stage/mats")
+        self.assertIsNone(reply["displacement_style"])
+        # A file texture on geometry without UVs.
+        value('hou.node("/stage/mats").parm("geopath3").set("/world/floor")\n'
+              'hou.node("/stage/mats").parm("geopath1").set("/world/ball /world/crate")', "1")
+        reply, mats = report("/stage/mats")
+        self.assertIn("2 bound prim(s) have no st primvar (UVs), such as /world/ball",
+                      " | ".join(mats["wood"]["notes"]))
+        self.assertEqual(reply["without_material"]["count"], 0)
 
     def test_a_pyro_preset_builds_a_setup_that_burns(self):
         built = data(houdini.execute("workflow.setup_pyro_sim", {

@@ -26,11 +26,14 @@ PAIR_CAP = 2_000           # piece pairs whose boxes overlap, tested for overlap
 SAMPLES = 16               # face centres per piece in the point-inside test
 WORK_CAP = 20_000_000      # sample-triangle evaluations in the point-inside test
 ROW_CAP = 20_000           # intersection points tested for face-to-face contact
+UV_STRETCH = 2.0           # a texture drawn this many times longer one way than the other
+UV_GRID = 128              # cells along the longer side of the UVs, to find overlaps
 
 # The checks that need edges, skipped above CAP.
 FULL_CHECKS = ("open_edges", "nonmanifold_edges", "pieces", "degenerate_prims",
                "duplicate_points", "inconsistent_winding", "inside_out",
                "hard_edges", "uv_flipped", "uv_zero", "uv_outside",
+               "uv_density_spread", "uv_stretched", "uv_overlap",
                "self_intersections", "overlapping_pieces", "thin")
 
 # What blocks a clean fracture (measured with rbdmaterialfracture in
@@ -291,7 +294,8 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
 
     # UVs.
     if uvp is None:
-        rep.update(uv_flipped=None, uv_zero=None, uv_outside=None)
+        rep.update(uv_flipped=None, uv_zero=None, uv_outside=None,
+                   uv_density_spread=None, uv_stretched=None, uv_overlap=None)
     else:
         ua, va = uvp[:, 0], uvp[:, 1]
         s = ua * va[nxt] - ua[nxt] * va
@@ -312,10 +316,115 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
         total = np.abs(uvarea).sum()
         rep["uv_outside"] = (round(float(np.abs(uvarea[out]).sum() / total), 3)
                              if total > 0 else 0.0)
+        rep.update(_uv_spread(np, uvp, P[pt], starts, counts, area, uvarea,
+                              ~degen & ~zero))
 
     rep["examples"] = examples
     rep["skipped"] = skipped
     return rep
+
+
+def _uv_spread(np, uvp, Pv, starts, counts, area, uvarea, good) -> dict:
+    """How evenly the UVs spread a texture over the surface. Measured, for
+    the caller to judge: what is right depends on what the map is for.
+
+    uv_density_spread: how many times more texture a square metre gets
+    where it gets most than where it gets least (the 95th over the 5th
+    percentile by surface area; 1 is even).
+    uv_stretched: the share of the surface where a texture is drawn more
+    than UV_STRETCH times longer one way than the other.
+    uv_overlap: what share of the UV area lies on top of other UVs, as a
+    grid of points sees it. A tiling texture overlaps on purpose; a bake
+    or a painted map must not."""
+    none = {"uv_density_spread": None, "uv_stretched": None, "uv_overlap": None}
+    if not good.any():
+        return none
+    weight = np.where(good, area, 0.0)
+    total = float(weight.sum())
+    if total <= 0.0:
+        return none
+    found = {}
+
+    density = np.sqrt(np.abs(uvarea[good]) / area[good])
+    order = np.argsort(density)
+    share = np.cumsum(area[good][order]) / total
+    low = density[order][np.searchsorted(share, 0.05)]
+    high = density[order][min(np.searchsorted(share, 0.95), len(order) - 1)]
+    found["uv_density_spread"] = round(float(high / low), 2) if low > 0 else None
+
+    # At the first corner of every polygon: how the surface there is drawn
+    # in UV, as the two lengths a small UV circle has on the surface.
+    here, after, before = starts, starts + 1, starts + counts - 1
+    e1, e2 = Pv[after] - Pv[here], Pv[before] - Pv[here]
+    d1, d2 = uvp[after] - uvp[here], uvp[before] - uvp[here]
+    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    usable = good & (np.abs(det) > 1e-18)
+    safe = np.where(usable, det, 1.0)
+    a, b, c, d = d2[:, 1] / safe, -d2[:, 0] / safe, -d1[:, 1] / safe, d1[:, 0] / safe
+    s11, s12, s22 = (e1 * e1).sum(axis=1), (e1 * e2).sum(axis=1), (e2 * e2).sum(axis=1)
+    x11, x12, x21, x22 = s11 * a + s12 * c, s11 * b + s12 * d, s12 * a + s22 * c, s12 * b + s22 * d
+    g11, g12, g22 = a * x11 + c * x21, a * x12 + c * x22, b * x12 + d * x22
+    middle, off = (g11 + g22) / 2.0, np.sqrt(((g11 - g22) / 2.0) ** 2 + g12 ** 2)
+    small = np.maximum(middle - off, 0.0)
+    long_ = usable & (middle + off > UV_STRETCH ** 2 * small)
+    found["uv_stretched"] = round(float(area[long_].sum() / total), 3)
+
+    found["uv_overlap"] = _uv_overlap(np, uvp, starts, counts, good)
+    return found
+
+
+def _uv_overlap(np, uvp, starts, counts, good):
+    """The share of the UV area that lies on top of other UVs: of the
+    points of a UV_GRID grid over the UVs that some polygon covers, how
+    much of the covering is a second, third... polygon. None when it was
+    not measured."""
+    tris = []
+    for k in range(1, int(counts.max()) - 1):       # each polygon as a fan of triangles
+        base = starts[good & (counts > k + 1)]
+        if len(base):
+            tris.append(np.stack([uvp[base], uvp[base + k], uvp[base + k + 1]], axis=1))
+    if not tris:
+        return None
+    tris = np.concatenate(tris)
+    low = tris.min(axis=(0, 1))
+    size = float((tris.max(axis=(0, 1)) - low).max())
+    if size <= 0.0:
+        return None
+    # In grid steps, with the grid's points at whole numbers. The points sit
+    # a hair off the middle of their cells, so none lies on the shared edge
+    # of two neatly laid out polygons.
+    tris = (tris - low) / (size / UV_GRID) - np.array([0.50031, 0.50027])
+    first = np.ceil(tris.min(axis=1)).astype(np.int64)
+    span = np.floor(tris.max(axis=1)).astype(np.int64) - first + 1
+
+    def covers(t, x, y):
+        def side(a, b):
+            return (x - b[..., 0]) * (a[..., 1] - b[..., 1]) - (a[..., 0] - b[..., 0]) * (y - b[..., 1])
+        d1, d2, d3 = side(t[:, 0], t[:, 1]), side(t[:, 1], t[:, 2]), side(t[:, 2], t[:, 0])
+        return ~(((d1 < 0) | (d2 < 0) | (d3 < 0)) & ((d1 > 0) | (d2 > 0) | (d3 > 0)))
+
+    grid = np.zeros((UV_GRID + 1, UV_GRID + 1), dtype=np.int64)
+    some = span.min(axis=1) >= 1
+    small = some & (span.max(axis=1) <= 8)
+    for di in range(8):
+        for dj in range(8):
+            pick = np.flatnonzero(small & (span[:, 0] > di) & (span[:, 1] > dj))
+            if not len(pick):
+                continue
+            x, y = first[pick, 0] + di, first[pick, 1] + dj
+            inside = covers(tris[pick], x, y)
+            np.add.at(grid, (np.clip(x[inside], 0, UV_GRID), np.clip(y[inside], 0, UV_GRID)), 1)
+    large = np.flatnonzero(some & ~small)
+    if len(large) > 4000:
+        return None
+    for index in large:
+        x, y = np.meshgrid(np.arange(first[index, 0], first[index, 0] + span[index, 0]),
+                           np.arange(first[index, 1], first[index, 1] + span[index, 1]),
+                           indexing="ij")
+        inside = covers(tris[index][None], x, y)
+        np.add.at(grid, (np.clip(x[inside], 0, UV_GRID), np.clip(y[inside], 0, UV_GRID)), 1)
+    covered = int(grid.sum())
+    return round(float(np.maximum(grid - 1, 0).sum() / covered), 3) if covered else None
 
 
 def _on_points(np, P, Q, size):
@@ -615,6 +724,18 @@ def issues(rep: dict) -> list[str]:
     if (rep.get("uv_outside") or 0) >= 0.01:
         out.append(f"{_pct(rep['uv_outside'])} of the UV area lies outside "
                    "0..1 (uvlayout)")
+    if (rep.get("uv_density_spread") or 0) >= 3.0:
+        out.append(f"texture detail varies {rep['uv_density_spread']:g} times across the "
+                   "surface: sharp in places, blurred in others (uvlayout with Scale "
+                   "Islands to Match Their Surface Areas)")
+    if (rep.get("uv_stretched") or 0) >= 0.1:
+        out.append(f"{_pct(rep['uv_stretched'])} of the surface has UVs stretched more "
+                   f"than {UV_STRETCH:g} to 1: textures smear one way (more seams with "
+                   "uvautoseam, uvflatten again, then uvrelax)")
+    if (rep.get("uv_overlap") or 0) >= 0.05:
+        out.append(f"about {_pct(rep['uv_overlap'])} of the UV area lies on top of other "
+                   "UVs: fine for a tiling texture, wrong for a bake or a painted map "
+                   "(uvlayout)")
     if count("unused_points"):
         out.append(f"{_n(count('unused_points'), 'unused point')} in no primitive "
                    "(clean with Remove Unused Points)")

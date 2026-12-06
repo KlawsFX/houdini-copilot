@@ -228,7 +228,7 @@ async def set_usd_attribute(
 
 @mcp.tool()
 async def get_usd_materials(ctx: Context, node_path: str) -> dict:
-    """List all USD materials on a stage.
+    """List USD materials: values, textures, notes.
 
     Args:
         node_path: LOP node path.

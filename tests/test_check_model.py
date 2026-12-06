@@ -138,6 +138,49 @@ class Measurements(unittest.TestCase):
         self.assertAlmostEqual(r["uv_outside"], 0.8)
         r = check(points, faces, uv=[(0, 0)] * 8)
         self.assertEqual(r["uv_zero"], 2)
+        self.assertEqual((r["uv_density_spread"], r["uv_stretched"], r["uv_overlap"]),
+                         (None, None, None))
+
+    def test_how_evenly_uvs_spread_a_texture(self):
+        # A strip of ten unit squares, each drawn as it is: even, unstretched, apart.
+        points = [(x, 0, z) for x in range(11) for z in (0, 1)]
+        faces = [[2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2] for i in range(10)]
+        true = [[(i * 0.1, 0.0), (i * 0.1, 0.1), (i * 0.1 + 0.1, 0.1), (i * 0.1 + 0.1, 0.0)]
+                for i in range(10)]
+
+        def measured(squares):
+            r = check(points, faces, uv=[corner for square in squares for corner in square])
+            return r["uv_density_spread"], r["uv_stretched"], r["uv_overlap"], r["issues"]
+
+        self.assertEqual(measured(true)[:3], (1.0, 0.0, 0.0))
+        self.assertFalse([said for said in measured(true)[3] if "UV" in said or "texture" in said])
+        # Half of them get a quarter of the texture each way.
+        some = [[(u / 4.0, v / 4.0 + 0.5) for u, v in square] if i < 5 else square
+                for i, square in enumerate(true)]
+        spread, stretched, overlap, issues = measured(some)
+        self.assertEqual((spread, stretched), (4.0, 0.0))
+        self.assertIn("texture detail varies 4 times", " ".join(issues))
+        # Three of them drawn four times longer one way.
+        some = [[(u, v * 4.0) for u, v in square] if i < 3 else square
+                for i, square in enumerate(true)]
+        spread, stretched, overlap, issues = measured(some)
+        self.assertEqual(stretched, 0.3)
+        self.assertIn("30% of the surface has UVs stretched", " ".join(issues))
+        # Turning or mirroring the drawing stretches nothing.
+        some = [[(0.5 - v, u) for u, v in square] for square in true]
+        self.assertEqual(measured(some)[1], 0.0)
+        # All of them drawn on the same square of the map.
+        spread, stretched, overlap, issues = measured([true[0]] * 10)
+        self.assertEqual((spread, stretched), (1.0, 0.0))
+        self.assertAlmostEqual(overlap, 0.9, delta=0.01)
+        # Two of them on one square, the rest apart.
+        self.assertAlmostEqual(measured([true[1]] + true[1:])[2], 0.1, delta=0.01)
+        self.assertIn("lies on top of other UVs", " ".join(issues))
+        # Two halves of a cut square, drawn side by side in one box: apart.
+        r = check([(0, 0, 0), (0, 0, 1), (1, 0, 1), (1, 0, 0)], [[0, 1, 2], [0, 2, 3]],
+                  uv=[(0, 0), (0, 1), (1, 1), (0, 0), (1, 1), (1, 0)])
+        self.assertEqual((r["uv_overlap"], r["uv_stretched"], r["uv_density_spread"]),
+                         (0.0, 0.0, 1.0))
 
     def test_above_the_cap_only_counts_are_made(self):
         r = check(BOX_P, BOX_F, cap=5)

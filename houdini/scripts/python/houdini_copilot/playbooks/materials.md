@@ -10,6 +10,7 @@ nodes: Lop/materiallibrary, Lop/assignmaterial, Lop/texturemateriallibrary, Lop/
 4. Assign with a separate `assignmaterial`: Primitives (`primpattern#`) holds prim paths, Material Path (`matspecpath#`) holds a path such as `/materials/wood`.
 5. UVs come from SOPs: cut with `uvautoseam`, unfold with `uvflatten`, pack with `uvlayout`. For several tiles set Pack Into (`targettype`) to UDIM and name files with `<UDIM>`, for example `wood.<UDIM>.exr`. Karma reads the `st` primvar by default; add `mtlxtexcoord` only for another UV set.
 6. Textures made in Copernicus can drive a material: see the copernicus playbook and `texturemateriallibrary`.
+7. Measured values, wear, dirt and displacement that hold up close: `materials-realism`.
 
 ## Settings that matter
 - Base Color (`base_color`) defaults to grey 0.8. Metalness (`metalness`) should be 0 or 1 except on blends.
@@ -20,8 +21,7 @@ nodes: Lop/materiallibrary, Lop/assignmaterial, Lop/texturemateriallibrary, Lop/
 - Prefer tiled, mip-mapped `.exr`, `.tx` or `.rat` textures. Karma converts others to `.rat`.
 
 ## Check the result
-- Read the stage: the material prim exists under the expected path and the target prim has a binding.
-- Cook the library and check for missing textures and unconnected inputs.
+- `get_usd_materials(node_path)`: each material's values, textures, bindings and `notes` (defaults never set, missing files, sRGB on data maps, geometry without `st`), and `without_material`, the geometry rendering with none.
 - Do a low-resolution Karma viewport check on one object first.
 
 ## Avoid

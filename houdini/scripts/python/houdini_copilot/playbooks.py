@@ -136,6 +136,12 @@ _TRIGGERS = {
     # "material" alone, once "material attribute" and the like are out (_SETTING_NAMES).
     "materials": ("material", "materialx", "standard surface", "standard-surface",
                   "shader", "lookdev", "look dev"),
+    # How a surface came to look used, not the bare "rust" or "dirt" (a dirt
+    # road is terrain).
+    "materials-realism": ("worn", "weathered", "rusty", "rusted", "grime", "grimy", "grungy",
+                          "scratched", "chipped paint", "peeling paint", "pbr",
+                          "displacement map", "realistic material", "photoreal material",
+                          "wear and tear"),
     "rendering-karma": ("karma", "render settings", "turntable"),
     "render-passes": ("aov", "render pass", "cryptomatte", "light group", "holdout"),
     "render-optimization": ("render time", "denoise", "denoising", "renders slow",

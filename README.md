@@ -120,6 +120,16 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   with it, and six learning paths teach the same craft. The `model_*`
   golden tasks score the result (closed, bevelled, real size, wall
   thickness, clean topology).
+- **Materials that hold up close.** The `materials-realism` playbook holds
+  measured base colours and IORs with their sources, wear and dirt from
+  Karma's curvature and occlusion nodes and Copernicus grunge masks,
+  displacement, and the UV chain with `uvrelax`. `get_usd_materials` reports
+  each material's values, textures and `notes`
+  (`houdini_copilot_bridge/material_check.py`: defaults never set, values
+  outside the measured ranges, sRGB on data maps, missing files, displacement
+  as bump, geometry without UVs), and `check_model` measures how evenly UVs
+  spread a texture (`uv_density_spread`, `uv_stretched`, `uv_overlap`). Both
+  report; neither decides.
 - **Fracture-ready models.** A model made to be destroyed is built as closed
   solids that meet flush or are joined, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,
