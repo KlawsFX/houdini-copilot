@@ -371,6 +371,23 @@ class _Caster:
             found[self._of[False][prim]] = normal[1] > 0.0
         return [(up, self.names[number]) for number, up in found.items()]
 
+    def side_met(self, origin, target) -> bool | None:
+        """The first surface of the subject on the way from origin to target:
+        True when the ray meets its back side (it runs along the surface's
+        normal), False when its front, None when it meets none."""
+        geo = self.geos[True]
+        if geo is None:
+            return None
+        start = hou.Vector3(origin) * (1.0 / self.unit)
+        step = (hou.Vector3(target) * (1.0 / self.unit) - start).normalized()
+        where, normal, uvw = hou.Vector3(), hou.Vector3(), hou.Vector3()
+        try:
+            prim = geo.intersect(start, step, where, normal, uvw,
+                                 min_hit=max(1e-3, 1e-6 * start.length()))
+        except hou.Error:
+            return None
+        return None if prim < 0 else normal.dot(step) > 0.0
+
     def has_subject(self) -> bool:
         return self.geos[True] is not None
 
@@ -1704,6 +1721,11 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                  in caster.cast((middle[0], high + 1e-3, middle[1]), (0.0, -1.0, 0.0), False)]
         below = min([one for one in under if one[0] > slack], default=None)
     in_view = [] if land else [caster.blocker(camera["position"], point) for point in seen]
+    # Which side of the subject's surfaces the camera looks at. A back side
+    # renders dark in the capture; a sheet seen from under it, or a room
+    # modelled from the outside seen from inside, shows only back sides.
+    sides = [caster.side_met(camera["position"], point) for point in seen]
+    behind = (sum(one is True for one in sides), sum(one is not None for one in sides))
     over = []
     for distance, _, path in caster.cast(camera["position"], (0.0, 1.0, 0.0), False):
         if path not in [one for one, _ in over]:
@@ -1819,6 +1841,7 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
         "below": below,
         "studio": studio, "sun_altitude": altitude,
         "light": light, "over_camera": over[:3],
+        "from_behind": behind,
         "in_view": (sum(path is not None for path in in_view), len(in_view), _most(in_view)),
         "scene": read["scene"], "settings": read["settings"], "side": side,
         # By the lighting asked for alone, never by what the rays found.
@@ -2023,6 +2046,10 @@ def _setup_look_rig(
     if blocked:
         result["view_of_subject"] = {"hidden": f"{blocked} of {points} points",
                                      "in_the_way": blockers}
+    back, met = plan["from_behind"]
+    if back:
+        result.setdefault("view_of_subject", {})["from_behind"] = (
+            f"{back} of {met} sight lines meet a surface on its back side")
     if plan["over_camera"]:
         result["over_camera"] = [{"path": path, "m_above": round(distance, 2)}
                                  for path, distance in plan["over_camera"]]
@@ -2100,6 +2127,16 @@ def _setup_look_rig(
                      "last node, so they get its camera and lights (check them for lights "
                      "of their own, which add to the rig's): "
                      + ", ".join(plan["readers"][:6]) + ".")
+    if back * 2 > met:
+        notes.append(
+            f"The camera sees the subject from behind: {back} of {met} sight lines meet a "
+            "surface on its back side (the surface faces away from the camera, as a sheet does "
+            "seen from under it). The capture shows a back side dark. The camera is "
+            f"{round(float(camera['position'][1] - read['shape_now']['low']), 2)} m "
+            "above the subject's lowest point, and the subject is "
+            f"{round(read['shape_now']['high'] - read['shape_now']['low'], 2)} m "
+            "high. Turn the surface's normals, change view_from, or, if it is land to stand on, "
+            "call again with ground=\"subject\".")
     if plan["standing"] == "air" and plan["ground_y"] is None:
         notes.append("The subject hangs above what is under it: no ground was added, and the "
                      "camera is level with it rather than at eye height. If what is under it "

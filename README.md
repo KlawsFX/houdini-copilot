@@ -142,6 +142,17 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   The playbooks add erosion at more than one scale, real-scale FX and
   upres, and weight, contact and secondary motion
   (`houdini_copilot_bridge/scatter_stats.py`, `motion_stats.py`).
+- **A reference photo, measured.** `check_reference` (`lighting`) reads an
+  image file and, given a capture or render, a second one. It states
+  luminance percentiles, the key in stops from 18% grey, contrast, clipped
+  black and white, dominant colours, saturation, warmth, and where the light
+  sits in thirds; then the differences in stops ("the capture is 1.4 stops
+  darker"). 8-bit files are taken as sRGB and EXR as linear, and an
+  argument overrides that. It reads files only and decides nothing. Depth
+  and subject masks are left out: the neural COPs for them
+  (`neural_layertodepth_moge2`, `neural_layertomask_sam2`) have no weights in
+  the 22.0.368 install, so they were not used
+  (`houdini_copilot_bridge/image_stats.py`).
 - **Fracture-ready models.** A model made to be destroyed is built as closed
   solids that meet flush or are joined, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,
@@ -208,6 +219,18 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
 - **AI Workspace desktop.** `extras/AI_Workspace.desk` docks Copilot on the
   left of the viewer. Copy it to `Documents/houdini22.0/desktop/` and pick
   **AI_Workspace** from the desktop menu.
+
+## Gallery
+
+Before and after, made by the plugin's own tools called from a script. No model was run.
+
+| Before | After |
+|---|---|
+| ![Cup, before](docs/gallery/cup_before.jpg) | ![Cup, after](docs/gallery/cup_after.jpg) |
+| ![Pig head, before](docs/gallery/pighead_before.jpg) | ![Pig head, after](docs/gallery/pighead_after.jpg) |
+| ![Shader ball, before](docs/gallery/shaderball_before.jpg) | ![Shader ball, after](docs/gallery/shaderball_after.jpg) |
+
+These are OpenGL renders from the plugin's windowless capture, not Karma. They show framing, light and colour, not a final render. On the pig head and shader ball the before shows Houdini's own materials, and the after replaces them. How each was made: [docs/gallery/README.md](docs/gallery/README.md).
 
 ## Your library
 

@@ -12,6 +12,7 @@ ALL_TOOLS = (
     "check_motion",
     "check_parts_assembly",
     "check_parts_spec",
+    "check_reference",
     "check_scatter",
     "check_sim",
     "clear_cache",

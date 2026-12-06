@@ -1303,6 +1303,33 @@ class LookRig(unittest.TestCase):
         self.assertEqual(houdini.value(OBJ, "_rig('/obj')"),
                          ["look_cam", "look_dev_ball", "look_sky", "look_sun"])
 
+    def test_a_sheet_seen_from_under_it_is_said_to_be_seen_from_behind(self):
+        # Land named as the subject with ground="no": the camera stands at the
+        # subject's lowest point, which on relief is under its surface, and
+        # sees every polygon from its back. The reply says so. From on top
+        # of it (ground="subject"), and a box seen from outside, it does not.
+        houdini.value(
+            CLEAR + "land = hou.node('/obj').createNode('geo', 'land')\n"
+            "grid = land.createNode('grid'); grid.parmTuple('size').set((1000, 1000))\n"
+            "grid.parm('rows').set(60); grid.parm('cols').set(60)\n"
+            "lift = land.createNode('attribwrangle'); lift.setInput(0, grid)\n"
+            "lift.parm('snippet').set('@P.y = 100 + 100 * sin(@P.x * 0.004) * cos(@P.z * 0.003);')\n"
+            "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n")
+        data = self.rig(subject="/obj/land", ground="no", lighting="afternoon")
+        met = data["view_of_subject"]["from_behind"]
+        back, rest = met.split(" of ")
+        self.assertEqual(back, rest.split(" ")[0])                  # every line meets a back side
+        self.assertIn("sees the subject from behind", data["note"])
+        data = self.rig(subject="/obj/land", ground="subject")
+        self.assertNotIn("from_behind", data.get("view_of_subject", {}))
+        self.assertNotIn("from behind", data["note"])
+        houdini.value(
+            CLEAR + "box = hou.node('/obj').createNode('geo', 'box')\n"
+            "box.createNode('box').parmTuple('size').set((2, 2, 2)); box.parm('ty').set(1)\n")
+        data = self.rig(subject="/obj/box")
+        self.assertNotIn("from_behind", data.get("view_of_subject", {}))
+        self.assertNotIn("from behind", data["note"])
+
     def test_the_camera_stands_on_the_hillside_not_under_it(self):
         # A tower on a slope that rises towards the camera's side: the camera
         # is 1.4 m above the ground where it stands, however steep.

@@ -1,6 +1,6 @@
 """MCP tools that measure how real a result is: a scatter, a simulation,
-a move. Read-only reports; the playbooks set-dressing, layering-fx and
-animation say when to call them.
+a move, a reference picture. Read-only reports; the playbooks set-dressing,
+layering-fx, animation and lighting say when to call them.
 """
 
 from __future__ import annotations
@@ -94,3 +94,29 @@ async def check_motion(
     return await bridge.execute("realism.check_motion", {
         "node_path": node_path, "start": start, "end": end, "ground": ground,
         "joints": joints, "contact_height": contact_height})
+
+
+@mcp.tool()
+async def check_reference(
+    ctx: Context,
+    reference_path: str,
+    other_path: str = "",
+    colorspace: str = "",
+    other_colorspace: str = "",
+) -> dict:
+    """Measure a reference photo: luminance percentiles, key in stops from
+    18% grey, contrast, clipped shares, dominant colours, saturation, warmth,
+    where the light sits in thirds. With other_path (a capture or render),
+    the same numbers and the differences in stops. Reads files only; a
+    report to judge. Playbook: lighting.
+
+    Args:
+        reference_path: Image file on this machine (jpg, png, exr, hdr, tif).
+        other_path: A second image to compare with it.
+        colorspace: "srgb" or "linear"; empty takes 8-bit as sRGB, EXR as linear.
+        other_colorspace: The same for other_path.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute("reference.check_reference", {
+        "reference_path": reference_path, "other_path": other_path,
+        "colorspace": colorspace, "other_colorspace": other_colorspace})

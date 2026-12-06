@@ -1171,5 +1171,69 @@ solver.parm("useground").set(1)
             "f = hou.frame()", "f", timeout=300), 3)
 
 
+    def test_the_check_reference_measures_a_photo_and_a_darker_cooler_capture(self):
+        import struct
+        import zlib
+        folder = Path(tempfile.mkdtemp())
+        signature = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+        def png(name, top, bottom, width=64, height=40):
+            rows = b"".join(bytes([0]) + bytes((top if y < height // 2 else bottom)) * width
+                            for y in range(height))
+
+            def chunk(kind, body):
+                return (struct.pack(">I", len(body)) + kind + body
+                        + struct.pack(">I", zlib.crc32(kind + body)))
+            raw = (signature
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+            (folder / name).write_bytes(raw)
+            return (folder / name).as_posix()
+        photo = png("photo.png", (230, 200, 160), (120, 100, 80))
+        capture = png("capture.png", (110, 125, 150), (45, 52, 64))
+
+        def report(**arguments):
+            return data(houdini.execute("reference.check_reference", arguments))
+        rep = report(reference_path=photo, other_path=capture)
+        said = " | ".join(rep["notes"])
+        self.assertEqual(rep["reference"]["colour_space"], "srgb (display-referred)")
+        self.assertEqual(rep["reference"]["size"], "64 x 40")
+        self.assertEqual(rep["reference"]["layout"]["brightest"][:3], "top")
+        self.assertLess(rep["difference"]["median_stops"], -1.0)
+        self.assertLess(rep["difference"]["warmth_stops"], -0.3)
+        self.assertIn("stops darker than the reference", said)
+        self.assertIn("cooler", said)
+        self.assertLess(len(json.dumps(rep, separators=(",", ":"))), 2500)
+
+        # An EXR is linear: 0.18 grey in it matches a mid grey that is 0.18
+        # once decoded from sRGB (118 of 255).
+        exr = (folder / "grey.exr").as_posix()
+        value("import numpy\n"
+              "hou.saveImageDataToFile((numpy.array([0.18, 0.18, 0.18, 1.0], numpy.float32).tolist() * 256),"
+              f" 16, 16, {exr!r})", "1")
+        grey = png("grey.png", (118, 118, 118), (118, 118, 118))
+        same = report(reference_path=exr, other_path=grey)
+        self.assertEqual(same["reference"]["colour_space"], "linear (scene-referred)")
+        self.assertAlmostEqual(same["difference"]["median_stops"], 0.0, delta=0.1)
+        self.assertAlmostEqual(same["reference"]["key_stops"], 0.0, delta=0.05)
+        forced = report(reference_path=exr, colorspace="srgb")
+        self.assertEqual(forced["reference"]["colour_space"], "srgb (given by you)")
+        self.assertLess(forced["reference"]["key_stops"], -2.0)
+
+        for bad in ("http://example.com/a.png", "//server/share/a.png", str(folder / "no.png"),
+                    (folder / "photo.png").with_suffix(".txt").as_posix()):
+            refused = houdini.execute("reference.check_reference", {"reference_path": bad})
+            self.assertNotEqual(refused.get("status"), "success", bad)
+        # Nothing in the scene moved or appeared, and the playbar stayed.
+        self.assertEqual(houdini.value(
+            "from houdini_copilot_bridge.handlers import reference_handlers\n"
+            "hou.setFrame(5)\n"
+            "before = len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False))\n"
+            "dirty = hou.hipFile.hasUnsavedChanges()\n"
+            f"reference_handlers._check_reference(reference_path={photo!r}, other_path={capture!r})\n"
+            "after = len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False))\n"
+            "result = [after - before, hou.frame(), hou.hipFile.hasUnsavedChanges() == dirty]",
+            "result"), [0, 5, True])
+
 if __name__ == "__main__":
     unittest.main()

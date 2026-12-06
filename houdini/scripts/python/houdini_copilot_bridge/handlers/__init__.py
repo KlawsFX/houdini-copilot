@@ -41,6 +41,7 @@ _HANDLER_MODULES = [
     "parts_handlers",
     "look_handlers",
     "realism_handlers",
+    "reference_handlers",
 ]
 
 _loaded = []

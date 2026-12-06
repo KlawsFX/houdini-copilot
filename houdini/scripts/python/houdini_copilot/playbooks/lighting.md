@@ -13,6 +13,17 @@ nodes: Lop/light, Lop/distantlight, Lop/domelight, Lop/karmaskydomelight, Lop/po
 7. Separate light contributions: tag lights with `lpetag` (see the render-passes playbook).
 8. Matching a reference image: read the key direction from shadows, softness from shadow edges, color temperatures from the warmth of lit and shadow areas, and the key to fill ratio from the brightness of the two sides. Build the rig, render a small draft, compare.
 
+## Match a reference, measured
+
+`check_reference` is not in your tool list: call it through `use_read_tool` with `reference_path` (an image file on this machine) and `other_path` (your capture or render; `capture_screenshot` returns its `output_path`). An image attached in the panel has its file path in its caption ("file ..."): pass that as `reference_path`. A link or a video frame has none: ask the user for the file. It reads files, changes nothing, and returns numbers with `notes`:
+
+- `luminance` is linear (1 is display white), `key_stops` the median against 18% grey, `contrast_stops` the p1 to p99 range, `clipped` the shares of black and white pixels.
+- `colour`: `warmth_stops` is red over blue (above 0 warm), `dominant` the main colours with shares, `hue` the mean in degrees (meaningless when the picture mixes opposite colours).
+- `layout`: `brightest` is where the most light sits in the frame, `thirds` the light and range per third (sky against ground).
+- `difference` is other minus reference, in stops: `median_stops` negative means the capture is darker. Change the light by that many stops (each doubles it), then the colour temperature for `warmth_stops`, and measure again.
+
+A viewport capture is not a Karma render: its brightness is not final, so read layout and colour from it. 8-bit files are taken as sRGB and EXR as linear; `colorspace` overrides. The numbers come from a 160 px thumbnail. Depth and subject masks are not measured: Houdini's neural COPs for them (`neural_layertodepth_moge2`, `neural_layertomask_sam2`) have no model weights in the 22.0.368 install (they point at `shfs:` paths and have a Download Models button), so they were not used.
+
 ## Settings that matter
 - Brightness: Exposure (`xn__inputsexposure_vya`); each stop doubles the light. Intensity is `xn__inputsintensity_i0a`.
 - Color: Enable Color Temperature (`xn__inputsenableColorTemperature_omb`), then Color Temperature (`xn__inputscolorTemperature_wcb`). Warm key and cooler fill read as natural.

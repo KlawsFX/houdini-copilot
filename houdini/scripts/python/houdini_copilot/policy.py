@@ -45,7 +45,7 @@ READ_ONLY = frozenset({
     # parts-file modeling
     "check_parts_spec", "check_parts_assembly",
     # measured checks of realism
-    "check_scatter", "check_sim", "check_motion",
+    "check_scatter", "check_sim", "check_motion", "check_reference",
     # graph
     "verify_network", "get_node_card", "find_expensive_nodes",
     # hdas
@@ -124,9 +124,9 @@ HIDDEN = frozenset({
     "compare_snapshots", "get_env_variable", "render_quad_view",
     # parts-file modeling (playbook modeling-by-parts)
     "check_parts_spec", "build_part_standins", "check_parts_assembly",
-    # measured checks of a scatter, a simulation and a move (playbooks
-    # set-dressing, layering-fx, animation)
-    "check_scatter", "check_sim", "check_motion",
+    # measured checks of a scatter, a simulation, a move and a reference
+    # picture (playbooks set-dressing, layering-fx, animation, lighting)
+    "check_scatter", "check_sim", "check_motion", "check_reference",
 })
 
 MORE_TOOLS = "more_tools"
