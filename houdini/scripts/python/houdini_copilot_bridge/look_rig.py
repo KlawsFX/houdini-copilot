@@ -472,6 +472,24 @@ def towards_sun(azimuth: float, altitude: float):
     return (math.sin(a) * math.cos(h), math.sin(h), -math.cos(a) * math.cos(h))
 
 
+def sky_rays(turns: int = 24) -> list:
+    """Directions spread over the sky, from just above the horizon to
+    straight up, each with the share of the whole sky it stands for (the
+    shares add up to 1). The low ones matter: light comes in under a canopy
+    and along a street from the side."""
+    edges = (0.0, 6.5, 15.0, 27.5, 45.0, 65.0, 82.0)
+    rays = []
+    for band, (low, high) in enumerate(zip(edges, edges[1:])):
+        lift = math.radians((low + high) / 2.0)
+        share = (math.sin(math.radians(high)) - math.sin(math.radians(low))) / turns
+        for turn in range(turns):
+            around = 2.0 * math.pi * (turn + 0.5 * (band % 2)) / turns
+            rays.append(((math.sin(around) * math.cos(lift), math.sin(lift),
+                          math.cos(around) * math.cos(lift)), share))
+    rays.append(((0.0, 1.0, 0.0), 1.0 - math.sin(math.radians(edges[-1]))))
+    return rays
+
+
 def aim(direction):
     """The rotation (rx, ry, rz) that points a light's or camera's -Z along
     `direction`."""

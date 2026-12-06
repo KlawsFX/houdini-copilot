@@ -307,19 +307,19 @@ async def setup_look_rig(
     ground when nothing holds the subject up, and on a stage Karma render
     settings with depth of field and motion blur on (in /obj, turn those on
     in the render node). It keeps the scene's own lights, cameras and render
-    settings, moves the camera when the view is blocked (inside the walls
-    when they are all round), raises or lowers a sun that other geometry
-    shades, and frames a moving subject's path. Nodes are named look_*;
+    settings, moves the camera when the view is blocked (inside walls all
+    round), raises or lowers a shaded sun, and frames a moving subject's path. Nodes are named look_*;
     calling again replaces only those. A Z-up stage is refused.
 
     Read the reply's note: it says what was guessed, kept or not done.
 
     Args:
         subject: Object, subnet or SOP paths (/obj) or prim paths (stage). Name it:
-            empty guesses whatever stands on the ground.
+            empty guesses whatever stands on the ground. Indoors name a thing in the
+            room, not the room. Named land is stood on, not framed.
         shot: auto, establishing, environment, medium, portrait, product, huge, macro or action.
-        lighting: auto (none when the scene has lights; studio when no sun can reach
-            the subject), midday, afternoon, golden_hour, overcast, night or studio.
+        lighting: auto (none when the scene has lights; studio when no sun or sky
+            reaches the subject), midday, afternoon, golden_hour, overcast, night or studio.
         view_from: Camera side in degrees around the subject from its front (+Z), positive to +X.
         sun_side: Side of the picture the key comes from: auto (lights the face the camera
             sees), left or right.

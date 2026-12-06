@@ -1472,6 +1472,31 @@ def Xform "world"
         self.assertIn("shades the subject from a sun 28 degrees up", data["note"])
         self.assertNotIn("under cover", data["note"])
         self.assertAlmostEqual(houdini.value(OBJ, "_elevation('/obj/look_sun')"), 50.0, delta=0.5)
+        # An alley between two 9 m walls: no sun gets in, the sky does. Open
+        # shade, with the sun kept: not a room, and no studio lamps.
+        houdini.value(CLEAR + person + ground + box("wall_a", (0.3, 9, 60), (-1.4, 4.5, 0))
+                      + box("wall_b", (0.3, 9, 60), (1.4, 4.5, 0)))
+        data = self.rig(subject="/obj/person")
+        self.assertEqual((data["lighting"], data["key_light"]["altitude_deg"]), ("afternoon", 28.0))
+        self.assertIn("open shade", data["note"])
+        self.assertNotIn("indoors", data["note"])
+        self.assertIn("look_sun", houdini.value(OBJ, "_rig('/obj')"))
+        self.assertNotIn("look_key", houdini.value(OBJ, "_rig('/obj')"))
+        # Half a sphere with its rim on the ground, and feet a centimetre
+        # into that ground: a sky dome still.
+        houdini.value(CLEAR + person + "man.parm('ty').set(0.89)\n" + ground
+                      + "dome = obj.createNode('geo', 'backdrop')\n"
+                      "ball = dome.createNode('sphere'); ball.parm('type').set('poly')\n"
+                      "ball.parm('freq').set(6); ball.parmTuple('rad').set((1000, 1000, 1000))\n"
+                      "cut = dome.createNode('clip'); cut.setInput(0, ball)\n"
+                      "cut.parmTuple('dir').set((0, 1, 0))\n"
+                      "cut.setDisplayFlag(True); cut.setRenderFlag(True)\n")
+        low, high = houdini.value(OBJ, "[_box('/obj/backdrop')[0][1], _box('/obj/backdrop')[1][1]]")
+        self.assertGreater(low, -0.005)
+        self.assertGreater(high, 900.0)
+        data = self.rig(subject="/obj/person")
+        self.assertIn("/obj/backdrop looks like a sky dome", data["note"])
+        self.assertEqual((data["lighting"], data["key_light"]["altitude_deg"]), ("afternoon", 28.0))
         # Under a tree in the open, the low sun comes in under the crown.
         houdini.value(CLEAR + person + ground + box("trunk", (0.4, 4, 0.4), (1, 2, -0.5))
                       + "crown = obj.createNode('geo', 'crown'); crown.parmTuple('t').set((1, 5.5, -0.5))\n"
@@ -1544,6 +1569,40 @@ def Xform "world"
         self.assertIn("looks across the land", data["note"])
         self.assertNotIn("the subject is centred", data["note"])
 
+        # A lake over the low half of the land: the camera is on the water
+        # there, not on the bed 100 m under it, and on the land where it is dry.
+        houdini.value("hou.node('/obj/canopy').destroy(); hou.node('/obj/cloud').destroy()\n"
+                      "lake = hou.node('/obj').createNode('geo', 'lake'); lake.parm('ty').set(100)\n"
+                      "lake.createNode('grid').parmTuple('size').set((1000, 1000))\n", "1")
+        data = self.rig(subject="/obj/land", view_from=-90.0)
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        self.assertLess(eval(ground), 50.0)                  # the bed is far down here
+        self.assertAlmostEqual(y, 101.6, delta=0.5)
+        self.assertIn("under water", data["note"])
+        data = self.rig(subject="/obj/land", view_from=90.0)
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        self.assertGreater(eval(ground), 110.0)
+        self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0)
+        self.assertNotIn("under water", data["note"])
+
+        # A house on a lot hardly bigger than it stands on the lot: the lot
+        # is not something it wears, and no second ground is laid on it.
+        houdini.value(CLEAR + "obj = hou.node('/obj')\n"
+                      "house = obj.createNode('geo', 'house'); house.parm('ty').set(3)\n"
+                      "house.createNode('box').parmTuple('size').set((10, 6, 12))\n"
+                      "obj.createNode('geo', 'lot').createNode('grid').parmTuple('size').set((12, 14))\n")
+        data = self.rig(subject="/obj/house")
+        self.assertIn("a surface", data["subject_stands_on"])
+        self.assertFalse(data["ground_added"])
+        body = "([-0.25, 0.0, -0.15], [0.25, 1.8, 0.15])"
+        worn = ("from houdini_copilot_bridge.handlers import look_handlers\n"
+                f"body = {body}\n")
+        self.assertEqual(houdini.value(worn, "[look_handlers._worn(box, body) for box in ("
+                                             "([-0.3, 0.9, -0.2], [0.3, 1.5, 0.2]),"      # a jacket
+                                             "([-0.3, -0.01, -0.2], [0.3, 0.0, 0.2]),"    # a mat
+                                             "([-0.3, -0.05, -0.2], [0.3, 1.9, 0.2]))]"),  # a case
+                         [True, False, False])
+
         # A flat-roofed house and a town in one mesh are subjects, seen from
         # outside: nobody is put on a roof to look across it.
         houdini.value(CLEAR + "house = hou.node('/obj').createNode('geo', 'house'); house.parm('ty').set(1.5)\n"
@@ -1574,6 +1633,9 @@ def Xform "world"
         x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
         self.assertGreater(math.hypot(x, z), 150.0)
         self.assertLess(y, 3.0)
+        # The ground added round the town lies a hair under its own streets.
+        self.assertTrue(data["ground_added"])
+        self.assertLess(houdini.value(OBJ, "_box('/obj/look_ground')[1][1]"), -1e-3)
 
         # The shot is picked from what shows: a post two metres long with
         # most of it in the ground is a small thing.
@@ -1629,12 +1691,22 @@ def Xform "world"
         asked, moving, said, took = houdini.value(
             CLEAR + setup.format(frame=100, cost="0.05 * max(frame - cooked[0], 0)", simulated=True),
             result)
-        self.assertEqual(asked[:2], [101, 104])
+        self.assertEqual(asked[:3], [101, 102, 105])
         self.assertEqual(asked, sorted(asked))
         self.assertTrue(110 <= max(asked) <= 125, asked)
         self.assertLess(took, 1.8)
         self.assertEqual(moving[:2], [100, max(asked)])
         self.assertIn("a simulation cooks every frame on the way", said)
+        # The first step also pays for starting the simulation. That says
+        # nothing about the steps after it: the rest is not taken for free.
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(
+                frame=100, simulated=True,
+                cost="0.05 * max(frame - cooked[0], 0) + (0.6 if len(asked) == 1 else 0.0)"),
+            result)
+        self.assertEqual(asked[:3], [101, 102, 105])
+        self.assertTrue(105 <= max(asked) <= 112, asked)
+        self.assertLess(took, 1.8)
         asked, moving, said, took = houdini.value(
             CLEAR + setup.format(frame=240, cost="5.0", simulated=True), result)
         self.assertEqual((asked, moving), ([], None))
@@ -1656,6 +1728,16 @@ def Xform "world"
             find, "look_handlers._simulated(hou.node('/obj/car').displayNode())"))
         reply = houdini.execute("workflow.setup_look_rig", {"subject": "/obj/sim"}, timeout=120)
         self.assertEqual(reply.get("status"), "success", str(reply)[:600])
+        # On a stage, keyframes on a LOP are no simulation; a solver brought
+        # in from SOPs is one.
+        houdini.value(find + "stage = hou.node('/stage')\n"
+                      "move = stage.createNode('xform', 'move'); move.setInput(0, stage.createNode('cube'))\n"
+                      "move.parm('tx').setExpression('$F * 0.2')\n"
+                      "bring = stage.createNode('sopimport', 'bring')\n"
+                      "bring.parm('soppath').set(hou.node('/obj/sim').displayNode().path())\n", "1")
+        self.assertTrue(houdini.value(find, "hou.node('/stage/move').isTimeDependent()"))
+        self.assertFalse(houdini.value(find, "look_handlers._stage_simulated(hou.node('/stage/move'))"))
+        self.assertTrue(houdini.value(find, "look_handlers._stage_simulated(hou.node('/stage/bring'))"))
 
     def test_wrong_arguments_and_an_empty_scene_are_clear_errors(self):
         houdini.value(CLEAR)

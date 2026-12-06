@@ -719,6 +719,28 @@ class FourthLook(unittest.TestCase):
         self.assertEqual(look_rig.frames_to_measure(frames, 5, 0.0, 5.0, 4.0), [])
         self.assertEqual(look_rig.frames_to_measure(frames, 241, 0.0, 0.3, 4.0), [])
 
+    def test_sky_rays_cover_the_whole_sky_from_the_horizon_up(self):
+        rays = look_rig.sky_rays()
+        self.assertAlmostEqual(sum(share for _, share in rays), 1.0, places=9)
+        for towards, share in rays:
+            self.assertAlmostEqual(math.hypot(*towards), 1.0, places=9)
+            self.assertGreater(towards[1], 0.0)
+            self.assertGreater(share, 0.0)
+        lifts = sorted({round(math.degrees(math.asin(towards[1])), 2) for towards, _ in rays})
+        self.assertLess(lifts[0], 5.0)                       # light comes in from the side too
+        self.assertEqual(lifts[-1], 90.0)
+        # Under a flat roof with open sides, only the low rays see the sky:
+        # a tenth of it or so, not none.
+        low = sum(share for towards, share in rays if towards[1] < math.sin(math.radians(6.5)))
+        self.assertTrue(0.08 <= low <= 0.15, low)
+        # All round the compass at every height, not along one line.
+        for lift in lifts[:-1]:
+            ring = [towards for towards, _ in rays
+                    if abs(math.degrees(math.asin(towards[1])) - lift) < 0.01]
+            self.assertGreaterEqual(len(ring), 16)
+            self.assertAlmostEqual(sum(t[0] for t in ring), 0.0, places=6)
+            self.assertAlmostEqual(sum(t[2] for t in ring), 0.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

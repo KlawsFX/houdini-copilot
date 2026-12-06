@@ -155,6 +155,37 @@ def _simulated(sop) -> bool:
     return False
 
 
+def _stage_simulated(base) -> bool:
+    """A simulation feeds the stage this LOP gives: a SOP it brings in comes
+    from one, or one is built inside it. Keyframes on a LOP are no
+    simulation: any frame of those costs the same."""
+    nodes, queue = {}, [base]
+    while queue and len(nodes) < 2000:
+        node = queue.pop()
+        if node is None or node.path() in nodes:
+            continue
+        nodes[node.path()] = node
+        try:
+            queue.extend(node.inputs())
+            linked = node.references()
+            inside = node.allSubChildren(recurse_in_locked_nodes=False)
+        except hou.Error:
+            continue
+        for other in tuple(linked) + tuple(inside):
+            if isinstance(other, hou.DopNode):
+                return True
+            if isinstance(other, hou.SopNode):
+                if (other in linked or other.isDisplayFlagSet()) and _simulated(other):
+                    return True
+            elif isinstance(other, hou.ObjNode) and other in linked:
+                shown = other.displayNode() if hasattr(other, "displayNode") else None
+                if shown is not None and _simulated(shown):
+                    return True
+            elif isinstance(other, hou.LopNode) and other in linked:
+                queue.append(other)
+    return False
+
+
 def _over_time(now, box_at, simulated: bool = False) -> tuple[Any, list | None, str]:
     """The subject's box over the frame range; the first and last frame it
     was measured at and how many, when it leaves the box it has now; and
@@ -197,10 +228,12 @@ def _over_time(now, box_at, simulated: bool = False) -> tuple[Any, list | None, 
         short = len(looked) < min(len(frames), 6)
     else:
         # A simulation cooks every frame on the way to the one asked for, so
-        # a jump ahead can take minutes. Two looks, one and four frames on,
-        # tell what a look costs and what each frame of the way costs.
+        # a jump ahead can take minutes. The first step also pays for starting
+        # the simulation, so it tells nothing about the rest: the two looks
+        # after it, one frame on and three frames on, tell what a look costs
+        # and what each frame of the way costs.
         took = []
-        for frame in (current + 1.0, current + 4.0):
+        for frame in (current + 1.0, current + 2.0, current + 5.0):
             if frame > frames[-1] or left() <= 0.0:
                 break
             spent = look(frame)
@@ -208,8 +241,11 @@ def _over_time(now, box_at, simulated: bool = False) -> tuple[Any, list | None, 
                 break
             took.append(spent)
         if took:
-            per_step = max(took[1] - took[0], 0.0) / 2.0 if len(took) > 1 else took[0]
-            each = max(took[0] - per_step, 0.0)
+            if len(took) == 3:
+                per_step = max(took[2] - took[1], 0.0) / 2.0
+                each = max(took[1] - per_step, 0.0)
+            else:
+                per_step = took[-1]         # too few looks to tell: all of it is the way
             rest(looked[-1])
         elif current >= frames[-1] and left() > 0.0:
             said = ("The scene is at the last frame of its range, and the subject comes from a "
@@ -249,16 +285,18 @@ class _Caster:
         (a jacket), so it is looked and lit through where the subject is."""
         self.parts.append((geo, matrix, matrix.inverted(), mine, worn))
 
-    def hits(self, origin, direction, first: bool = True,
-             own: bool = False) -> list[tuple[float, bool]]:
+    def hits(self, origin, direction, first: bool = True, own: bool = False,
+             rest: bool = False) -> list[tuple[float, bool]]:
         """Where the ray meets the scene, nearest first: how far along the
         direction, and whether the surface there faces up. own: meet the
-        subject's surfaces and nothing else."""
+        subject's surfaces and nothing else. rest: meet everything but the
+        subject's."""
         start = hou.Vector3(origin) * (1.0 / self.unit)
         step = hou.Vector3(direction).normalized()
         found = []
         for geo, matrix, inverse, mine, worn in self.parts:
-            if (not mine) if own else ((mine or worn) and self.through_subject):
+            if (not mine) if own else mine if rest else (
+                    (mine or worn) and self.through_subject):
                 continue
             at = start * inverse
             along = (start + step) * inverse - at
@@ -280,10 +318,11 @@ class _Caster:
                 at = where
         return sorted(found)
 
-    def below(self, x: float, z: float, top: float, own: bool = False) -> list[tuple[float, bool]]:
+    def below(self, x: float, z: float, top: float, own: bool = False,
+              rest: bool = False) -> list[tuple[float, bool]]:
         """The surfaces under (x, z) from `top` down: height, and facing up."""
         return [(top - distance, up)
-                for distance, up in self.hits((x, top, z), (0.0, -1.0, 0.0), False, own)]
+                for distance, up in self.hits((x, top, z), (0.0, -1.0, 0.0), False, own, rest)]
 
     def has_subject(self) -> bool:
         return any(part[3] for part in self.parts)
@@ -329,7 +368,13 @@ def _sky_dome(points, lo, hi) -> bool:
 def _worn(box, now) -> bool:
     """The thing is on the subject or held against it (a jacket, a strap):
     its middle is inside the subject's box and no part of it reaches far out
-    of that. It does not hide the subject or shade it."""
+    of that. It does not hide the subject or shade it. What lies under the
+    subject is what it stands on (a lot, a plinth, a rug), and what holds
+    all of it is what it is in (a case, a tent, a crate): neither is worn."""
+    if box[1][1] <= now[0][1] + 0.05 * (now[1][1] - now[0][1]):
+        return False
+    if all(box[0][i] <= now[0][i] and box[1][i] >= now[1][i] for i in range(3)):
+        return False
     margin = 0.15 * max(now[1][i] - now[0][i] for i in range(3))
     return all(now[0][i] <= (box[0][i] + box[1][i]) / 2.0 <= now[1][i]
                and box[0][i] >= now[0][i] - margin and box[1][i] <= now[1][i] + margin
@@ -337,7 +382,11 @@ def _worn(box, now) -> bool:
 
 
 def _around(box, inner) -> bool:
-    return all(box[0][i] <= inner[0][i] and box[1][i] >= inner[1][i] for i in range(3))
+    """The box goes round the inner one on every side and over it. Not under
+    it: half a sphere stands with its rim on the ground, and feet, a kerb or
+    a ditch reach below that."""
+    return box[1][1] >= inner[1][1] and all(
+        box[0][i] <= inner[0][i] and box[1][i] >= inner[1][i] for i in (0, 2))
 
 
 DOME = ("{names} looks like a sky dome or backdrop (a sphere around the scene), so it was left "
@@ -688,7 +737,9 @@ def _stage_polygons(caster, base, stage, at, boxes, weights, instanced, instance
     order = numpy.argsort(away(lo, hi), kind="stable")
     plain_, prim_, weight_ = plain[order], (group == 0)[order], weight[order]
     turn = numpy.cumsum(prim_)              # prims are opened one by one
-    left = POLYGONS - weight_[plain_ & (turn <= PRIMS)].sum()
+    # Plain meshes are opened whatever they weigh, so half the budget stays
+    # for the instances nearest the subject however heavy the plain ones are.
+    left = max(POLYGONS - weight_[plain_ & (turn <= PRIMS)].sum(), POLYGONS / 2.0)
     fits = plain_ | (weight_ <= left)
     spent = numpy.cumsum(numpy.where(fits & ~plain_, weight_, 0.0))
     turn = numpy.cumsum(fits & prim_)
@@ -922,7 +973,7 @@ def _read_stage(base, subject: str) -> dict | None:
     # Only a stage that holds animation is looked at over time.
     if cooks or any(layer.ListAllTimeSamples() for layer in stage.GetUsedLayers()):
         # What the nodes cook may be a simulation brought in: forwards only.
-        whole, moving, said = _over_time(now, box_at, cooks)
+        whole, moving, said = _over_time(now, box_at, cooks and _stage_simulated(base))
         if said:
             notes.append(said)
 
@@ -1227,6 +1278,7 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
 
 EYE = 1.5                       # metres above the ground a view is checked from
 OTHER_SUNS = (50.0, 70.0, 12.0)  # sun heights tried when the asked one is shaded
+OPEN_SKY = 0.05                 # share of the sky a subject no sun reaches must see to be outdoors
 
 
 def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
@@ -1319,8 +1371,13 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     add_ground = ground == "yes" or (ground == "auto" and standing == "nothing")
     ground_y = None
     if add_ground:
-        # A hair under a floor that is already there, so the two do not flicker.
-        ground_y = level - (max(1e-3, 1e-3 * height) if standing in ("ground", "itself") else 0.0)
+        # A hair under a floor that is already there, the subject's own
+        # included (a town in one mesh has its streets), so the two do not
+        # flicker.
+        floored = standing in ("ground", "itself") or any(
+            up and abs(found - lo[1]) <= slack
+            for x, z in spots for found, up in caster.below(x, z, hi[1] + 1e-3, own=True))
+        ground_y = level - (max(1e-3, 1e-3 * height) if floored else 0.0)
 
     # What shows: a subject sunk in the ground is framed from the ground up,
     # from the lowest ground under it (on a slope its downhill side shows).
@@ -1349,7 +1406,13 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
             if ground_y is not None:
                 own.append((ground_y, True))
             heights = [surface[0] for surface in own if surface[1]] or [s[0] for s in own]
-            return max(heights) if heights else None
+            if not heights:
+                return None
+            water = water_over(x, z, max(heights))
+            if water is not None:
+                waters.append(water)
+                return water
+            return max(heights)
         surfaces = caster.below(x, z, top)
         if ground_y is not None:
             surfaces.append((ground_y, True))
@@ -1371,6 +1434,38 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                     if surface[1]:
                         return surface[0]   # the ground on the far side of a wall
         return (low or high)[0][0]
+
+    waters: list = []
+    even = max(0.02, 1e-4 * wide)
+
+    def water_over(x: float, z: float, land: float):
+        """The height of water over the land at (x, z): a level surface
+        that is not the land's, above it here and below its highest point,
+        which goes on all round as far as where the land comes up through it
+        (its shore). A roof, a deck, a crown or a cloud is none of that."""
+        sheets = sorted({level for level, up in caster.below(x, z, top, rest=True)
+                         if up and land + slack < level < hi[1] - slack}, reverse=True)
+        far = max(50.0, 0.05 * wide)
+        for sheet in sheets:
+            held = 0
+            for turn in range(8):
+                step, reach = (math.sin(math.radians(45.0 * turn)),
+                               math.cos(math.radians(45.0 * turn))), 2.0
+                while True:
+                    at = (x + step[0] * reach, z + step[1] * reach)
+                    if any(abs(level - sheet) <= even
+                           for level, _ in caster.below(*at, top, rest=True)):
+                        if reach >= far:
+                            held += 1       # still water this far out
+                            break
+                        reach = min(2.0 * reach, far)
+                        continue
+                    shore = [level for level, _ in caster.below(*at, top, own=True)]
+                    held += bool(shore) and max(shore) >= sheet - even
+                    break
+            if held >= 7:
+                return sheet
+        return None
 
     def place(side: float, **more):
         return look_rig.place_camera(shown_lo, hi, chosen_shot, side, scene=read["scene"],
@@ -1411,6 +1506,12 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
         elif camera["view_from"] != view_from:
             notes.append(f"From {view_from:g} degrees the land rises in front of the camera: "
                          f"it stands at {camera['view_from']:g} instead.")
+        under = camera["ground_under_camera"]
+        if under is not None and any(abs(under - water) <= even for water in waters):
+            notes.append("Where the camera stands the land is under water (a level surface "
+                         "the land rises through): the camera is on the water, as from a boat, "
+                         "not on the bed. Give view_from a side where the land is dry to stand "
+                         "on the shore.")
     else:
         camera = place(view_from)
     if not terrain and hidden(camera):
@@ -1492,14 +1593,28 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                     side, altitude = which, lift
                     break
             else:
-                covered = True
-                if lighting == "auto":
+                rays = look_rig.sky_rays()
+                sky = sum(weight for point in seen for towards, weight in rays
+                          if caster.free(point, towards) is None) / len(seen)
+                covered = sky < OPEN_SKY
+                if not covered:
+                    notes.append(
+                        f"No {name} reaches the subject from either side, high or low, but "
+                        f"about {max(round(100.0 * sky), 1)}% of the sky does (it is under "
+                        "trees or a deck, or between walls): it stands in open shade, lit by "
+                        f"the sky, and the {name} was left as asked to light what is round "
+                        "it. Expose for the subject, or add a soft fill from the camera's "
+                        "side if it reads too dark.")
+                elif lighting == "auto":
                     chosen_light, altitude = "studio", None
                     recipe = look_rig.LIGHTING[chosen_light]
                     notes.append(
-                        f"No {name} reaches the subject from either side, high or low: it "
-                        "is indoors or under cover, so studio lights were placed round it "
-                        "instead. Light an interior through its windows or with its own lamps.")
+                        f"No {name} reaches the subject from either side, high or low, and "
+                        "next to none of the sky: it is indoors or under cover, so "
+                        "studio lights were placed round it instead. Light an interior "
+                        "through its windows or with its own lamps. If the cover is meant to "
+                        "let light through (tree crowns, cloth), name a lighting such as "
+                        "afternoon and the sun is kept.")
                 else:
                     notes.append(
                         f"The {name} is shut off from the subject at every side and height "
