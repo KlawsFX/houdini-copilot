@@ -554,7 +554,7 @@ class ThirdLook(unittest.TestCase):
         # Houses with streets between them: a quarter of it has no top.
         gaps = [6.0] * 18 + [None] * 7
         self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), gaps, 0.0))
-        self.assertTrue(look_rig.is_terrain((60.0, 6.0, 60.0), [6.0] * 23 + [None] * 2, 0.0))
+        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), [6.0] * 23 + [None] * 2, 0.0))
         self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), [], 0.0))
         # A train, a street front, a wall: long, not wide.
         for size in ((120.0, 4.0, 3.0), (68.0, 6.0, 10.0), (200.0, 12.0, 0.5)):
@@ -649,6 +649,75 @@ class ThirdLook(unittest.TestCase):
         hyperfocal = 0.05 * 0.05 / (4.0 * 0.00003) + 0.05
         self.assertTrue(math.isinf(look_rig.depth_of_field(50.0, 4.0, hyperfocal + 0.01)[1]))
         self.assertFalse(math.isinf(look_rig.depth_of_field(50.0, 4.0, hyperfocal - 0.5)[1]))
+
+
+
+class FourthLook(unittest.TestCase):
+    """The fourth judge's cases."""
+
+    def test_a_flat_roof_is_not_ground_and_a_slab_is(self):
+        roof = [3.0] * 25
+        self.assertFalse(look_rig.is_terrain((20.0, 3.0, 20.0), roof, 0.0))        # a bungalow
+        self.assertFalse(look_rig.is_terrain((60.0, 8.0, 40.0), [8.0] * 25, 0.0))   # a supermarket
+        self.assertFalse(look_rig.is_terrain((40.0, 5.0, 30.0), [5.0] * 25, 0.0))   # a low wide ship
+        self.assertFalse(look_rig.is_terrain((200.0, 6.0, 200.0), [5.5] * 25, 0.0)) # a wood's crowns
+        self.assertTrue(look_rig.is_terrain((60.0, 0.3, 60.0), [0.3] * 25, 0.0))    # a slab
+        self.assertTrue(look_rig.is_terrain((400.0, 0.0, 400.0), [0.0] * 25, 0.0))  # a plane
+
+    def test_streets_between_sheer_walls_are_a_town_not_land(self):
+        town = [0.0, 45.0, 0.0, 50.0, 40.0] * 5
+        self.assertTrue(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0))           # by its top alone
+        self.assertFalse(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0, cliffs=8))
+        self.assertTrue(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0, cliffs=3))  # a canyon or two
+
+    def test_a_round_island_and_land_with_a_lake_cut_out_are_land(self):
+        hills = [0.0, 4.0, 9.0, 15.0, 30.0] * 5
+        island = [None if index in (0, 4, 20, 24) else top for index, top in enumerate(hills)]
+        self.assertTrue(look_rig.is_terrain((500.0, 30.0, 500.0), island, 0.0))     # 21 of 25
+        lake = [None if index in (6, 7, 11) else top for index, top in enumerate(hills)]
+        self.assertTrue(look_rig.is_terrain((1000.0, 30.0, 1000.0), lake, 0.0))
+        half = [None if index % 2 else top for index, top in enumerate(hills)]
+        self.assertFalse(look_rig.is_terrain((500.0, 30.0, 500.0), half, 0.0))
+
+    def test_the_camera_stands_as_far_out_on_the_land_as_asked(self):
+        lo, hi = (-500.0, 0.0, -500.0), (500.0, 60.0, 500.0)
+        near = look_rig.place_camera(lo, hi, "establishing", 0.0, within=0.4)
+        far = look_rig.place_camera(lo, hi, "establishing", 0.0, within=0.8)
+        same = look_rig.place_camera(lo, hi, "establishing", 0.0, within=True)
+        self.assertAlmostEqual(near["position"][2], 200.0, places=6)
+        self.assertAlmostEqual(far["position"][2], 400.0, places=6)
+        self.assertEqual(far["position"], same["position"])
+        outside = look_rig.place_camera(lo, hi, "establishing", 0.0)
+        self.assertGreater(outside["position"][2], 500.0)
+        self.assertFalse(outside["cut"])
+
+    def test_frames_that_cost_the_same_are_spread_over_the_whole_range(self):
+        frames = [1 + 20 * i for i in range(13)]            # 1 to 241
+        self.assertEqual(look_rig.frames_to_measure(frames, 1, 0.01, 0.0, 5.0), frames)
+        some = look_rig.frames_to_measure(frames, 1, 1.2, 0.0, 5.0)
+        self.assertEqual(len(some), 4)                      # what five seconds pay for
+        self.assertEqual((some[0], some[-1]), (1, 241))     # from end to end
+        self.assertEqual(look_rig.frames_to_measure(frames, 1, 3.0, 0.0, 5.0), [241])
+        self.assertEqual(look_rig.frames_to_measure(frames, 241, 3.0, 0.0, 5.0), [1])
+        self.assertEqual(look_rig.frames_to_measure(frames, 1, 6.0, 0.0, 5.0), [])
+        self.assertEqual(look_rig.frames_to_measure(frames, 1, 0.1, 0.0, 0.0), [])
+        self.assertEqual(look_rig.frames_to_measure([], 1, 0.1, 0.0, 5.0), [])
+
+    def test_a_simulation_is_followed_forwards_as_far_as_the_time_pays_for(self):
+        frames = [1 + 20 * i for i in range(13)]
+        # 0.3 s for every frame on the way: 4 s reach 13 frames on, never behind.
+        looks = look_rig.frames_to_measure(frames, 5, 0.0, 0.3, 4.0)
+        self.assertEqual(max(looks), 18)
+        self.assertTrue(all(frame > 5 for frame in looks))
+        self.assertEqual(looks, sorted(looks))
+        # A look that costs something of its own leaves less for the way.
+        dear = look_rig.frames_to_measure(frames, 5, 1.0, 0.3, 4.0)
+        self.assertTrue(dear and max(dear) < 18)
+        self.assertLessEqual(len(dear) * 1.0 + (max(dear) - 5) * 0.3, 4.0 + 1e-9)
+        # A cheap one reaches the end of the range and stops there.
+        self.assertEqual(max(look_rig.frames_to_measure(frames, 5, 0.0, 0.001, 4.0)), 241)
+        self.assertEqual(look_rig.frames_to_measure(frames, 5, 0.0, 5.0, 4.0), [])
+        self.assertEqual(look_rig.frames_to_measure(frames, 241, 0.0, 0.3, 4.0), [])
 
 
 if __name__ == "__main__":

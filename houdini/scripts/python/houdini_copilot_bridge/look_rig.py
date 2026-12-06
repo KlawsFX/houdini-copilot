@@ -92,12 +92,14 @@ def lies_flat(size) -> bool:
     return is_flat(size) or (max(width, depth) >= 200.0 and height <= 0.4 * max(width, depth))
 
 
-def is_terrain(size, tops=None, base_y: float = 0.0) -> bool:
+def is_terrain(size, tops=None, base_y: float = 0.0, cliffs: int = 0) -> bool:
     """Ground one can stand on: at least 20 m wide both ways and low for its
     width. tops: the heights of its own top surface on a grid over its
-    footprint, None where it has none there. With them, land is told from a
-    row of houses (which has gaps) and from a building (whose top never
-    comes down near its base), so hills on a small plot count too."""
+    footprint, None where it has none there. cliffs: how many sheer steps
+    that top surface has along two lines across it. With them, land is told
+    from a row of houses (which has gaps), from a town in one mesh (streets
+    between sheer walls) and from a building (whose top never comes down
+    near its base, however flat its roof), so hills on a small plot count."""
     width, height, depth = size
     wide, narrow = max(width, depth), min(width, depth)
     if wide < 20.0 or narrow < 0.25 * wide:
@@ -105,10 +107,10 @@ def is_terrain(size, tops=None, base_y: float = 0.0) -> bool:
     if tops is None:
         return lies_flat(size)
     found = [top for top in tops if top is not None]
-    if not tops or len(found) < 0.9 * len(tops):
+    if not tops or len(found) < 0.75 * len(tops) or cliffs >= 4:
         return False
-    if is_flat(size):
-        return True
+    if height <= 1.0:
+        return True                         # a slab, a road, a field
     return height <= 0.4 * narrow and min(found) <= base_y + height / 3.0
 
 
@@ -161,6 +163,41 @@ def stands_on(gaps, height: float, base_y: float) -> str:
     if len(found) * 2 > len(gaps):
         return "air"
     return "nothing" if abs(base_y) <= max(height, 2.0) else "air"
+
+
+def frames_to_measure(frames, current: float, each: float, per_step: float,
+                      seconds: float) -> list:
+    """The frames to measure a moving subject at in the time there is.
+    frames: the ones wanted, in order. each: seconds one look costs.
+    per_step: seconds more for every frame it lies ahead of the last one
+    cooked, which is what a simulation costs. When any frame costs the same,
+    as many of the wanted ones as the time pays for are taken, spread over
+    all of them. A simulation is only followed forwards from `current`, as
+    far as the time reaches, with a few looks on the way."""
+    frames = list(frames)
+    if seconds <= 0.0 or not frames:
+        return []
+    if per_step <= max(0.02 * each, 1e-4):
+        count = min(len(frames), int(seconds / max(each, 1e-6)))
+        if count <= 0:
+            return []
+        if count == 1:
+            return [max(frames, key=lambda frame: abs(frame - current))]
+        return sorted({frames[round(i * (len(frames) - 1) / (count - 1.0))] for i in range(count)})
+    last = frames[-1]
+
+    def reach(count: int) -> float:
+        return min(last, current + math.floor((seconds - count * each) / per_step))
+
+    farthest = reach(1)
+    if farthest <= current:
+        return []
+    count = 1
+    while (count < len([frame for frame in frames if frame > current])
+           and reach(count + 1) - current >= 0.8 * (farthest - current)):
+        count += 1
+    farthest = reach(count)
+    return sorted({current + round((farthest - current) * i / count) for i in range(1, count + 1)})
 
 
 def key_side(view_from: float) -> str:
@@ -275,8 +312,9 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     the lens is widened to fit, and at the widest lens the subject is cut.
     base_y: the level the subject stands on when that is above its lowest
     point (a boulder half in the ground). within: the subject is land, so
-    the camera stands on it, most of the way out to its edge, and looks back
-    across it instead of holding all of it from outside.
+    the camera stands on it and looks back across it instead of holding all
+    of it from outside; the number is how far out towards its edge it
+    stands (True: 0.8 of the way).
     """
     spec = SHOTS[shot]
     wanted = float(focal or spec["focal"])
@@ -337,10 +375,11 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         return farthest
 
     lens, cut = wanted, False
+    within = 0.8 if within is True else float(within or 0.0)
     if within:
         out_x = (hi[0] - lo[0]) / 2.0 / max(abs(math.sin(side)), 1e-9)
         out_z = (hi[2] - lo[2]) / 2.0 / max(abs(math.cos(side)), 1e-9)
-        distance, cut, framing = 0.8 * min(out_x, out_z), True, "the land, from a point on it"
+        distance, cut, framing = within * min(out_x, out_z), True, "the land, from a point on it"
         for _ in range(12):                 # inwards, past where it has a hole
             spot = position(distance, False)
             if ground_at is None or ground(spot[0], spot[2]) is not None:

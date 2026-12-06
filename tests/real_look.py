@@ -510,7 +510,7 @@ class LookRig(unittest.TestCase):
         data = self.rig(subject="/obj/boulder")
         self.assertFalse(data["ground_added"])
         self.assertIn("a surface", data["subject_stands_on"])
-        self.assertNotIn("enclosed", data["note"])
+        self.assertNotIn("under cover", data["note"])
         height = houdini.value(OBJ, "_where(_cam())[1]")
         self.assertTrue(0.2 <= height <= 1.8, height)
         self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
@@ -574,7 +574,7 @@ class LookRig(unittest.TestCase):
             data = self.rig(subject="/obj/land", view_from=side)
             x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
             self.assertTrue(abs(x) < 500 and abs(z) < 500, (side, x, z))
-            self.assertGreater(math.hypot(x, z), 300.0, side)       # out near its edge
+            self.assertGreater(math.hypot(x, z), 199.0, side)       # well out from its middle
             self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0, msg=side)
             self.assertAlmostEqual(data["camera"]["height_above_ground_m"], 1.6, delta=0.01)
             self.assertNotIn("no ground under the camera", data["note"])
@@ -638,11 +638,11 @@ class LookRig(unittest.TestCase):
         self.assertTrue(0.2 <= data["camera"]["height_above_ground_m"] <= 1.81)
         self.assertLess(data["camera"]["distance_to_subject_m"], 12.0)
         self.assertGreater(data["camera"]["clip_near_far_m"][1], 4000.0)    # the dome is in
-        # A dome that far off is a backdrop, not a room: the shot is lit as
-        # the outdoors, and the reply says the dome stands before the sun.
+        # A sphere around it all is a backdrop, not a room: the shot is lit
+        # as the outdoors, and the reply says the dome was looked through.
         self.assertEqual(data["lighting"], "afternoon")
-        self.assertNotIn("enclosed", data["note"])
-        self.assertIn("between the subject and the sun", data["note"])
+        self.assertNotIn("under cover", data["note"])
+        self.assertIn("/obj/sky_dome looks like a sky dome", data["note"])
 
     def test_a_crowd_is_not_a_room_and_a_big_room_is_one(self):
         # People a metre apart all round, open sky: hidden, but outdoors.
@@ -656,8 +656,9 @@ class LookRig(unittest.TestCase):
             "        one.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n")
         data = self.rig(subject="/obj/hero")
         self.assertEqual(data["lighting"], "afternoon")
-        self.assertNotIn("enclosed", data["note"])
-        self.assertIn("hides much of the subject", data["note"])
+        self.assertNotIn("under cover", data["note"])
+        self.assertIn("nearer than they are", data["note"])     # in among them
+        self.assertLess(data["camera"]["distance_to_subject_m"], 3.0)
         # Someone in a hall ten metres square, one shell with its normals
         # outwards: the first camera fits inside and sees them, and it is
         # still a room. No sun is put outside it, the lamps and the camera
@@ -670,7 +671,7 @@ class LookRig(unittest.TestCase):
                 "man = obj.createNode('geo', 'person'); man.parm('ty').set(0.9)\n"
                 "man.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n")
             data = self.rig(subject="/obj/person")
-            self.assertIn("enclosed", data["note"], size)
+            self.assertIn("indoors or under cover", data["note"], size)
             self.assertEqual((data["lighting"], data["shot"], data["ground_added"]),
                              ("studio", "medium", False))
             self.assertEqual(houdini.value(OBJ, "_rig('/obj')"),
@@ -681,7 +682,7 @@ class LookRig(unittest.TestCase):
             self.assertTrue(0.9 <= height <= 1.8, height)
             self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
             self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/person')"), 0.75)
-        self.assertIn("the camera stands inside", data["note"])     # the small one moved it in
+        self.assertIn("nearer than they are", data["note"])         # the small one moved it in
         # A studio lit from the right when asked.
         self.rig(subject="/obj/person", sun_side="right")
         self.assertGreater(houdini.value(OBJ, "_from_lamp('/obj/look_key', '/obj/person')"), 0.0)
@@ -697,9 +698,10 @@ class LookRig(unittest.TestCase):
             "man.setDisplayFlag(True)\n")
         data = self.rig(subject="/world/person")
         self.assertEqual(data["lighting"], "studio")
-        self.assertIn("enclosed", data["note"])
+        self.assertIn("studio lights were placed round it", data["note"])
         data = self.rig(subject="/world/person", lighting="golden_hour")
-        self.assertIn("enclosed", data["note"])
+        self.assertEqual(data["lighting"], "golden_hour")
+        self.assertIn("only through openings", data["note"])
         self.assertNotIn("look_haze", houdini.value(STAGE, "_rig('/stage')"))
 
     def test_hidden_parts_copies_of_rig_lights_and_blank_names(self):
@@ -742,7 +744,8 @@ class LookRig(unittest.TestCase):
         state = ("(_rig('/obj'), hou.node('/obj/look_key').evalParm('light_intensity'),"
                  " hou.node('/obj/look_cam').evalParm('focal'),"
                  " hou.node('/stage/to_disk').inputs()[0].name())")
-        files = "len(glob.glob(os.path.join(tempfile.gettempdir(), '*.cpio')))"
+        files = ("len(glob.glob(os.path.join(tempfile.gettempdir(), "
+                 "'look_rig_%d_*.cpio' % os.getpid())))")
         houdini.value(
             CLEAR + "obj = hou.node('/obj')\n"
             "cup = obj.createNode('geo', 'cup'); cup.parm('ty').set(0.15)\n"
@@ -1125,7 +1128,7 @@ class LookRig(unittest.TestCase):
             "chair = obj.createNode('geo', 'chair'); chair.parm('ty').set(0.45)\n"
             "chair.createNode('box').parmTuple('size').set((1.4, 0.9, 0.8))\n")
         data = self.rig(subject="/obj/chair")
-        self.assertIn("enclosed", data["note"])
+        self.assertIn("nearer than they are", data["note"])
         self.assertEqual((data["lighting"], data["ground_added"]), ("studio", False))
         room = "(-1.8, 0, -2), (1.8, 2.6, 2)"
         for node in ("look_cam", "look_key", "look_fill", "look_rim"):
@@ -1143,7 +1146,7 @@ class LookRig(unittest.TestCase):
             "roof = obj.createNode('geo', 'canopy'); roof.parm('ty').set(6)\n"
             "roof.createNode('grid').parmTuple('size').set((120, 120))\n")
         data = self.rig(subject="/obj/tower")
-        self.assertNotIn("enclosed", data["note"])
+        self.assertNotIn("under cover", data["note"])
         self.assertIn("hides much of the subject", data["note"])
         self.assertEqual((data["lighting"], data["camera"]["focal_mm"]), ("afternoon", 28.0))
         self.assertAlmostEqual(data["camera"]["height_above_ground_m"], 1.4, delta=0.01)
@@ -1155,10 +1158,32 @@ class LookRig(unittest.TestCase):
             "coat.createNode('box').parmTuple('size').set((0.7, 0.9, 0.5))\n"
             "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((40, 40))\n")
         data = self.rig(subject="/obj/body")
-        self.assertNotIn("enclosed", data["note"])
+        self.assertNotIn("under cover", data["note"])
+        self.assertNotIn("hides", data["note"])
+        self.assertEqual(data["lighting"], "afternoon")
         self.assertEqual(data["camera"]["focal_mm"], 40.0)
         self.assertTrue(0.6 <= data["camera"]["subject_fills_frame"] <= 0.71)
         self.assertGreater(data["camera"]["distance_to_subject_m"], 3.0)
+        # The same on a stage; a wall the body leans on is not worn.
+        cube = ('    def Cube "%s"\n    {\n        double size = 1\n'
+                '        double3 xformOp:translate = %s\n        float3 xformOp:scale = %s\n'
+                '        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]\n    }\n')
+        text = ('#usda 1.0\n(\n    defaultPrim = "world"\n    metersPerUnit = 1\n    upAxis = "Y"\n)\n'
+                'def Xform "world"\n{\n' + cube % ("body", (0, 0.9, 0), (0.5, 1.8, 0.3))
+                + cube % ("jacket", (0, 1.1, 0), (0.7, 0.9, 0.5))
+                + cube % ("ground", (0, -0.1, 0), (40, 0.2, 40))
+                + cube % ("wall", (0, 1.5, 0.3), (8, 3, 0.2)) + "}\n")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "worn.usda"
+            path.write_text(text)
+            houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                          f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                          "layer.setDisplayFlag(True)\n")
+            data = self.rig(subject="/world/body", view_from=0.0)
+        self.assertNotIn("under cover", data["note"])
+        self.assertNotIn("hides", data["note"])
+        self.assertIn("was blocked", data["note"])              # by the wall, from the front
+        self.assertEqual(data["lighting"], "afternoon")
 
     def test_houses_on_a_wide_terrain_keep_the_ground_in_the_picture(self):
         houdini.value(
@@ -1273,6 +1298,364 @@ class LookRig(unittest.TestCase):
             scene(folder, 1.0, "Z")
             self.refused("Z-up", subject="/world/person")
             self.assertEqual(houdini.value(STAGE, "_rig('/stage')"), [])
+
+    def test_instancers_inside_instancers_are_opened_where_they_stand_and_in_bounded_time(self):
+        import random
+        import time
+        random.seed(4)
+        slats = ", ".join(f"({x * 0.5 - 9.75:g}, 0, 0)" for x in range(40))
+        trees = ", ".join(f"({200 + (i % 10) * 8}, 0, {200 + (i // 10) * 8})" for i in range(100))
+        leaves = ", ".join(f"({random.uniform(-3, 3):.2f}, {random.uniform(4, 9):.2f}, "
+                           f"{random.uniform(-3, 3):.2f})" for _ in range(2000))
+        text = f"""#usda 1.0
+(
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "world"
+{{
+    def Cube "ground"
+    {{
+        double size = 1
+        double3 xformOp:translate = (0, -0.1, 0)
+        float3 xformOp:scale = (900, 0.2, 900)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }}
+    def Cube "person"
+    {{
+        double size = 1
+        double3 xformOp:translate = (0, 0.9, 0)
+        float3 xformOp:scale = (0.5, 1.8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }}
+    def PointInstancer "fences"
+    {{
+        float xformOp:rotateY = 90
+        uniform token[] xformOpOrder = ["xformOp:rotateY"]
+        point3f[] positions = [(3, 0, 0), (-3, 0, 0)]
+        quath[] orientations = [(0.7071, 0, 0.7071, 0), (0.7071, 0, 0.7071, 0)]
+        int[] protoIndices = [0, 0]
+        rel prototypes = </world/fences/Prototypes/fence>
+        def Scope "Prototypes"
+        {{
+            def Xform "fence"
+            {{
+                def PointInstancer "slats"
+                {{
+                    point3f[] positions = [{slats}]
+                    int[] protoIndices = [{", ".join("0" for _ in range(40))}]
+                    rel prototypes = </world/fences/Prototypes/fence/slats/Prototypes/slat>
+                    def Scope "Prototypes"
+                    {{
+                        def Cube "slat"
+                        {{
+                            double size = 1
+                            double3 xformOp:translate = (0, 2, 0)
+                            float3 xformOp:scale = (0.5, 4, 0.1)
+                            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+    def PointInstancer "forest"
+    {{
+        point3f[] positions = [{trees}]
+        int[] protoIndices = [{", ".join("0" for _ in range(100))}]
+        rel prototypes = </world/forest/Prototypes/tree>
+        def Scope "Prototypes"
+        {{
+            def Xform "tree"
+            {{
+                def PointInstancer "leaves"
+                {{
+                    point3f[] positions = [{leaves}]
+                    int[] protoIndices = [{", ".join("0" for _ in range(2000))}]
+                    rel prototypes = </world/forest/Prototypes/tree/leaves/Prototypes/leaf>
+                    def Scope "Prototypes"
+                    {{
+                        def Mesh "leaf"
+                        {{
+                            point3f[] points = [(-0.05, 0, 0), (0.05, 0, 0), (0.05, 0.1, 0), (-0.05, 0.1, 0), (0.05, 0.2, 0), (-0.05, 0.2, 0)]
+                            int[] faceVertexCounts = [4, 4]
+                            int[] faceVertexIndices = [0, 1, 2, 3, 3, 2, 4, 5]
+                            float3[] extent = [(-0.05, 0, 0), (0.05, 0.2, 0)]
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "nested.usda"
+            path.write_text(text)
+            houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                          f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                          "layer.setDisplayFlag(True)\n")
+            # Two fences of instanced slats, each turned by its instance and
+            # again by the instancer: they end up at z = 3 and z = -3, 20 m
+            # long, and hide the person from the front, the back and both
+            # diagonals. 200,000 instanced leaves are opened in seconds.
+            started = time.monotonic()
+            whole = self.rig(subject="/world/person", view_from=0.0)
+            self.assertLess(time.monotonic() - started, 25.0)
+            self.assertIn("the camera stands at 90 instead", whole["note"])
+            self.assertNotIn("met as", whole["note"])
+            self.assertIn("a surface", whole["subject_stands_on"])
+            # The forest is where its instancer and its leaves put it.
+            forest = self.rig(subject="/world/forest")
+            for got, wanted in zip(forest["subject_size_m"], (78.0, 5.2, 78.0)):
+                self.assertAlmostEqual(got, wanted, delta=0.6)
+            # Over the budget, the nearest things are still opened or met as
+            # their boxes, nearest first, and the answer is the same.
+            patch = "from houdini_copilot_bridge.handlers import look_handlers\n"
+            houdini.value(patch + "look_handlers.POLYGONS = 1000", "1")
+            try:
+                boxed = self.rig(subject="/world/person", view_from=0.0)
+                houdini.value(patch + "look_handlers.BOXES = 1", "1")
+                fewer = self.rig(subject="/world/person", view_from=0.0)
+            finally:
+                houdini.value(patch + "look_handlers.POLYGONS = 4000000\n"
+                              "look_handlers.BOXES = 200000", "1")
+            self.assertIn("102 things farther off met as their boxes", boxed["note"])
+            self.assertEqual(boxed["camera"]["position"], whole["camera"]["position"])
+            # One box only: the nearest thing gets it, the far ones are left out.
+            self.assertIn("1 thing farther off met as its box and 101 beyond those left out",
+                          fewer["note"])
+            self.assertIn("a surface", fewer["subject_stands_on"])
+
+    def test_a_sky_dome_is_looked_through_and_what_shades_the_subject_moves_the_sun(self):
+        dome = ("dome = obj.createNode('geo', 'backdrop')\n"
+                "ball = dome.createNode('sphere'); ball.parm('type').set('mesh')\n"
+                "ball.parm('rows').set(13); ball.parm('cols').set(24)\n"
+                "ball.parmTuple('rad').set(({r}, {r}, {r}))\n")
+        person = ("obj = hou.node('/obj')\n"
+                  "man = obj.createNode('geo', 'person'); man.parm('ty').set(0.9)\n"
+                  "man.createNode('box').parmTuple('size').set((0.5, 1.8, 0.3))\n")
+        ground = "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((200, 200))\n"
+
+        def box(name, size, at):
+            return (f"b = obj.createNode('geo', {name!r}); b.parmTuple('t').set({at})\n"
+                    f"b.createNode('box').parmTuple('size').set({size})\n")
+
+        # A whole sphere 45 m round a person on a ground: outdoors, in the sun.
+        houdini.value(CLEAR + person + ground + dome.format(r=45))
+        data = self.rig(subject="/obj/person")
+        self.assertEqual((data["lighting"], data["shot"]), ("afternoon", "medium"))
+        self.assertIn("/obj/backdrop looks like a sky dome", data["note"])
+        self.assertEqual(data["key_light"]["altitude_deg"], 28.0)
+        self.assertIn("a surface", data["subject_stands_on"])
+        # With no ground in it, the dome's bottom far below is not a floor.
+        houdini.value(CLEAR + person + dome.format(r=500))
+        data = self.rig(subject="/obj/person")
+        self.assertIn("world's floor", data["subject_stands_on"])
+        self.assertTrue(data["ground_added"])
+        # A ball the subject nearly fills is a wall round it, not a sky.
+        houdini.value(CLEAR + person + ground + dome.format(r=2.5))
+        data = self.rig(subject="/obj/person")
+        self.assertNotIn("sky dome", data["note"])
+        self.assertEqual(data["lighting"], "studio")
+        self.assertIn("indoors or under cover", data["note"])
+
+        # A courtyard with 6 m walls: the afternoon sun does not get over
+        # them, a higher one does, and it is the outdoors still.
+        yard = (box("north", (12.4, 6, 0.2), (0, 3, -6.1)) + box("south", (12.4, 6, 0.2), (0, 3, 6.1))
+                + box("east", (0.2, 6, 12.4), (6.1, 3, 0)) + box("west", (0.2, 6, 12.4), (-6.1, 3, 0)))
+        houdini.value(CLEAR + person + ground + yard)
+        data = self.rig(subject="/obj/person")
+        self.assertEqual(data["lighting"], "afternoon")
+        self.assertEqual(data["key_light"]["altitude_deg"], 50.0)
+        self.assertIn("shades the subject from a sun 28 degrees up", data["note"])
+        self.assertNotIn("under cover", data["note"])
+        self.assertAlmostEqual(houdini.value(OBJ, "_elevation('/obj/look_sun')"), 50.0, delta=0.5)
+        # Under a tree in the open, the low sun comes in under the crown.
+        houdini.value(CLEAR + person + ground + box("trunk", (0.4, 4, 0.4), (1, 2, -0.5))
+                      + "crown = obj.createNode('geo', 'crown'); crown.parmTuple('t').set((1, 5.5, -0.5))\n"
+                      "leaf = crown.createNode('sphere'); leaf.parm('type').set('poly')\n"
+                      "leaf.parmTuple('rad').set((3, 3, 3))\n")
+        data = self.rig(subject="/obj/person")
+        self.assertEqual((data["lighting"], data["key_light"]["altitude_deg"]), ("afternoon", 28.0))
+        self.assertNotIn("shades", data["note"])
+        # On a rock under a wide deck, only a low sun gets in.
+        houdini.value(CLEAR + "obj = hou.node('/obj')\n" + ground
+                      + box("person", (0.5, 1.8, 0.3), (0, 4.9, 0)) + box("rock", (3, 4, 3), (0, 2, 0))
+                      + box("deck", (14, 1, 80), (0, 7.5, 0)))
+        data = self.rig(subject="/obj/person")
+        self.assertEqual((data["lighting"], data["key_light"]["altitude_deg"]), ("afternoon", 12.0))
+        height = houdini.value(OBJ, "_where(_cam())[1]")
+        self.assertLess(height, 2.0)                         # on the ground, not on the deck
+
+        # A party in a room: fourteen people round the subject. A room still.
+        ring = "".join(box(f"guest{i}", (0.5, 1.75, 0.3),
+                           (round(2.0 * math.sin(i * 0.449), 3), 0.875, round(2.0 * math.cos(i * 0.449), 3)))
+                       for i in range(14))
+        houdini.value(CLEAR + person + box("room", (8, 2.7, 8), (0, 1.35, 0)) + ring)
+        data = self.rig(subject="/obj/person")
+        self.assertEqual((data["lighting"], data["ground_added"]), ("studio", False))
+        self.assertIn("indoors or under cover", data["note"])
+        self.assertIn("nearer than they are", data["note"])
+        self.assertTrue(houdini.value(OBJ, "_inside('/obj/look_cam', (-4, 0, -4), (4, 2.7, 4))"))
+        # A named hour is kept there, and said to be shut out.
+        data = self.rig(subject="/obj/person", lighting="afternoon")
+        self.assertEqual(data["lighting"], "afternoon")
+        self.assertIn("only through openings", data["note"])
+
+    def test_the_camera_stands_on_the_floor_and_on_the_land_whatever_is_over_them(self):
+        # A statue on a plinth, above the middle of the hall's height: the
+        # camera is held by someone on the floor, not standing on the roof.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "hall = obj.createNode('geo', 'hall'); hall.parm('ty').set(2.75)\n"
+            "hall.createNode('box').parmTuple('size').set((12, 5.5, 12))\n"
+            "plinth = obj.createNode('geo', 'plinth'); plinth.parm('ty').set(1.5)\n"
+            "plinth.createNode('box').parmTuple('size').set((1.2, 3, 1.2))\n"
+            "statue = obj.createNode('geo', 'statue'); statue.parm('ty').set(4)\n"
+            "statue.createNode('box').parmTuple('size').set((0.8, 2, 0.8))\n")
+        data = self.rig(subject="/obj/statue")
+        height = houdini.value(OBJ, "_where(_cam())[1]")
+        self.assertTrue(0.9 <= height <= 2.2, height)
+        self.assertTrue(houdini.value(OBJ, "_inside('/obj/look_cam', (-6, 0, -6), (6, 5.5, 6))"))
+        self.assertAlmostEqual(data["camera"]["height_above_ground_m"], height, delta=0.01)
+        self.assertEqual(data["lighting"], "studio")
+
+        # Land with a canopy and a cloud over all of it: the camera stands
+        # on the land.
+        ground = "100 + 100 * math.sin(x * 0.004) * math.cos(z * 0.003)"
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "land = obj.createNode('geo', 'land')\n"
+            "grid = land.createNode('grid'); grid.parmTuple('size').set((1000, 1000))\n"
+            "grid.parm('rows').set(120); grid.parm('cols').set(120)\n"
+            "lift = land.createNode('attribwrangle'); lift.setInput(0, grid)\n"
+            "lift.parm('snippet').set('@P.y = 100 + 100 * sin(@P.x * 0.004) * cos(@P.z * 0.003);')\n"
+            "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n"
+            "roof = obj.createNode('geo', 'canopy'); roof.parm('ty').set(230)\n"
+            "roof.createNode('grid').parmTuple('size').set((1000, 1000))\n"
+            "cloud = obj.createNode('geo', 'cloud'); cloud.parm('ty').set(600)\n"
+            "cloud.createNode('box').parmTuple('size').set((700, 20, 700))\n")
+        data = self.rig(subject="/obj/land")
+        self.assertIn("itself", data["subject_stands_on"])
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0)
+        self.assertIn("looks across the land", data["note"])
+        self.assertNotIn("the subject is centred", data["note"])
+
+        # A flat-roofed house and a town in one mesh are subjects, seen from
+        # outside: nobody is put on a roof to look across it.
+        houdini.value(CLEAR + "house = hou.node('/obj').createNode('geo', 'house'); house.parm('ty').set(1.5)\n"
+                      "house.createNode('box').parmTuple('size').set((20, 3, 20))\n")
+        data = self.rig(subject="/obj/house")
+        self.assertNotIn("itself", data["subject_stands_on"])
+        self.assertTrue(data["ground_added"])
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        self.assertGreater(math.hypot(x, z), 14.0)
+        self.assertAlmostEqual(y, 1.6, delta=0.01)
+        self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/house')"), 0.86)
+        town = ("geo = hou.pwd().geometry()\n"
+                "box = hou.sopNodeTypeCategory().nodeVerb('box')\n"
+                "grid = hou.sopNodeTypeCategory().nodeVerb('grid')\n"
+                "g = hou.Geometry(); grid.setParms({'size': (200, 200), 'rows': 2, 'cols': 2})\n"
+                "grid.execute(g, []); geo.merge(g)\n"
+                "for i in range(4):\n"
+                "    for j in range(4):\n"
+                "        h = 30 + 7 * ((i * 3 + j * 5) % 5)\n"
+                "        g = hou.Geometry()\n"
+                "        box.setParms({'size': (34, h, 34), 't': (-75 + i * 50, h / 2.0, -75 + j * 50)})\n"
+                "        box.execute(g, []); geo.merge(g)\n")
+        houdini.value(CLEAR + "city = hou.node('/obj').createNode('geo', 'city')\n"
+                      f"city.createNode('python').parm('python').set({town!r})\n")
+        data = self.rig(subject="/obj/city")
+        self.assertNotIn("itself", data["subject_stands_on"])
+        self.assertEqual(data["camera"]["frames"], "the whole subject")
+        x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
+        self.assertGreater(math.hypot(x, z), 150.0)
+        self.assertLess(y, 3.0)
+
+        # The shot is picked from what shows: a post two metres long with
+        # most of it in the ground is a small thing.
+        houdini.value(CLEAR + "obj = hou.node('/obj')\n"
+                      "post = obj.createNode('geo', 'post'); post.parm('ty').set(-0.2)\n"
+                      "post.createNode('box').parmTuple('size').set((0.5, 2, 0.5))\n"
+                      "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((50, 50))\n")
+        self.assertEqual(self.rig(subject="/obj/post")["shot"], "product")
+        # Many named things: the reply lists the first eight and counts them all.
+        houdini.value(CLEAR + "obj = hou.node('/obj')\n"
+                      "for i in range(12):\n"
+                      "    one = obj.createNode('geo', 'hut%02d' % i); one.parmTuple('t').set((i * 6, 1.5, 0))\n"
+                      "    one.createNode('box').parmTuple('size').set((4, 3, 4))\n")
+        data = self.rig(subject=" ".join(f"/obj/hut{i:02d}" for i in range(12)))
+        self.assertEqual((len(data["subject"]), data["subject_count"]), (8, 12))
+
+    def test_measuring_over_time_keeps_to_its_time_and_follows_a_simulation_forwards_only(self):
+        setup = ("import time\n"
+                 "from houdini_copilot_bridge.handlers import look_handlers\n"
+                 "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
+                 "hou.setFrame({frame})\n"
+                 "asked, cooked = [], [hou.frame()]\n"
+                 "def box_at(frame):\n"
+                 "    asked.append(frame)\n"
+                 "    time.sleep({cost})\n"
+                 "    cooked[0] = frame\n"
+                 "    return ([frame, 0.0, 0.0], [frame + 1.0, 1.0, 1.0])\n"
+                 "now = ([hou.frame(), 0.0, 0.0], [hou.frame() + 1.0, 1.0, 1.0])\n"
+                 "look_handlers.BUDGET = 1.0\n"
+                 "started = time.monotonic()\n"
+                 "try:\n"
+                 "    whole, moving, said = look_handlers._over_time(now, box_at, {simulated})\n"
+                 "finally:\n"
+                 "    look_handlers.BUDGET = 5.0\n"
+                 "took = time.monotonic() - started\n")
+        result = "(asked, moving, said, took)"
+        # A slow thing that is no simulation: the far end of the range
+        # first, then as many frames between as the time pays for.
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(frame=1, cost="0.2", simulated=False), result)
+        self.assertEqual(asked[0], 240)
+        self.assertTrue(3 <= len(asked) <= 6, asked)
+        self.assertLess(took, 1.8)
+        self.assertEqual(moving, [1, 240, len(asked) + 1])
+        self.assertIn("slow (about 0.2 s a frame)", said)
+        # A quick one is measured on every frame asked for, and nothing is said.
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(frame=1, cost="0.0", simulated=False), result)
+        self.assertEqual((len(asked), said), (13, ""))
+        self.assertEqual(moving[2], 14)
+        # A simulation costs every frame on the way: forwards only, as far
+        # as the time reaches, and never back.
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(frame=100, cost="0.05 * max(frame - cooked[0], 0)", simulated=True),
+            result)
+        self.assertEqual(asked[:2], [101, 104])
+        self.assertEqual(asked, sorted(asked))
+        self.assertTrue(110 <= max(asked) <= 125, asked)
+        self.assertLess(took, 1.8)
+        self.assertEqual(moving[:2], [100, max(asked)])
+        self.assertIn("a simulation cooks every frame on the way", said)
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(frame=240, cost="5.0", simulated=True), result)
+        self.assertEqual((asked, moving), ([], None))
+        self.assertIn("not cooked backwards", said)
+        # A Solver SOP is a simulation, a keyframed box is not; parked at
+        # the last frame, the solver is left alone and the reply says so.
+        houdini.value(
+            CLEAR + "obj = hou.node('/obj')\n"
+            "hou.playbar.setFrameRange(1, 48); hou.playbar.setPlaybackRange(1, 48)\n"
+            "sim = obj.createNode('geo', 'sim'); box = sim.createNode('box'); box.parm('ty').set(0.5)\n"
+            "solver = sim.createNode('solver'); solver.setInput(0, box)\n"
+            "solver.setDisplayFlag(True); solver.setRenderFlag(True)\n"
+            "car = obj.createNode('geo', 'car'); car.createNode('box').parm('ty').setExpression('$F * 0.1')\n"
+            "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((100, 100))\n")
+        find = "from houdini_copilot_bridge.handlers import look_handlers\n"
+        self.assertTrue(houdini.value(
+            find, "look_handlers._simulated(hou.node('/obj/sim').displayNode())"))
+        self.assertFalse(houdini.value(
+            find, "look_handlers._simulated(hou.node('/obj/car').displayNode())"))
+        reply = houdini.execute("workflow.setup_look_rig", {"subject": "/obj/sim"}, timeout=120)
+        self.assertEqual(reply.get("status"), "success", str(reply)[:600])
 
     def test_wrong_arguments_and_an_empty_scene_are_clear_errors(self):
         houdini.value(CLEAR)

@@ -49,8 +49,9 @@ RESOLUTION = (1920, 1080)
 FRAMES = 13                     # how many frames of a moving subject are measured
 BUDGET = 5.0                    # seconds that measuring may take (a simulation cooks)
 SIDES = (45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0)   # tried when the view is blocked
-POLYGONS = 4_000_000            # most polygons of a stage that rays are cast against
-BOXES = 20_000                  # most instances of one instancer met as their boxes
+POLYGONS = 4_000_000            # most polygons of instanced things that rays are cast against
+PRIMS = 20_000                  # most prims of a stage opened one by one for rays
+BOXES = 200_000                 # most things met as their boxes instead
 
 
 ###### Boxes
@@ -86,6 +87,15 @@ def _moved(points, matrix):
     return world.min(axis=0).tolist(), world.max(axis=0).tolist()
 
 
+def _world_points(geo, matrix):
+    """The geometry's points in the world, n-by-3."""
+    import numpy
+    points = numpy.frombuffer(geo.pointFloatAttribValuesAsString("P"),
+                              dtype=numpy.float32).reshape(-1, 3).astype(numpy.float64)
+    m = numpy.array(matrix.asTuple(), dtype=numpy.float64).reshape(4, 4)
+    return points @ m[:3, :3] + m[3, :3]
+
+
 def _geo_box(geo, matrix):
     """The world box of a geometry: of its points when it is plain polygons,
     else of its own box's corners (which a rotation makes too big)."""
@@ -115,49 +125,111 @@ def _frames() -> list[float]:
     return [round(first + (last - first) * i / (count - 1.0)) for i in range(count)]
 
 
-def _over_time(now, box_at) -> tuple[Any, list | None, str]:
-    """The subject's box over the frame range, that range when the subject
-    leaves the box it has now, and what to say when looking took too long.
-    box_at(frame) -> box."""
+def _simulated(sop) -> bool:
+    """Something this SOP's geometry comes from is a simulation: its frames
+    are cooked in order, each from the one before, and going back means
+    cooking them all again."""
+    nodes, queue = {}, [sop]
+    while queue and len(nodes) < 2000:
+        node = queue.pop()
+        if node is None or node.path() in nodes:
+            continue
+        nodes[node.path()] = node
+        queue.extend(node.inputs())
+        try:
+            queue.extend(other for other in node.references() if isinstance(other, hou.SopNode))
+        except hou.Error:
+            pass
+    for node in nodes.values():
+        kind = node.type().name().split("::")[0].lower()
+        if any(word in kind for word in ("solver", "dopnet", "dopimport", "dopio", "vellum")):
+            return True
+        if node.isSubNetwork():
+            try:
+                inside = node.allSubChildren(recurse_in_locked_nodes=True)
+            except hou.Error:
+                continue
+            if any(isinstance(child, hou.DopNode) or child.type().name().split("::")[0]
+                   in ("dopnet", "dopimport") for child in inside):
+                return True
+    return False
+
+
+def _over_time(now, box_at, simulated: bool = False) -> tuple[Any, list | None, str]:
+    """The subject's box over the frame range; the first and last frame it
+    was measured at and how many, when it leaves the box it has now; and
+    what to say when there was no time to measure it all. box_at(frame) ->
+    box. simulated: each frame is cooked from the one before, so it is only
+    followed forwards from the frame the scene is at."""
     frames = _frames()
     if len(frames) < 2:
         return now, None, ""
-    started, seen, looked, said = time.monotonic(), [now], [], ""
-    # A simulation cooks every frame on the way to the one asked for, so a
-    # jump ahead can cost minutes. One frame's step is taken first to learn
-    # what a frame costs, and no jump is made that the time left cannot pay.
-    cooked = hou.frame()                    # the furthest frame cooked so far
-    each = 0.0                              # seconds per frame beyond it, as last measured
-    queue = list(frames)
-    if cooked + 1 <= frames[-1]:
-        queue.insert(0, cooked + 1)
-    while queue:
-        frame = queue[0]
-        left = BUDGET - (time.monotonic() - started)
-        ahead = max(frame - cooked, 0.0)
-        if left <= 0.0 or each * ahead > left:
-            nearer = cooked + math.floor(left / each) if left > 0.0 and each > 0.0 else cooked
-            if nearer - cooked < 2:
-                said = ("Measuring the subject over time was slow (a simulation cooks as it "
-                        "goes): " + (f"only frames up to {max(looked):g} were looked at."
-                                     if looked else "only the current frame was looked at."))
-                break
-            frame = nearer                  # as far ahead as the time left pays for
-        else:
-            queue.pop(0)
+    started, seen, looked = time.monotonic(), [now], []
+    current = hou.frame()
+    each = per_step = 0.0
+
+    def left() -> float:
+        return BUDGET - (time.monotonic() - started)
+
+    def look(frame) -> float | None:
         before = time.monotonic()
         try:
             seen.append(box_at(frame))
         except Exception:
-            break
+            return None
         looked.append(frame)
-        if frame > cooked:
-            each, cooked = (time.monotonic() - before) / (frame - cooked), frame
+        return time.monotonic() - before
+
+    def rest(ahead: float) -> None:
+        for frame in look_rig.frames_to_measure(
+                [frame for frame in frames if frame not in looked], ahead, each, per_step, left()):
+            if left() <= 0.0 or look(frame) is None:
+                break
+
+    said = ""
+    if not simulated:
+        # Any frame costs the same: the one farthest off first, which tells
+        # the most, then as many more as the time pays for.
+        if left() > 0.0:
+            each = look(max(frames, key=lambda frame: abs(frame - current))) or 0.0
+            if looked:
+                rest(current)
+        short = len(looked) < min(len(frames), 6)
+    else:
+        # A simulation cooks every frame on the way to the one asked for, so
+        # a jump ahead can take minutes. Two looks, one and four frames on,
+        # tell what a look costs and what each frame of the way costs.
+        took = []
+        for frame in (current + 1.0, current + 4.0):
+            if frame > frames[-1] or left() <= 0.0:
+                break
+            spent = look(frame)
+            if spent is None:
+                break
+            took.append(spent)
+        if took:
+            per_step = max(took[1] - took[0], 0.0) / 2.0 if len(took) > 1 else took[0]
+            each = max(took[0] - per_step, 0.0)
+            rest(looked[-1])
+        elif current >= frames[-1] and left() > 0.0:
+            said = ("The scene is at the last frame of its range, and the subject comes from a "
+                    "simulation, which is not cooked backwards: it was measured at this frame "
+                    "only. Go to the first frame and call again to hold its whole path.")
+        short = not looked or max(looked) < frames[-1]
+    if short and not said:
+        said = ("Measuring the subject over time was slow"
+                + (" (a simulation cooks every frame on the way)" if simulated
+                   else f" (about {each:.1f} s a frame)" if each else "")
+                + (f": besides the current frame it was looked at on frame {looked[0]:g} of "
+                   f"{frames[0]:g} to {frames[-1]:g}." if len(looked) == 1
+                   else f": it was looked at on {len(looked)} frames between {min(looked):g} "
+                        f"and {max(looked):g} of {frames[0]:g} to {frames[-1]:g}." if looked
+                   else ": only the current frame was looked at."))
     whole = _union(seen)
     grown = max(a - b for a, b in zip(_size(whole), _size(now)))
     if grown <= 0.1 * max(max(_size(now)), 1e-6) or not looked:
         return now, None, said
-    return whole, [min(looked), max(looked)], said
+    return whole, [min(min(looked), current), max(max(looked), current), len(looked) + 1], said
 
 
 ###### Rays
@@ -172,9 +244,10 @@ class _Caster:
         self.parts = []
         self.through_subject = True
 
-    def add(self, geo, matrix, mine: bool) -> None:
-        """mine: the geometry is the subject's."""
-        self.parts.append((geo, matrix, matrix.inverted(), mine))
+    def add(self, geo, matrix, mine: bool, worn: bool = False) -> None:
+        """mine: the geometry is the subject's. worn: it is on the subject
+        (a jacket), so it is looked and lit through where the subject is."""
+        self.parts.append((geo, matrix, matrix.inverted(), mine, worn))
 
     def hits(self, origin, direction, first: bool = True,
              own: bool = False) -> list[tuple[float, bool]]:
@@ -184,8 +257,8 @@ class _Caster:
         start = hou.Vector3(origin) * (1.0 / self.unit)
         step = hou.Vector3(direction).normalized()
         found = []
-        for geo, matrix, inverse, mine in self.parts:
-            if (not mine) if own else (mine and self.through_subject):
+        for geo, matrix, inverse, mine, worn in self.parts:
+            if (not mine) if own else ((mine or worn) and self.through_subject):
                 continue
             at = start * inverse
             along = (start + step) * inverse - at
@@ -213,7 +286,7 @@ class _Caster:
                 for distance, up in self.hits((x, top, z), (0.0, -1.0, 0.0), False, own)]
 
     def has_subject(self) -> bool:
-        return any(mine for _, _, _, mine in self.parts)
+        return any(part[3] for part in self.parts)
 
     def free(self, origin, direction) -> float | None:
         """How far the way is clear from origin along direction."""
@@ -226,76 +299,181 @@ class _Caster:
         return clear is not None and clear < offset.length() * 0.98
 
 
-def _ground(surfaces, near: float, highest: bool, facing: bool = True):
-    """The ground among the surfaces under a point. On a terrain it is the
-    top one that faces up (not the underside of a solid one). Otherwise it
-    is the one nearest the level the subject stands on, not a roof or a
-    canopy over the camera, among those that face the way the surface under
-    the subject does: up, or down for a room that is one shell with its
-    normals outwards, whose floor is seen from behind."""
-    if not surfaces:
-        return None
-    if highest:
-        facing = True
-    heights = ([height for height, up in surfaces if up == facing]
-               or [height for height, _ in surfaces])
-    return max(heights) if highest else min(heights, key=lambda y: abs(y - near))
-
-
-def _inside(caster, centre, reach: float) -> bool:
-    """Walls all round the point and cover over it, within `reach` (beyond
-    that it is a backdrop or a sky dome, not a room). Walls are continuous:
-    neighbouring rays meet them at like distances, which a crowd or a wood
-    around the subject does not give, and those are open overhead."""
-    walls = []
-    for step in range(24):
-        angle = math.radians(step * 15.0)
-        clear = caster.free(centre, (math.sin(angle), 0.0, math.cos(angle)))
-        walls.append(clear if clear is not None and clear <= reach else None)
-    if sum(clear is not None for clear in walls) < 20:
+def _sky_dome(points, lo, hi) -> bool:
+    """A sphere, or part of one, with the subject well inside it: a sky dome
+    or a backdrop, not a wall or a roof. points: n-by-3, in the world."""
+    import numpy
+    points = numpy.asarray(points, dtype=numpy.float64).reshape(-1, 3)
+    if len(points) < 24:
         return False
-    jumps = sorted(abs(a - b) / max(min(a, b), 1e-6)
-                   for a, b in zip(walls, walls[1:] + walls[:1]) if a is not None and b is not None)
-    if not jumps or jumps[len(jumps) // 2] > 0.35:
+    sample = points[::max(1, len(points) // 2000)]
+    # |p|^2 = 2 p.c + (r^2 - |c|^2), solved for the centre c and the radius r.
+    try:
+        solved = numpy.linalg.lstsq(numpy.hstack([2.0 * sample, numpy.ones((len(sample), 1))]),
+                                    (sample * sample).sum(axis=1), rcond=None)[0]
+    except numpy.linalg.LinAlgError:
         return False
-
-    def shut(direction) -> bool:
-        clear = caster.free(centre, direction)
-        return clear is not None and clear <= reach
-
-    if not shut((0.0, 1.0, 0.0)):
+    centre = solved[:3]
+    squared = solved[3] + centre @ centre
+    if not squared > 0.0:
         return False
-    slanted = [(math.sin(a) * math.cos(e), math.sin(e), math.cos(a) * math.cos(e))
-               for e in (math.radians(70.0), math.radians(45.0))
-               for a in (math.radians(turn) for turn in (45.0, 135.0, 225.0, 315.0))]
-    return sum(shut(direction) for direction in slanted) >= 6
+    radius = math.sqrt(squared)
+    if numpy.abs(numpy.linalg.norm(sample - centre, axis=1) - radius).max() > 0.02 * radius:
+        return False
+    if (sample.max(axis=0) - sample.min(axis=0)).min() < 0.2 * radius:
+        return False                        # a disc lies on many spheres
+    reach = max(math.dist(centre, corner) for corner in look_rig._corners(lo, hi))
+    return radius - reach >= 2.0 * max(hi[i] - lo[i] for i in range(3))
 
 
-def _verb(name: str, parms: dict, geo):
-    """A SOP's work on a geometry, without a node."""
+def _worn(box, now) -> bool:
+    """The thing is on the subject or held against it (a jacket, a strap):
+    its middle is inside the subject's box and no part of it reaches far out
+    of that. It does not hide the subject or shade it."""
+    margin = 0.15 * max(now[1][i] - now[0][i] for i in range(3))
+    return all(now[0][i] <= (box[0][i] + box[1][i]) / 2.0 <= now[1][i]
+               and box[0][i] >= now[0][i] - margin and box[1][i] <= now[1][i] + margin
+               for i in range(3))
+
+
+def _around(box, inner) -> bool:
+    return all(box[0][i] <= inner[0][i] and box[1][i] >= inner[1][i] for i in range(3))
+
+
+DOME = ("{names} looks like a sky dome or backdrop (a sphere around the scene), so it was left "
+        "out when looking for the ground, for what hides the subject and for what shades it. "
+        "If it casts shadows no sun reaches the scene: turn that off on it.")
+
+
+def _verb(name: str, parms: dict, *inputs):
+    """A SOP's work on geometries, without a node."""
     verb = hou.sopNodeTypeCategory().nodeVerb(name)
     verb.setParms(parms)
     made = hou.Geometry()
-    verb.execute(made, [geo])
+    verb.execute(made, list(inputs))
     return made
 
 
-def _box_polygons(entries):
-    """Boxes as polygons, each carrying the prim path it stands in for.
-    entries: [(path, lo, hi)]."""
-    import numpy
-    corners = numpy.array([(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)], dtype=float)
-    lo = numpy.array([entry[1] for entry in entries], dtype=float)
-    hi = numpy.array([entry[2] for entry in entries], dtype=float)
-    points = lo[:, None, :] + (hi - lo)[:, None, :] * corners[None, :, :]
-    faces = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
-    geo = hou.Geometry()
-    geo.createPoints(points.reshape(-1, 3).tolist())
-    geo.createPolygons([tuple(8 * index + corner for corner in face)
-                        for index in range(len(entries)) for face in faces])
-    geo.addAttrib(hou.attribType.Prim, "path", "")
-    geo.setPrimStringAttribValues("path", [entry[0] for entry in entries for _ in faces])
+def _bare(geo):
+    """The geometry with nothing on it but its shape: what is copied a
+    million times should carry no names and matrices along."""
+    for attrib in (geo.pointAttribs() + geo.primAttribs() + geo.vertexAttribs()
+                   + geo.globalAttribs()):
+        if attrib.name() != "P":
+            try:
+                attrib.destroy()
+            except hou.Error:
+                pass
     return geo
+
+
+def _copies(geo, matrices):
+    """The geometry once per matrix (n-by-4-by-4, row vectors), as polygons.
+    Copied by Houdini itself: a million copies cost what their polygons do."""
+    import numpy
+    matrices = numpy.asarray(matrices, dtype=numpy.float32).reshape(-1, 4, 4)
+    points = hou.Geometry()
+    points.createPoints(((0.0, 0.0, 0.0),) * len(matrices))
+    points.setPointFloatAttribValuesFromString(
+        "P", numpy.ascontiguousarray(matrices[:, 3, :3]).tobytes())
+    points.addAttrib(hou.attribType.Point, "transform", (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+    points.setPointFloatAttribValuesFromString(
+        "transform", numpy.ascontiguousarray(matrices[:, :3, :3]).tobytes())
+    return _verb("copytopoints::2.0", {}, geo, points)
+
+
+def _box_copies(lo, hi):
+    """Boxes as polygons. lo, hi: n-by-3."""
+    import numpy
+    lo = numpy.asarray(lo, dtype=numpy.float64).reshape(-1, 3)
+    hi = numpy.asarray(hi, dtype=numpy.float64).reshape(-1, 3)
+    matrices = numpy.zeros((len(lo), 4, 4))
+    for axis in range(3):
+        matrices[:, axis, axis] = numpy.maximum(hi[:, axis] - lo[:, axis], 1e-6)
+    matrices[:, 3, :3] = (lo + hi) / 2.0
+    matrices[:, 3, 3] = 1.0
+    return _copies(_verb("box", {"size": (1.0, 1.0, 1.0)}), matrices)
+
+
+###### Point instancers
+
+def _placed(instancer, at):
+    """The instances a point instancer shows: the prototype each one is of,
+    its matrix (from the prototype's own space to the instancer's), and the
+    prototypes' paths. None when it shows nothing."""
+    import numpy
+    indices = numpy.array(instancer.GetProtoIndicesAttr().Get(at) or (), dtype=numpy.int64)
+    mask = instancer.ComputeMaskAtTime(at)
+    if len(mask) == len(indices) and len(mask):
+        indices = indices[numpy.array(mask, dtype=bool)]
+    xforms = numpy.array(instancer.ComputeInstanceTransformsAtTime(at, at) or (),
+                         dtype=numpy.float64).reshape(-1, 4, 4)
+    if not len(indices) or len(xforms) != len(indices):
+        return None
+    return indices, xforms, [str(path) for path in instancer.GetPrototypesRel().GetTargets()]
+
+
+def _instance_boxes(prim, placed, bounds, transforms, weigh):
+    """For every instance in placed: its world box (lo and hi, n-by-3), about
+    how many polygons it is, and whether there is anything to it."""
+    import numpy
+    indices, xforms, targets = placed
+    stage = prim.GetStage()
+    outer = numpy.array(transforms.GetLocalToWorldTransform(prim), dtype=numpy.float64)
+    lo, hi = numpy.zeros((len(indices), 3)), numpy.zeros((len(indices), 3))
+    weight, real = numpy.zeros(len(indices)), numpy.zeros(len(indices), dtype=bool)
+    for number, target in enumerate(targets):
+        root = stage.GetPrimAtPath(target)
+        which = numpy.nonzero(indices == number)[0]
+        if not root or not len(which):
+            continue
+        # The prototype's box comes with a matrix of its own: its corners
+        # are taken through it, not the looser box around them.
+        local = bounds.ComputeUntransformedBound(root)
+        if local.GetRange().IsEmpty():
+            continue
+        low, high = local.GetRange().GetMin(), local.GetRange().GetMax()
+        corners = numpy.array([(x, y, z, 1.0) for x in (low[0], high[0])
+                               for y in (low[1], high[1]) for z in (low[2], high[2])]
+                              ) @ numpy.array(local.GetMatrix(), dtype=numpy.float64)
+        for start in range(0, len(which), 200_000):
+            part = which[start:start + 200_000]
+            world = numpy.einsum("kj,njl->nkl", corners, xforms[part] @ outer)[:, :, :3]
+            lo[part], hi[part] = world.min(axis=1), world.max(axis=1)
+        weight[which], real[which] = max(weigh(root), 1.0), True
+    return lo, hi, weight, real
+
+
+def _expand(stage, placed, outer, at, transforms, pieces: dict, depth: int = 0) -> None:
+    """Where every prototype's geometry goes, instancers inside prototypes
+    opened too. outer: matrices (k-by-4-by-4) from the instancer's space to
+    the world, one per place the instancer itself stands. pieces[path] gets
+    matrices that take the prototype at that path, as the stage holds it in
+    world space, to each of its instances."""
+    import numpy
+    from pxr import Usd, UsdGeom
+    indices, xforms, targets = placed
+    for number, target in enumerate(targets):
+        chosen = xforms[indices == number]
+        root = stage.GetPrimAtPath(target)
+        if not len(chosen) or not root:
+            continue
+        try:
+            back = numpy.linalg.inv(
+                numpy.array(transforms.GetLocalToWorldTransform(root), dtype=numpy.float64))
+        except numpy.linalg.LinAlgError:
+            continue                        # scaled to nothing
+        combined = (chosen[:, None] @ outer[None]).reshape(-1, 4, 4)
+        pieces.setdefault(target, []).append(back @ combined)
+        walk = iter(Usd.PrimRange(root, Usd.TraverseInstanceProxies()))
+        for part in walk:
+            if part.IsA(UsdGeom.PointInstancer):
+                walk.PruneChildren()
+                inner = _placed(UsdGeom.PointInstancer(part), at) if depth < 8 else None
+                if inner is not None:
+                    here = numpy.array(transforms.GetLocalToWorldTransform(part),
+                                       dtype=numpy.float64) @ back
+                    _expand(stage, inner, here @ combined, at, transforms, pieces, depth + 1)
 
 
 def _polygons(geo):
@@ -396,14 +574,25 @@ def _read_obj(subject: str) -> dict | None:
     now = whole = _union(parts)
     moving = None
     if any(node.isTimeDependent() or sop.isTimeDependent() for node, sop in pairs):
-        whole, moving, said = _over_time(now, box_at)
+        whole, moving, said = _over_time(now, box_at, any(
+            sop.isTimeDependent() and _simulated(sop) for _, sop in pairs))
         if said:
             notes.append(said)
     mine = {node.path() for node, _ in pairs}
     caster = _Caster(unit)
+    everything, domes = [whole], []
     for path, (node, geo) in shown.items():
-        caster.add(_polygons(geo), node.worldTransform(), path in mine)
-    everything = [_geo_box(geo, node.worldTransform()) for node, geo in shown.values()] + [whole]
+        matrix = node.worldTransform()
+        box = _geo_box(geo, matrix)
+        everything.append(box)
+        if path not in mine and _around(box, whole) and _sky_dome(
+                _world_points(geo, matrix), *whole):
+            domes.append(path)
+            continue
+        caster.add(_polygons(geo), matrix, path in mine,
+                   path not in mine and _worn(box, now))
+    if domes:
+        notes.append(DOME.format(names=", ".join(sorted(domes))))
     others = [node for node in headless_capture._objects() if not _is_rig(node)]
     return {
         "context": "obj", "unit": unit, "notes": notes, "guessed": guessed, "moving": moving,
@@ -442,7 +631,172 @@ def _walk(stage):
             walk.PruneChildren()
 
 
+def _stage_polygons(caster, base, stage, at, boxes, weights, instanced, instancers, mine,
+                    whole, bounds, transforms, faces, now=None) -> str:
+    """Give the caster the stage as polygons; returns what to say when not
+    all of it could be.
+
+    Rays need polygons, and a stage can hold more of them than fit in
+    memory. So everything is taken nearest the subject first. A plain mesh
+    is opened whatever its size (the scene holds it already), up to PRIMS of
+    them, since opening a prim costs time and memory of its own. Instanced
+    things, each instance of a point instancer on its own, are opened while
+    POLYGONS lasts. What is not opened is met as its box, up to BOXES of
+    them, and what is left beyond that is far off and left out."""
+    import numpy
+    from pxr import UsdGeom
+
+    low, high = numpy.array(whole[0]), numpy.array(whole[1])
+
+    def away(lo, hi):
+        gap = numpy.maximum(numpy.maximum(lo - high, low - hi), 0.0)
+        return numpy.sqrt((gap * gap).sum(axis=1))
+
+    # One row per prim, then one per instance of every point instancer.
+    instancers = [path for path in instancers if path in boxes]
+    single = [path for path in boxes if path not in set(instancers)]
+    lo = [numpy.array([boxes[path][0] for path in single], dtype=float).reshape(-1, 3)]
+    hi = [numpy.array([boxes[path][1] for path in single], dtype=float).reshape(-1, 3)]
+    weight = [numpy.array([weights[path] for path in single], dtype=float)]
+    plain = [numpy.array([path not in instanced for path in single], dtype=bool)]
+    owned = [numpy.array([path in mine for path in single], dtype=bool)]
+    worn = [numpy.array([path not in mine and _worn(boxes[path], now or whole)
+                         for path in single], dtype=bool)]
+    group = [numpy.zeros(len(single), dtype=numpy.int64)]
+    index = [numpy.arange(len(single))]
+    read = []
+    for path in instancers:
+        prim = stage.GetPrimAtPath(path)
+        placed = _placed(UsdGeom.PointInstancer(prim), at)
+        if placed is None:
+            continue
+        box_lo, box_hi, heavy, real = _instance_boxes(prim, placed, bounds, transforms, faces)
+        which = numpy.nonzero(real)[0]
+        read.append((prim, placed))
+        lo.append(box_lo[which])
+        hi.append(box_hi[which])
+        weight.append(heavy[which])
+        plain.append(numpy.zeros(len(which), dtype=bool))
+        owned.append(numpy.full(len(which), path in mine, dtype=bool))
+        worn.append(numpy.zeros(len(which), dtype=bool))
+        group.append(numpy.full(len(which), len(read), dtype=numpy.int64))
+        index.append(which)
+    lo, hi, weight, plain, owned, worn, group, index = (
+        numpy.concatenate(column)
+        for column in (lo, hi, weight, plain, owned, worn, group, index))
+
+    order = numpy.argsort(away(lo, hi), kind="stable")
+    plain_, prim_, weight_ = plain[order], (group == 0)[order], weight[order]
+    turn = numpy.cumsum(prim_)              # prims are opened one by one
+    left = POLYGONS - weight_[plain_ & (turn <= PRIMS)].sum()
+    fits = plain_ | (weight_ <= left)
+    spent = numpy.cumsum(numpy.where(fits & ~plain_, weight_, 0.0))
+    turn = numpy.cumsum(fits & prim_)
+    opened_ = fits & (plain_ | (spent <= left)) & (~prim_ | (turn <= PRIMS))
+    rank = numpy.cumsum(~opened_)
+    opened = numpy.zeros(len(order), dtype=bool)
+    boxed = numpy.zeros(len(order), dtype=bool)
+    opened[order] = opened_
+    boxed[order] = ~opened_ & (rank <= BOXES)
+    dropped = int((~opened_ & (rank > BOXES)).sum())
+
+    pieces: dict = {False: {}, True: {}}
+    for number, (prim, placed) in enumerate(read, 1):
+        chosen = index[(group == number) & opened]
+        if len(chosen):
+            outer = numpy.array(transforms.GetLocalToWorldTransform(prim), dtype=numpy.float64)
+            _expand(stage, (placed[0][chosen], placed[1][chosen], placed[2]), outer[None], at,
+                    transforms, pieces[str(prim.GetPath()) in mine])
+    roots = {root: number for number, root in
+             enumerate(sorted(set(pieces[False]) | set(pieces[True])), 1)}
+    part_of = {single[row]: 2 if owned[row] else 3 if worn[row] else 1
+               for row in numpy.nonzero(opened & (group == 0))[0]}
+    held: dict = {}
+
+    def holder(path: str) -> int:
+        """The prototype the prim at this path is part of: the nearest one
+        above it with no instancer between (that one's own are its own)."""
+        if path not in held:
+            prim = stage.GetPrimAtPath(path) if path else None
+            if not prim or prim.IsA(UsdGeom.PointInstancer):
+                held[path] = 0
+            elif path in roots:
+                held[path] = roots[path]
+            else:
+                held[path] = holder(path.rsplit("/", 1)[0])
+        return held[path]
+
+    def shown(path: str) -> bool:
+        seen = UsdGeom.Imageable(stage.GetPrimAtPath(path))
+        return (seen.ComputePurpose() not in (UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide)
+                and seen.GetVisibilityAttr().Get(at) != UsdGeom.Tokens.invisible)
+
+    made: dict = {False: [], True: [], "worn": []}
+    with hou.undos.disabler():
+        loader = hou.node("/obj").createNode("geo", PREFIX + "probe")
+        try:
+            source = loader.createNode("lopimport")
+            _set(source, {"loppath": base.path(), "primpattern": "%type:Boundable"})
+            packed = hou.Geometry(source.geometry())
+            # One packed piece per prim. part: 1 scenery, 2 the subject's, 3
+            # worn by it, 0 not opened (hidden, a guide, a class, an earlier
+            # rig's, boxed).
+            # piece: the prototype it is geometry of, when that is wanted.
+            paths = packed.primStringAttribValues("path")
+            packed.addAttrib(hou.attribType.Prim, "part", 0)
+            packed.addAttrib(hou.attribType.Prim, "piece", 0)
+            packed.setPrimIntAttribValues("part", [part_of.get(path, 0) for path in paths])
+            packed.setPrimIntAttribValues("piece", [
+                number if number and shown(path) else 0
+                for path, number in ((path, holder(path) if roots else 0) for path in paths)])
+
+            def only(source, test: str):
+                return _verb("blast", {"group": test, "grouptype": 4, "negate": 1}, source)
+
+            def polygons(pieces_):
+                return _verb("unpackusd::2.0", {"output": 1, "limititerations": 0}, pieces_)
+
+            # Two geometries, the subject's and the rest, so no ray has to
+            # be walked through the subject surface by surface.
+            for part, own in ((1, False), (2, True), (3, "worn")):
+                piece = only(packed, f"@part=={part}")
+                if piece.intrinsicValue("primitivecount"):
+                    made[own].append(polygons(piece))
+            prototypes = only(packed, "@piece>0") if roots else None
+            for root, number in roots.items():
+                piece = only(prototypes, f"@piece=={number}")
+                if not piece.intrinsicValue("primitivecount"):
+                    continue
+                geo = _bare(polygons(piece))
+                for own in (False, True):
+                    if root in pieces[own]:
+                        made[own].append(_copies(geo, numpy.concatenate(pieces[own][root])))
+        finally:
+            loader.destroy()
+    for own in (False, True, "worn"):
+        rows = boxed & (worn if own == "worn" else (owned == own) & ~worn)
+        if rows.any():
+            made[own].append(_box_copies(lo[rows], hi[rows]))
+        if made[own]:
+            whole_geo = made[own][0]
+            for more in made[own][1:]:
+                whole_geo.merge(more)
+            if whole_geo.intrinsicValue("primitivecount"):
+                caster.add(whole_geo, hou.hmath.identityTransform(), own is True,
+                           own == "worn")
+
+    count = int(boxed.sum())
+    if not count and not dropped:
+        return ""
+    return (f"The stage is heavy (about {int(float(f'{sum(weights.values()):.2g}')):,} polygons in "
+            f"{len(order):,} prims and instances): the ground and what blocks the view were "
+            f"looked for against the nearest of it, with {count:,} thing{'s' * (count != 1)} "
+            "farther off met as " + ("their boxes" if count != 1 else "its box")
+            + (f" and {dropped:,} beyond those left out" if dropped else "") + ".")
+
+
 def _read_stage(base, subject: str) -> dict | None:
+    import numpy
     from pxr import Usd, UsdGeom, UsdLux, UsdRender
     stage = base.stage()
     if stage is None:
@@ -466,24 +820,42 @@ def _read_stage(base, subject: str) -> dict | None:
         return (UsdGeom.BBoxCache(at, [UsdGeom.Tokens.default_, UsdGeom.Tokens.render]),
                 UsdGeom.XformCache(at))
 
-    def faces(prim) -> float:
-        """About how many polygons the prim is when opened for rays."""
+    weighed: dict = {}
+
+    def own(prim) -> float:
+        """About how many polygons the prim itself is when opened for rays."""
         if prim.IsA(UsdGeom.Mesh):
             counts = UsdGeom.Mesh(prim).GetFaceVertexCountsAttr().Get(time_now)
             return float(len(counts)) if counts is not None else 0.0
+        return 100.0 if prim.IsA(UsdGeom.Gprim) else 0.0
+
+    def faces(prim) -> float:
+        """The same for the prim and all under it. An instancer inside a
+        prototype counts once for every instance of that prototype, however
+        deep, and every instance counts for at least one polygon."""
+        path = str(prim.GetPath())
+        if path in weighed:
+            return weighed[path]
+        weighed[path] = 0.0                 # a prototype that holds itself
         if prim.IsA(UsdGeom.PointInstancer):
             instancer = UsdGeom.PointInstancer(prim)
-            each = [sum(faces(part) for part in Usd.PrimRange(stage.GetPrimAtPath(target),
-                                                              Usd.TraverseInstanceProxies())
-                        if part.IsA(UsdGeom.Gprim))
-                    for target in instancer.GetPrototypesRel().GetTargets()]
-            return (len(instancer.GetProtoIndicesAttr().Get(time_now) or ())
-                    * sum(each) / max(len(each), 1))
-        return 100.0
+            each = [max(faces(root), 1.0) if root else 0.0
+                    for root in (stage.GetPrimAtPath(target)
+                                 for target in instancer.GetPrototypesRel().GetTargets())]
+            indices = numpy.array(instancer.GetProtoIndicesAttr().Get(time_now) or (),
+                                  dtype=numpy.int64)
+            indices = indices[(indices >= 0) & (indices < len(each))]
+            total = float(numpy.bincount(indices, minlength=len(each)) @ numpy.array(each)
+                          ) if len(each) else 0.0
+        else:
+            total = own(prim) + sum(
+                faces(child) for child in prim.GetFilteredChildren(Usd.TraverseInstanceProxies()))
+        weighed[path] = total
+        return total
 
     bounds, transforms = caches(time_now)
     boxes, lights, cameras, settings = {}, [], [], []
-    weights, instanced = {}, set()
+    weights, instanced, instancers = {}, set(), []
     for prim in _walk(stage):
         path = str(prim.GetPath())
         if from_rig(path):
@@ -504,9 +876,13 @@ def _read_stage(base, subject: str) -> dict | None:
         box = prim_box(prim, time_now, bounds, transforms)
         if box is not None:
             boxes[path] = box
-            weights[path] = faces(prim)
-            if prim.IsInstanceProxy() or prim.IsA(UsdGeom.PointInstancer):
-                instanced.add(path)
+            if prim.IsA(UsdGeom.PointInstancer):
+                weights[path] = faces(prim)
+                instancers.append(path)
+            else:
+                weights[path] = own(prim)
+                if prim.IsInstanceProxy():
+                    instanced.add(path)
     if not boxes:
         return None
     if UsdGeom.GetStageUpAxis(stage) != UsdGeom.Tokens.y:
@@ -545,74 +921,45 @@ def _read_stage(base, subject: str) -> dict | None:
     moving = None
     # Only a stage that holds animation is looked at over time.
     if cooks or any(layer.ListAllTimeSamples() for layer in stage.GetUsedLayers()):
-        whole, moving, said = _over_time(now, box_at)
+        # What the nodes cook may be a simulation brought in: forwards only.
+        whole, moving, said = _over_time(now, box_at, cooks)
         if said:
             notes.append(said)
 
-    # Rays need polygons, and a stage of instances can be more of them than
-    # fit in memory. Past a budget, instanced things are met as their boxes,
-    # the ones farthest from the subject first; a plain mesh is always opened.
-    mine, boxed = set(names), set()
-    if sum(weights.values()) > POLYGONS:
-        def away(path) -> float:
-            lo, hi = boxes[path]
-            return sum(max(lo[i] - whole[1][i], whole[0][i] - hi[i], 0.0) ** 2 for i in range(3))
-
-        left = POLYGONS
-        for path in sorted(boxes, key=away):
-            if path in instanced and weights[path] > min(left, POLYGONS / 4.0):
-                boxed.add(path)
-            else:
-                left -= weights[path]
-        if boxed:
-            notes.append(
-                f"The stage is heavy (about {sum(weights.values()) / 1e6:.0f} million polygons): "
-                f"{len(boxed)} instanced things, the farthest from the subject, were met as "
-                "their boxes when looking for the ground and for what blocks the view.")
+    # A sky dome is no wall and no roof: it is kept out of the rays.
+    domes = []
+    for path, box in boxes.items():
+        if not _around(box, whole) or path in names or path in instancers:
+            continue
+        prim = stage.GetPrimAtPath(path)
+        matrix = numpy.array(transforms.GetLocalToWorldTransform(prim), dtype=numpy.float64)
+        points = None
+        if prim.IsA(UsdGeom.Sphere):
+            radius = UsdGeom.Sphere(prim).GetRadiusAttr().Get(time_now) or 1.0
+            points = radius * numpy.array([
+                (math.sin(a) * math.cos(e), math.sin(e), math.cos(a) * math.cos(e))
+                for a in (math.radians(turn) for turn in range(0, 360, 45))
+                for e in (math.radians(lift) for lift in (-60, -20, 20, 60))])
+        elif prim.IsA(UsdGeom.PointBased):
+            points = UsdGeom.PointBased(prim).GetPointsAttr().Get(time_now)
+        if points is not None and len(points) and _sky_dome(
+                numpy.asarray(points, dtype=numpy.float64) @ matrix[:3, :3] + matrix[3, :3],
+                *whole):
+            domes.append(path)
+    if domes:
+        notes.append(DOME.format(names=", ".join(sorted(domes))))
+    solid = {path: box for path, box in boxes.items() if path not in domes}
 
     caster = _Caster(unit)
-    with hou.undos.disabler():
-        loader = hou.node("/obj").createNode("geo", PREFIX + "probe")
-        try:
-            source = loader.createNode("lopimport")
-            _set(source, {"loppath": base.path(),
-                          "primpattern": "%type:Boundable - %descendants(%type:PointInstancer)"})
-            packed = hou.Geometry(source.geometry())
-            # One packed piece per prim. 1: scenery. 2: the subject's. 0: not
-            # rendered (hidden, a guide, a class, an earlier rig's), or met as a box.
-            packed.addAttrib(hou.attribType.Prim, "part", 0)
-            packed.setPrimIntAttribValues("part", [
-                0 if path not in boxes or path in boxed else 2 if path in mine else 1
-                for path in packed.primStringAttribValues("path")])
-            entries = []
-            for path in sorted(boxed):
-                prim = stage.GetPrimAtPath(path)
-                if prim.IsA(UsdGeom.PointInstancer):
-                    instancer = UsdGeom.PointInstancer(prim)
-                    count = len(instancer.GetProtoIndicesAttr().Get(time_now) or ())
-                    chosen = list(range(0, count, max(1, math.ceil(count / BOXES))))
-                    for box in bounds.ComputePointInstanceWorldBounds(instancer, chosen):
-                        aligned = box.ComputeAlignedRange()
-                        entries.append((path, tuple(aligned.GetMin()), tuple(aligned.GetMax())))
-                else:
-                    entries.append((path,) + tuple(boxes[path]))
-            # Two geometries, the subject's and the rest, so no ray has to
-            # be walked through the subject surface by surface.
-            for part, own in ((1, False), (2, True)):
-                piece = _verb("blast", {"group": f"@part=={part}", "grouptype": 4, "negate": 1},
-                              packed)
-                geo = (_verb("unpackusd::2.0", {"output": 1, "limititerations": 0}, piece)
-                       if piece.intrinsicValue("primitivecount") else hou.Geometry())
-                met = [entry for entry in entries if (entry[0] in mine) == own]
-                if met:
-                    geo.merge(_box_polygons(met))
-                if geo.intrinsicValue("primitivecount"):
-                    caster.add(geo, hou.hmath.identityTransform(), own)
-        except Exception:
-            notes.append("The stage could not be turned into polygons to look for the ground "
-                         "and for what blocks the view: both went unchecked.")
-        finally:
-            loader.destroy()
+    try:
+        said = _stage_polygons(caster, base, stage, time_now, solid, weights, instanced,
+                               instancers, set(names), whole, bounds, transforms, faces, now)
+        if said:
+            notes.append(said)
+    except Exception:
+        caster.parts = []
+        notes.append("The stage could not be turned into polygons to look for the ground "
+                     "and for what blocks the view: both went unchecked.")
 
     return {
         "context": "solaris", "unit": unit, "notes": notes, "guessed": guessed,
@@ -672,7 +1019,7 @@ def _keep() -> dict:
             continue
         rig = [node for node in net.children() if _is_rig(node)]
         if rig:
-            handle, path = tempfile.mkstemp(suffix=".cpio")
+            handle, path = tempfile.mkstemp(prefix=f"look_rig_{os.getpid()}_", suffix=".cpio")
             os.close(handle)
             net.saveItemsToFile(rig, path)
             kept["rigs"].append((net.path(), path))
@@ -757,12 +1104,12 @@ def _obj_rig(plan: dict, made: list, lights: list) -> None:
         light("envlight", "sky", {"light_intensity": 1.0, "light_color": CLOUD}, kind="sky")
     else:
         night = lighting == "night"
-        towards = look_rig.towards_sun(camera["sun_azimuth"], recipe["altitude"])
+        towards = look_rig.towards_sun(camera["sun_azimuth"], plan["sun_altitude"])
         power = MOON if night else SUN
         light("hlight", "moon" if night else "sun", {
             "light_type": "distant", "r": look_rig.aim(tuple(-v for v in towards)),
             "light_intensity": power,
-            "light_color": (0.6, 0.7, 1.0) if night else look_rig.sun_colour(recipe["altitude"])},
+            "light_color": (0.6, 0.7, 1.0) if night else look_rig.sun_colour(plan["sun_altitude"])},
             kind="moon" if night else "sun")
         light("envlight", "sky", {"light_intensity": power / 2.0 ** recipe["fill_stops"],
                                   "light_color": NIGHT_BLUE if night else SKY_BLUE}, kind="sky")
@@ -824,7 +1171,7 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
         light("domelight", "ambient", {"primpath": "/lights/look_ambient", intensity: 0.05},
               kind="ambient")
     elif lighting == "night":
-        towards = look_rig.towards_sun(camera["sun_azimuth"], recipe["altitude"])
+        towards = look_rig.towards_sun(camera["sun_azimuth"], plan["sun_altitude"])
         light("distantlight", "moon", {
             "primpath": "/lights/look_moon", intensity: MOON,
             "r": look_rig.aim(tuple(-v for v in towards)),
@@ -839,7 +1186,8 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
             stops = OVERCAST_STOPS
             sky.update(enablesun=0, exposure=stops)
         else:
-            sky.update(solar_altitude=recipe["altitude"], solar_azimuth=camera["sun_azimuth"])
+            sky.update(solar_altitude=plan["sun_altitude"],
+                       solar_azimuth=camera["sun_azimuth"])
         node = light("karmaphysicalsky", "sky", sky,
                      kind="physical sky" + ("" if lighting == "overcast" else " and its sun"))
         if lighting != "overcast":
@@ -877,6 +1225,10 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
 
 ###### workflow.setup_look_rig
 
+EYE = 1.5                       # metres above the ground a view is checked from
+OTHER_SUNS = (50.0, 70.0, 12.0)  # sun heights tried when the asked one is shaded
+
+
 def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
           ground: str) -> dict:
     """Work the shot out from what was read. Touches nothing."""
@@ -889,10 +1241,12 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     # its top, for the other surface nearest its base. A boulder can be deep
     # in the ground, and a tower can go up through a canopy, which does not
     # hold it. Something in the subject's top quarter (a hat, a lid) holds it
-    # only when it goes on beyond the subject, as ground does.
+    # only when it goes on beyond the subject, as ground does. What lies far
+    # under it (the bottom of a backdrop, a valley floor) does not hold it.
     caster.through_subject = True
     height = size[1]
     slack = max(0.05 * height, 0.02)
+    deep = lo[1] - max(20.0 * height, 50.0)
     middle = ((lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0)
     out = (max(0.2 * size[0], 0.5), max(0.2 * size[2], 0.5))
     beyond = sum(
@@ -903,9 +1257,10 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     ceiling = hi[1] - 0.02 * height if embedded else lo[1] + 0.75 * height
     spots = [(lo[0] + size[0] * a, lo[2] + size[2] * b)
              for a, b in ((0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75))]
-    gaps, faces = [], []
+    gaps = []
     for x, z in spots:
-        under = [surface for surface in caster.below(x, z, hi[1] + 1e-3) if surface[0] <= ceiling]
+        under = [surface for surface in caster.below(x, z, hi[1] + 1e-3)
+                 if deep <= surface[0] <= ceiling]
         # Ground faces up. A surface seen from behind counts when no ground
         # holds the subject there (the floor of a room that is one shell).
         nearest = None
@@ -915,45 +1270,57 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                 if lo[1] - nearest[0] <= slack:
                     break
         gaps.append(None if nearest is None else lo[1] - nearest[0])
-        faces.append(None if nearest is None else nearest[1])
     standing = look_rig.stands_on(gaps, height, lo[1])
 
     # A terrain is its own ground. Its own top surface is sampled to tell it
-    # from a row of houses and from a building; an aircraft overhead and a
-    # warehouse on a wider ground are as wide and low, and are not terrain.
-    tops = None
+    # from a row of houses and from a building, and followed along two lines
+    # for sheer steps, which streets between buildings have and land has not.
+    tops, cliffs = None, 0
     wide, narrow = max(size[0], size[2]), min(size[0], size[2])
     if caster.has_subject() and wide >= 20.0 and narrow >= 0.25 * wide:
-        tops = []
-        for a in (0.1, 0.3, 0.5, 0.7, 0.9):
-            for b in (0.1, 0.3, 0.5, 0.7, 0.9):
-                own = caster.below(lo[0] + size[0] * a, lo[2] + size[2] * b, hi[1] + 1e-3, own=True)
-                tops.append(max(level for level, _ in own) if own else None)
-    terrain = (look_rig.is_terrain(size, tops, lo[1]) and standing != "air"
-               and not (standing == "ground" and embedded)
+        def top_at(a: float, b: float):
+            # From well above it: a ray that starts on a surface misses it.
+            own = caster.below(lo[0] + size[0] * a, lo[2] + size[2] * b, hi[1] + 1.0, own=True)
+            return max(level for level, _ in own) if own else None
+
+        tops = [top_at(a, b) for a in (0.1, 0.3, 0.5, 0.7, 0.9) for b in (0.1, 0.3, 0.5, 0.7, 0.9)]
+        sheer = max(2.0, 0.1 * height)
+        for along in (0, 2):
+            def on_line(share: float):
+                return top_at(share, 0.37) if along == 0 else top_at(0.63, share)
+
+            shares = [0.05 + 0.9 * i / 63.0 for i in range(64)]
+            line = [on_line(share) for share in shares]
+            for i in range(63):
+                near, far = (shares[i], line[i]), (shares[i + 1], line[i + 1])
+                # A wall keeps its height however close the two sides are
+                # looked at; a steep slope does not.
+                for _ in range(6):
+                    if near[1] is None or far[1] is None or abs(near[1] - far[1]) <= sheer:
+                        break
+                    half = (near[0] + far[0]) / 2.0
+                    between = (half, on_line(half))
+                    if between[1] is None:
+                        break
+                    near, far = ((near, between) if abs(near[1] - between[1])
+                                 >= abs(between[1] - far[1]) else (between, far))
+                else:
+                    cliffs += 1
+    terrain = (look_rig.is_terrain(size, tops, lo[1], cliffs)
                and (tops is not None or read["flat"]))
     caster.through_subject = not terrain
     if terrain:
         standing = "itself"
     airborne = standing == "air"
-    level, facing = lo[1], True             # the level it stands on, and which way that faces
+    level = lo[1]                           # the level it stands on
     if standing == "ground":
-        held = sorted((gap, up) for gap, up in zip(gaps, faces) if gap is not None and gap <= slack)
-        level = max(lo[1], lo[1] - held[len(held) // 2][0])
-        facing = sum(1 for _, up in held if up) * 2 >= len(held)
+        held = sorted(gap for gap in gaps if gap is not None and gap <= slack)
+        level = max(lo[1], lo[1] - held[len(held) // 2])
     add_ground = ground == "yes" or (ground == "auto" and standing == "nothing")
     ground_y = None
     if add_ground:
         # A hair under a floor that is already there, so the two do not flicker.
         ground_y = level - (max(1e-3, 1e-3 * height) if standing in ("ground", "itself") else 0.0)
-
-    top = read["scene"][1][1] + 1.0
-
-    def ground_at(x: float, z: float):
-        surfaces = caster.below(x, z, top)
-        if ground_y is not None:
-            surfaces.append((ground_y, facing))
-        return _ground(surfaces, level, terrain, facing)
 
     # What shows: a subject sunk in the ground is framed from the ground up,
     # from the lowest ground under it (on a slope its downhill side shows).
@@ -966,62 +1333,123 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
         (now_hi[0] - now_lo[0], max(now_hi[1] - max(now_lo[1], shown_lo[1]), 1e-6),
          now_hi[2] - now_lo[2]))
 
-    def place(side: float, **more):
-        return look_rig.place_camera(shown_lo, hi, chosen_shot, side, scene=read["scene"],
-                                     ground_at=None if airborne else ground_at,
-                                     airborne=airborne, within=terrain, **more)
-
     # What the camera must see: points inside the framed part of what shows.
     flo, fhi, _ = look_rig.framed_box(shown_lo, hi, chosen_shot)
     seen = look_rig.sight_points(flo, fhi)
+    top = read["scene"][1][1] + 1.0
+
+    def ground_at(x: float, z: float):
+        """The ground a camera at (x, z) stands on. On land that is the
+        subject, its own top. Otherwise the surface at or under the level
+        the subject stands on from which the subject is seen: not a roof or
+        a deck over that spot, not a canopy, and not the inside of a solid.
+        Where none sees it (a wall is in the way), the ground still."""
+        if terrain:
+            own = caster.below(x, z, top, own=True)
+            if ground_y is not None:
+                own.append((ground_y, True))
+            heights = [surface[0] for surface in own if surface[1]] or [s[0] for s in own]
+            return max(heights) if heights else None
+        surfaces = caster.below(x, z, top)
+        if ground_y is not None:
+            surfaces.append((ground_y, True))
+        if not surfaces:
+            return None
+
+        def sees(surface) -> bool:
+            return not caster.blocked((x, surface[0] + EYE, z), seen[0])
+
+        low = sorted((s for s in surfaces if s[0] <= level + slack), key=lambda s: -s[0])
+        high = sorted((s for s in surfaces if s[0] > level + slack), key=lambda s: s[0])
+        for group in (low, high):
+            for facing in (True, False):
+                for surface in group:
+                    if surface[1] == facing and sees(surface):
+                        return surface[0]
+            if group is low:
+                for surface in low:
+                    if surface[1]:
+                        return surface[0]   # the ground on the far side of a wall
+        return (low or high)[0][0]
+
+    def place(side: float, **more):
+        return look_rig.place_camera(shown_lo, hi, chosen_shot, side, scene=read["scene"],
+                                     ground_at=None if airborne else ground_at,
+                                     airborne=airborne, **more)
 
     def hidden(camera: dict) -> bool:
         blocked = [caster.blocked(camera["position"], point) for point in seen]
         return blocked[0] or sum(blocked) * 2 >= len(seen)
 
-    camera = place(view_from)
-    enclosed = False
-    if not terrain:
-        # A room has walls round the subject, cover over it and space to
-        # stand between them and it; a shell wrapped round the subject, a
-        # canopy over it, a crowd or a wood around it is not one. Whether the
-        # first camera happens to see the subject does not decide it.
-        room = {}
-        if _inside(caster, seen[0], max(20.0 * max(size), 50.0)):
-            for turn in (0.0,) + SIDES:
-                side = math.radians(view_from + turn)
-                clear = caster.free(seen[0], (math.sin(side), 0.0, math.cos(side)))
-                if clear is not None:
-                    room[view_from + turn] = clear
-        footprint = math.hypot(fhi[0] - flo[0], fhi[2] - flo[2]) / 2.0
-        enclosed = bool(room) and max(room.values()) * 0.85 >= 2.0 * footprint
-        if enclosed:
-            moved = hidden(camera)
-            if moved:
-                # The asked side if the subject shows from there, else the roomiest.
-                for side in sorted(room, key=lambda side: (side != view_from, -room[side])):
-                    camera = place(side, max_distance=room[side] * 0.85)
-                    if not hidden(camera):
-                        break
-                else:
-                    best = max(room, key=room.get)
-                    camera = place(best, max_distance=room[best] * 0.85)
-            notes.append(
-                "The subject is enclosed (walls around it and cover overhead)"
-                + (f": the camera stands inside, {camera['distance']:.2f} m from it with a "
-                   f"{camera['focal']:g} mm lens"
-                   + (", and that is too near to hold all of it" if camera["cut"] else "")
-                   if moved else "")
-                + ". A sun and sky outside reach it only through openings: light an "
-                "interior through its windows or with its own lamps.")
-        elif hidden(camera):
-            for turn in SIDES:
-                other = place(view_from + turn)
-                if not hidden(other):
-                    camera = other
-                    notes.append(f"The view from {view_from:g} degrees was blocked by other "
-                                 f"geometry: the camera stands at {view_from + turn:g} instead.")
+    inside = False
+    if terrain:
+        # On the land, looking across it: from the asked side if the view
+        # is open there, else from the first side where it is, else from
+        # where it is longest (a camera facing a slope sees only the slope).
+        camera, best = None, -1.0
+        for turn in (0.0,) + SIDES:
+            for share in (0.8, 0.6, 0.4):
+                tried = place(view_from + turn, within=share)
+                if tried["ground_under_camera"] is None:
+                    continue
+                clear = caster.free(tried["position"], tried["forward"])
+                reach = tried["distance"] if clear is None else min(clear, tried["distance"])
+                enough = reach >= min(tried["distance"], max(10.0, 0.1 * tried["distance"]))
+                if enough or reach > best + 1e-6:
+                    camera, best = tried, reach
+                if enough:
                     break
+            else:
+                continue
+            break
+        if camera is None:
+            camera = place(view_from, within=0.8)
+        elif best < min(camera["distance"], max(10.0, 0.1 * camera["distance"])):
+            notes.append("The view across the land is short from every place tried (clear for "
+                         f"{best:.3g} m: a slope, or things on it, are in the way): move the "
+                         "camera by hand.")
+        elif camera["view_from"] != view_from:
+            notes.append(f"From {view_from:g} degrees the land rises in front of the camera: "
+                         f"it stands at {camera['view_from']:g} instead.")
+    else:
+        camera = place(view_from)
+    if not terrain and hidden(camera):
+        for turn in SIDES:
+            other = place(view_from + turn)
+            if not hidden(other):
+                camera = other
+                notes.append(f"The view from {view_from:g} degrees was blocked by other "
+                             f"geometry: the camera stands at {view_from + turn:g} instead.")
+                break
+        else:
+            # Hidden from every side: walls, or things all round it. The
+            # camera comes in nearer than they are, where there is space to
+            # stand between them and the subject.
+            footprint = math.hypot(fhi[0] - flo[0], fhi[2] - flo[2]) / 2.0
+            room = {}
+            for turn in (0.0,) + SIDES:
+                angle = math.radians(view_from + turn)
+                clear = caster.free(seen[0], (math.sin(angle), 0.0, math.cos(angle)))
+                if clear is not None and clear * 0.85 >= 2.0 * footprint:
+                    room[view_from + turn] = clear * 0.85
+            # The asked side if the subject shows from there, else the roomiest.
+            order = sorted(room, key=lambda side: (side != view_from, -room[side]))
+            for side in order:
+                near = place(side, max_distance=room[side])
+                if not hidden(near):
+                    camera, inside = near, True
+                    break
+            else:
+                if order:
+                    side = max(room, key=room.get)
+                    camera, inside = place(side, max_distance=room[side]), True
+            if inside:
+                notes.append(
+                    "From the full distance other geometry hides the subject on every side "
+                    "(walls, or things all round it), so the camera stands nearer than they "
+                    f"are: {camera['distance']:.2f} m from it with a {camera['focal']:g} mm lens"
+                    + (", which is too near to hold all of it" if camera["cut"] else "")
+                    + (", and part of it is still hidden" if hidden(camera) else "") + ".")
             else:
                 notes.append(
                     "Other geometry hides much of the subject from every side tried, so the "
@@ -1029,24 +1457,56 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                     "hide what is in the way, or name it as part of the subject.")
 
     chosen_light = look_rig.SHOTS[chosen_shot]["lighting"] if lighting == "auto" else lighting
-    if enclosed and lighting == "auto":
-        chosen_light = "studio"
     if read["lights"] and lighting == "auto":
         chosen_light = None                 # the scene is lit already: add no second key
     recipe = look_rig.LIGHTING[chosen_light] if chosen_light else None
     side = look_rig.key_side(camera["view_from"]) if sun_side == "auto" else sun_side
+    covered, altitude = False, recipe["altitude"] if recipe else None
     if recipe and recipe["angle"] is not None:
         # sun_azimuth's plain form puts the sun on the camera's right.
-        camera["sun_azimuth"] = look_rig.sun_azimuth(
-            camera["bearing"], recipe["angle"], mirrored=side == "left")
-        shade = None if enclosed or terrain else caster.free(
-            seen[0], look_rig.towards_sun(camera["sun_azimuth"], recipe["altitude"]))
-        if shade is not None:
-            notes.append(
-                f"Something stands between the subject and the "
-                f"{'moon' if chosen_light == 'night' else 'sun'}, {shade:.4g} m from it, and "
-                "shades it unless it casts no shadow (a backdrop, a sky dome): change the "
-                "light's side or height, or stop that surface casting shadows.")
+        def azimuth(which: str) -> float:
+            return look_rig.sun_azimuth(camera["bearing"], recipe["angle"],
+                                        mirrored=which == "left")
+
+        def reaches(which: str, lift: float) -> bool:
+            """Most of what the camera sees of the subject is in the light."""
+            towards = look_rig.towards_sun(azimuth(which), lift)
+            return sum(caster.free(point, towards) is None for point in seen) * 2 > len(seen)
+
+        if not terrain:
+            # Can this sun reach the subject at all? From the other side if
+            # the side was left open, then from higher up (over walls), then
+            # from low down (under a deck). If from nowhere, the subject is
+            # indoors or under cover.
+            sides = [side] + ([{"left": "right", "right": "left"}[side]]
+                              if sun_side == "auto" else [])
+            lifts = [altitude] + [lift for lift in OTHER_SUNS if abs(lift - altitude) > 5.0]
+            name = "moon" if chosen_light == "night" else "sun"
+            for lift, which in ((lift, which) for lift in lifts for which in sides):
+                if reaches(which, lift):
+                    if (which, lift) != (side, altitude):
+                        notes.append(
+                            f"Other geometry shades the subject from a {name} {altitude:g} "
+                            f"degrees up on the {side}, so it stands {lift:g} degrees up on "
+                            f"the {which}, from where it reaches it.")
+                    side, altitude = which, lift
+                    break
+            else:
+                covered = True
+                if lighting == "auto":
+                    chosen_light, altitude = "studio", None
+                    recipe = look_rig.LIGHTING[chosen_light]
+                    notes.append(
+                        f"No {name} reaches the subject from either side, high or low: it "
+                        "is indoors or under cover, so studio lights were placed round it "
+                        "instead. Light an interior through its windows or with its own lamps.")
+                else:
+                    notes.append(
+                        f"The {name} is shut off from the subject at every side and height "
+                        "tried (it is indoors or under cover), so it lights it only through "
+                        "openings. Light an interior through its windows or with its own lamps.")
+        if altitude is not None:
+            camera["sun_azimuth"] = azimuth(side)
     studio = []
     if chosen_light == "studio":
         for lamp in look_rig.studio_lights(camera, side):
@@ -1057,10 +1517,11 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     return {
         "context": read["context"], "unit": read["unit"], "base": read.get("base"),
         "camera": camera, "shot": chosen_shot, "lighting": chosen_light,
-        "ground_y": ground_y, "standing": standing, "enclosed": enclosed, "studio": studio,
+        "ground_y": ground_y, "standing": standing, "covered": covered, "inside": inside,
+        "studio": studio, "sun_altitude": altitude,
         "scene": read["scene"], "settings": read["settings"], "side": side,
         "haze": bool(recipe and recipe["haze"] and read["context"] == "solaris"
-                     and not enclosed),
+                     and not covered),
         "haze_density": 0.0, "readers": [],
     }
 
@@ -1221,7 +1682,7 @@ def _setup_look_rig(
         result["key_light"] = {
             "kind": "moon" if plan["lighting"] == "night" else "sun",
             "side_of_picture": plan["side"],
-            "altitude_deg": recipe["altitude"],
+            "altitude_deg": plan["sun_altitude"],
             "angle_from_camera_deg": recipe["angle"],
             "solar_azimuth": round(camera["sun_azimuth"], 1),
         }
@@ -1252,8 +1713,8 @@ def _setup_look_rig(
     if read["moving"]:
         notes.append(f"The subject moves over frames {read['moving'][0]:g} to "
                      f"{read['moving'][1]:g}: the camera is still and holds the path measured "
-                     f"at {FRAMES} frames of it, so the subject is small in frame. To follow "
-                     "it instead, give the camera a look-at and animate the focus.")
+                     f"at {read['moving'][2]} frames of it, so the subject is small in frame. "
+                     "To follow it instead, give the camera a look-at and animate the focus.")
     if read["lights"]:
         notes.append(
             ("The scene already has lights, so none were added: " if plan["lighting"] is None
@@ -1280,8 +1741,10 @@ def _setup_look_rig(
     if height is None and plan["standing"] != "air":
         notes.append("There is no ground under the camera.")
     notes.append(
-        "A starting point measured from the subject, not a finished look: the subject is "
-        "centred, so reframe for composition. Capture with look on, then change what the shot "
+        "A starting point measured from the subject, not a finished look: "
+        + ("the camera looks across the land at its middle" if plan["standing"] == "itself"
+           else "the subject is centred") + ", so reframe for composition. "
+        "Capture with look on, then change what the shot "
         "needs on these nodes (sun height and side, exposure in stops, lens, camera side); "
         "calling this again replaces the rig.")
     result["note"] = " ".join(notes)

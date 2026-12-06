@@ -506,7 +506,7 @@ build them in that order, each sized to the machine's budget.
 - Start light and lens with `setup_look_rig`, naming the subject: it fits a \
 camera to it and adds what the scene lacks: an off-axis key, a ground and, \
 on a stage, depth of field and motion blur. Read its note, then adjust its `look_*` \
-nodes. Not for interiors.
+nodes. Light interiors yourself.
 - Light. Pick the recipe for this kind of scene: one motivated key from the \
 side or behind, never from the camera, and let the scene's own sources \
 (fire, windows, screens) do the lighting.
