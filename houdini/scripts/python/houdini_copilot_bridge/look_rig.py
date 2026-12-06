@@ -10,6 +10,7 @@ camera, never from it.
 from __future__ import annotations
 
 import math
+import random
 
 SENSOR = 36.0               # full-frame width in mm; focal lengths below match it
 ASPECT = 16.0 / 9.0
@@ -63,7 +64,8 @@ LIGHTING = {
 
 
 def pick_shot(size) -> str:
-    """The shot that suits a subject of this size (width, height, depth)."""
+    """The shot that suits a subject of this size (width, height, depth):
+    of a shape(), its length, its height and its width."""
     width, height, depth = size
     footprint = max(width, depth)
     largest = max(footprint, height)
@@ -90,28 +92,6 @@ def lies_flat(size) -> bool:
     """Flat, or land: hundreds of metres wide with hills on it."""
     width, height, depth = size
     return is_flat(size) or (max(width, depth) >= 200.0 and height <= 0.4 * max(width, depth))
-
-
-def is_terrain(size, tops=None, base_y: float = 0.0, cliffs: int = 0) -> bool:
-    """Ground one can stand on: at least 20 m wide both ways and low for its
-    width. tops: the heights of its own top surface on a grid over its
-    footprint, None where it has none there. cliffs: how many sheer steps
-    that top surface has along two lines across it. With them, land is told
-    from a row of houses (which has gaps), from a town in one mesh (streets
-    between sheer walls) and from a building (whose top never comes down
-    near its base, however flat its roof), so hills on a small plot count."""
-    width, height, depth = size
-    wide, narrow = max(width, depth), min(width, depth)
-    if wide < 20.0 or narrow < 0.25 * wide:
-        return False                        # a train, a wall, a street front
-    if tops is None:
-        return lies_flat(size)
-    found = [top for top in tops if top is not None]
-    if not tops or len(found) < 0.75 * len(tops) or cliffs >= 4:
-        return False
-    if height <= 1.0:
-        return True                         # a slab, a road, a field
-    return height <= 0.4 * narrow and min(found) <= base_y + height / 3.0
 
 
 def guess_subject(boxes: dict) -> list:
@@ -149,59 +129,193 @@ def guess_subject(boxes: dict) -> list:
                   if name in standing or max(size(name)[0], size(name)[2]) <= 1.5 * reach)
 
 
-def footprint(points) -> dict:
-    """The smallest upright rectangle round the points (x, z) of a subject
-    seen from above. "turn": the degrees, 0 up to 90, its first side is
-    turned from +X towards +Z; "centre": its middle (x, z); "size": its
-    length along the first side and along the other.
+def outline(points) -> list:
+    """The convex outline of (x, z) points seen from above: a ring of
+    points, counter-clockwise, none of them twice."""
+    points = sorted({(float(x), float(z)) for x, z in points})
+    if len(points) < 3:
+        return points
 
-    How big a subject is, and whether it is land, must not hang on which
-    way it faces: the box along the world's axes of a chair turned 30
-    degrees is a third wider than the chair. A rectangle along the world's
-    axes that is within a hair of the smallest is taken, so a subject that
-    lies along them measures as its box does."""
-    points = [(float(x), float(z)) for x, z in points]
+    def left(o, a, b) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
-    def measure(angle: float):
-        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
-        along = [x * c + z * s for x, z in points]
-        across = [z * c - x * s for x, z in points]
-        return ((max(along) - min(along)) * (max(across) - min(across)),
-                (min(along), max(along), min(across), max(across)))
-
-    best = min(range(90), key=lambda angle: (measure(angle)[0], angle))
-    low, high = best - 1.0, best + 1.0
-    for _ in range(40):                     # the smallest near the best whole degree
-        a, b = low + (high - low) / 3.0, high - (high - low) / 3.0
-        if measure(a)[0] <= measure(b)[0]:
-            high = b
-        else:
-            low = a
-    turn = (low + high) / 2.0
-    scale = max(max(abs(x), abs(z)) for x, z in points) if points else 0.0
-    if measure(0.0)[0] <= measure(turn)[0] * (1.0 + 1e-6) + 1e-12 * scale * scale:
-        turn = 0.0
-    turn %= 90.0
-    _, (u0, u1, v0, v1) = measure(turn)
-    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
-    u, v = (u0 + u1) / 2.0, (v0 + v1) / 2.0
-    return {"turn": turn, "centre": (u * c - v * s, u * s + v * c), "size": (u1 - u0, v1 - v0)}
+    halves = []
+    for row in (points, points[::-1]):
+        half: list = []
+        for point in row:
+            while len(half) >= 2 and left(half[-2], half[-1], point) <= 0.0:
+                half.pop()
+            half.append(point)
+        halves.append(half[:-1])
+    return halves[0] + halves[1]
 
 
-def stands_on(gaps, height: float, base_y: float) -> str:
+def circle(points) -> tuple:
+    """The smallest circle round (x, z) points: its centre and its radius.
+    There is one such circle whatever way the points are turned."""
+    points = sorted({(float(x), float(z)) for x, z in points})
+    if not points:
+        return (0.0, 0.0), 0.0
+    random.Random(1).shuffle(points)
+    reach = max(max(abs(x), abs(z)) for x, z in points)
+
+    def holds(found, point) -> bool:
+        centre, radius = found
+        return math.hypot(point[0] - centre[0], point[1] - centre[1]) <= (
+            radius * (1.0 + 1e-12) + 1e-12 * reach)
+
+    def through_two(a, b):
+        return (((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
+                math.hypot(a[0] - b[0], a[1] - b[1]) / 2.0)
+
+    def through_three(a, b, c):
+        bx, bz, cx, cz = b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]
+        twice = 2.0 * (bx * cz - bz * cx)
+        if abs(twice) <= 1e-18 * max(reach * reach, 1e-300):      # in a line
+            return max((through_two(a, b), through_two(a, c), through_two(b, c)),
+                       key=lambda found: found[1])
+        x = (cz * (bx * bx + bz * bz) - bz * (cx * cx + cz * cz)) / twice
+        z = (bx * (cx * cx + cz * cz) - cx * (bx * bx + bz * bz)) / twice
+        return (a[0] + x, a[1] + z), math.hypot(x, z)
+
+    found = (points[0], 0.0)
+    for i, first in enumerate(points):
+        if holds(found, first):
+            continue
+        found = (first, 0.0)
+        for j in range(i):
+            second = points[j]
+            if holds(found, second):
+                continue
+            found = through_two(first, second)
+            for k in range(j):
+                if not holds(found, points[k]):
+                    found = through_three(first, second, points[k])
+    return found
+
+
+def girth(ring) -> tuple:
+    """How long and how wide a convex outline is. Its width is the nearest
+    two parallel lines come that hold it between them; its length is the
+    other side of the smallest rectangle round it, by area. Both are one
+    number each whatever way the outline is turned, and change smoothly as
+    it changes shape: a rectangle is as long and as wide as it is, a disc
+    its diameter both ways."""
+    if len(ring) < 2:
+        return 0.0, 0.0
+    if len(ring) == 2:
+        return math.hypot(ring[0][0] - ring[1][0], ring[0][1] - ring[1][1]), 0.0
+    width, area, lying = float("inf"), float("inf"), 0.0
+    for i, a in enumerate(ring):
+        b = ring[(i + 1) % len(ring)]
+        ux, uz = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(ux, uz)
+        if length <= 0.0:
+            continue
+        ux, uz = ux / length, uz / length
+        along = [x * ux + z * uz for x, z in ring]
+        across = [z * ux - x * uz for x, z in ring]
+        long_, wide = max(along) - min(along), max(across) - min(across)
+        if wide < width:
+            width, lying = wide, long_
+        area = min(area, long_ * wide)
+    if width <= 1e-6 * lying:               # a line: as long as it is
+        return lying, max(width, 0.0)
+    return area / width, width
+
+
+def shape(points, low: float, high: float) -> dict:
+    """A subject as what a shot needs of it, from the (x, z) of its points
+    and the heights it lies between. "outline": its convex outline seen
+    from above; "centre", "radius": the smallest circle round that;
+    "length", "width": girth() of it; "low", "high".
+
+    None of these hangs on which way the subject faces or where it is: the
+    box along the world's axes of a chair turned 30 degrees is a third
+    wider than the chair, and its middle is not the chair's."""
+    ring = outline(points)
+    centre, radius = circle(ring)
+    length, width = girth(ring)
+    return {"outline": ring, "centre": centre, "radius": radius, "length": length,
+            "width": width, "low": float(low), "high": float(high)}
+
+
+def reach(shape_: dict, degrees: float) -> float:
+    """How far the outline goes from its centre towards this side (degrees
+    from +Z, positive towards +X)."""
+    ring, (cx, cz) = shape_["outline"], shape_["centre"]
+    dx, dz = math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
+    if len(ring) < 3:
+        return max([0.0] + [(x - cx) * dx + (z - cz) * dz for x, z in ring])
+    far = 0.0
+    for i, a in enumerate(ring):
+        b = ring[(i + 1) % len(ring)]
+        ex, ez = b[0] - a[0], b[1] - a[1]
+        cross = dx * ez - dz * ex
+        if abs(cross) <= 1e-15:
+            continue
+        along = ((a[0] - cx) * ez - (a[1] - cz) * ex) / cross
+        share = ((a[0] - cx) * dz - (a[1] - cz) * dx) / cross
+        if -1e-9 <= share <= 1.0 + 1e-9:
+            far = max(far, along)
+    return far
+
+
+def spot(shape_: dict, degrees: float, share: float = 1.0, beyond: float = 0.0) -> tuple:
+    """The (x, z) this share of the way from the centre to the outline
+    towards a side, and `beyond` metres on."""
+    out = reach(shape_, degrees) * share + beyond
+    return (shape_["centre"][0] + math.sin(math.radians(degrees)) * out,
+            shape_["centre"][1] + math.cos(math.radians(degrees)) * out)
+
+
+def framed_shape(shape_: dict, shot: str, view_from: float = 0.0) -> tuple:
+    """The part of the subject the shot frames, as a shape, and what to
+    call it. A portrait of a standing figure is its head and shoulders."""
+    height = shape_["high"] - shape_["low"]
+    # A figure is tall against its narrow side: arms held out do not make it wide.
+    if shot == "portrait" and height >= 1.2 and height >= 1.8 * shape_["width"]:
+        half = min(0.17 * height, shape_["radius"])     # shoulders, not outstretched arms
+        cx, cz = shape_["centre"]
+        ring = [(cx + half * math.sin(math.radians(view_from + turn)),
+                 cz + half * math.cos(math.radians(view_from + turn)))
+                for turn in range(0, 360, 15)]
+        return (dict(shape_, outline=ring, radius=half, length=2.0 * half, width=2.0 * half,
+                     low=shape_["high"] - HEAD_AND_SHOULDERS * height),
+                "head and shoulders (the top %d%% of the subject)" % (HEAD_AND_SHOULDERS * 100))
+    return shape_, "the whole subject"
+
+
+def sight_points_in(shape_: dict, view_from: float) -> list:
+    """Points inside a shape a camera should see: its centre, and halfway
+    out to its outline on four sides, a quarter and three quarters up."""
+    low, high = shape_["low"], shape_["high"]
+    cx, cz = shape_["centre"]
+    points = [(cx, (low + high) / 2.0, cz)]
+    for turn in (45.0, 135.0, 225.0, 315.0):
+        x, z = spot(shape_, view_from + turn, 0.5)
+        points += [(x, low + (high - low) * share, z) for share in (0.25, 0.75)]
+    return points
+
+
+def _columns(shape_: dict) -> list:
+    """The outline at the shape's foot and at its top: what a frame must hold."""
+    ring = shape_["outline"] or [shape_["centre"]]
+    return [(x, y, z) for x, z in ring for y in (shape_["low"], shape_["high"])]
+
+
+def stands_on(gaps, height: float) -> str:
     """What holds the subject up. gaps: for points under it, how far below
     its base the nearest other surface is (negative when the subject is sunk
     into it), None where there is none. "ground": most of it rests on
-    something. "air": it hangs above what is under it, or far above the
-    world's floor. "nothing": it sits at the world's floor with nothing
-    there (a prop under one corner is not a floor)."""
+    something. "air": it hangs above what is under it. "nothing": there is
+    nothing under most of it (a prop under one corner is not a floor),
+    wherever in the world it is."""
     found = [gap for gap in gaps if gap is not None]
     held = [gap for gap in found if gap <= max(0.05 * height, 0.02)]
     if len(held) * 2 > len(gaps):
         return "ground"
-    if len(found) * 2 > len(gaps):
-        return "air"
-    return "nothing" if abs(base_y) <= max(height, 2.0) else "air"
+    return "air" if len(found) * 2 > len(gaps) else "nothing"
 
 
 def spread(frames, current: float) -> list:
@@ -217,14 +331,6 @@ def spread(frames, current: float) -> list:
         taken.append(best)
         left.remove(best)
     return order
-
-
-def key_side(view_from: float) -> str:
-    """The side of the camera the key light comes from so that it crosses
-    the face the camera mostly sees: a camera that has stepped to the right
-    of a face is lit from its left, and the other way round."""
-    off = ((view_from + 45.0) % 90.0) - 45.0
-    return "left" if off >= -1e-3 else "right"      # square on to a face: from the left
 
 
 def _sub(a, b):
@@ -258,15 +364,16 @@ def _basis(position, target):
     return forward, right, _cross(right, forward)
 
 
-def frame_extent(position, target, lo, hi, focal: float, aspect: float = ASPECT):
-    """How much of the frame the box takes, 1.0 touching an edge, and the
-    nearest and farthest depth of its corners. The extent is infinite when a
-    corner is behind the camera."""
+def frame_extent(position, target, lo, hi, focal: float, aspect: float = ASPECT,
+                 points=None):
+    """How much of the frame the box takes (or the points, when given), 1.0
+    touching an edge, and the nearest and farthest depth of its corners. The
+    extent is infinite when a corner is behind the camera."""
     forward, right, up = _basis(position, target)
     tan_w = SENSOR / 2.0 / focal
     tan_h = tan_w / aspect
     extent, near, far = 0.0, float("inf"), 0.0
-    for corner in _corners(lo, hi):
+    for corner in (_corners(lo, hi) if points is None else points):
         offset = _sub(corner, position)
         depth = _dot(offset, forward)
         near, far = min(near, depth), max(far, depth)
@@ -313,7 +420,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
                  focal: float | None = None, fstop: float | None = None,
                  ground_at=None, scene=None, airborne: bool = False,
                  max_distance: float | None = None, base_y: float | None = None,
-                 within: bool = False) -> dict:
+                 within: bool = False, shape: dict | None = None) -> dict:
     """Where the camera for this shot stands and how its lens is set.
 
     lo, hi: the subject's bounding box. view_from: the side the camera
@@ -334,14 +441,34 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     the camera stands on it and looks back across it instead of holding all
     of it from outside; the number is how far out towards its edge it
     stands (True: 0.8 of the way).
+
+    shape: the subject as its shape() instead of lo and hi (which are then
+    not read). The camera holds its outline from foot to top, looks at the
+    middle of the circle round it, and stands outside that circle: where it
+    stands and what its lens is are then the same however the subject and
+    the view of it are turned together. scene: with a shape, {"centre",
+    "radius"} of a ball that holds everything a render shows.
     """
     spec = SHOTS[shot]
     wanted = float(focal or spec["focal"])
-    flo, fhi, framing = framed_box(lo, hi, shot)
-    centre = tuple((flo[i] + fhi[i]) / 2.0 for i in range(3))
-    size = tuple(fhi[i] - flo[i] for i in range(3))
-    radius = max(math.sqrt(_dot(size, size)) / 2.0, 1e-4)
-    footprint = max(math.hypot(size[0], size[2]) / 2.0, radius * 0.02)
+    if shape is None:
+        flo, fhi, framing = framed_box(lo, hi, shot)
+        centre = tuple((flo[i] + fhi[i]) / 2.0 for i in range(3))
+        size = tuple(fhi[i] - flo[i] for i in range(3))
+        radius = max(math.sqrt(_dot(size, size)) / 2.0, 1e-4)
+        footprint = max(math.hypot(size[0], size[2]) / 2.0, radius * 0.02)
+        held, whole = _corners(flo, fhi), _corners(lo, hi)
+    else:
+        part, framing = framed_shape(shape, shot, view_from)
+        out = shape["radius"]
+        lo = (shape["centre"][0] - out, shape["low"], shape["centre"][1] - out)
+        hi = (shape["centre"][0] + out, shape["high"], shape["centre"][1] + out)
+        flo = (part["centre"][0] - part["radius"], part["low"], part["centre"][1] - part["radius"])
+        fhi = (part["centre"][0] + part["radius"], part["high"], part["centre"][1] + part["radius"])
+        centre = (part["centre"][0], (part["low"] + part["high"]) / 2.0, part["centre"][1])
+        radius = max(math.hypot(part["radius"], (part["high"] - part["low"]) / 2.0), 1e-4)
+        footprint = max(part["radius"], radius * 0.02)
+        held, whole = _columns(part), _columns(shape)
     side = math.radians(view_from)
     rule, amount = spec["height"]
     if airborne and rule == "eye":
@@ -369,7 +496,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         """The nearest distance outside the subject from which it fits."""
         def fits(distance: float, real: bool = False) -> bool:
             return frame_extent(position(distance, real), centre, flo, fhi,
-                                lens, aspect)[0] <= spec["fill"]
+                                lens, aspect, held)[0] <= spec["fill"]
 
         nearest = footprint * 1.05
         farthest = max(radius * 2.0, nearest * 2.0)
@@ -386,11 +513,24 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
                     nearest = middle
         if ground_at is not None and rule != "pitch":
             # The real ground can lift or drop the camera: step back until
-            # the subject fits from where the camera really stands.
+            # the subject fits from where the camera really stands, then
+            # come in again to the nearest place between the last two steps
+            # where it does. A ground a hair off level moves the camera a
+            # hair, not a whole step.
+            short = None
             for _ in range(40):
                 if fits(farthest, real=True):
                     break
-                farthest *= 1.1
+                short, farthest = farthest, farthest * 1.1
+            else:
+                short = None
+            if short is not None:
+                for _ in range(30):
+                    middle = (short + farthest) / 2.0
+                    if fits(middle, real=True):
+                        farthest = middle
+                    else:
+                        short = middle
         return farthest
 
     lens, cut = wanted, False
@@ -398,7 +538,8 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     if within:
         out_x = (hi[0] - lo[0]) / 2.0 / max(abs(math.sin(side)), 1e-9)
         out_z = (hi[2] - lo[2]) / 2.0 / max(abs(math.cos(side)), 1e-9)
-        distance, cut, framing = within * min(out_x, out_z), True, "the land, from a point on it"
+        edge = min(out_x, out_z) if shape is None else reach(shape, view_from)
+        distance, cut, framing = within * edge, True, "the land, from a point on it"
         for _ in range(12):                 # inwards, past where it has a hole
             spot = position(distance, False)
             if ground_at is None or ground(spot[0], spot[2]) is not None:
@@ -423,11 +564,11 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         centre = (centre[0], centre[1] if middle is None else middle, centre[2])
     forward = _unit(_sub(centre, where))
     to_centre = math.sqrt(_dot(_sub(centre, where), _sub(centre, where)))
-    extent, near, far = frame_extent(where, centre, flo, fhi, lens, aspect)
-    _, whole_near, whole_far = frame_extent(where, centre, lo, hi, lens, aspect)
+    extent, near, far = frame_extent(where, centre, flo, fhi, lens, aspect, held)
+    _, whole_near, whole_far = frame_extent(where, centre, lo, hi, lens, aspect, whole)
     if within:                              # some of it is behind the camera
         whole_far = max(math.sqrt(_dot(_sub(corner, where), _sub(corner, where)))
-                        for corner in _corners(lo, hi))
+                        for corner in whole)
     # A thin focus sits on the near face, where the eyes are, not in the middle.
     focus = near + 0.25 * (far - near) if shot in SHALLOW else to_centre
     focus = max(focus, 1e-3)
@@ -452,10 +593,13 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
     clip_near = 0.5 if within else max(whole_near, 1e-3) * 0.2
     if height is not None and height > 0.02:
         clip_near = min(clip_near, height * 0.5)
-    reach = max(whole_far, to_centre)
-    if scene is not None:
-        reach = max(reach, max(math.sqrt(_dot(_sub(corner, where), _sub(corner, where)))
-                               for corner in _corners(*scene)))
+    farthest = max(whole_far, to_centre)
+    if isinstance(scene, dict):
+        off = _sub(scene["centre"], where)
+        farthest = max(farthest, math.sqrt(_dot(off, off)) + scene["radius"])
+    elif scene is not None:
+        farthest = max(farthest, max(math.sqrt(_dot(_sub(corner, where), _sub(corner, where)))
+                                     for corner in _corners(*scene)))
     return {
         "position": where,
         "target": centre,
@@ -471,7 +615,7 @@ def place_camera(lo, hi, shot: str, view_from: float = 25.0, aspect: float = ASP
         "height_above_ground": height,
         "ground_under_camera": under if ground_at is not None else floor,
         "fills": extent, "framing": framing, "cut": cut,
-        "near": max(clip_near, 1e-3), "far": max(reach * 1.5, whole_far * 4.0, 100.0),
+        "near": max(clip_near, 1e-3), "far": max(farthest * 1.5, whole_far * 4.0, 100.0),
         "sharp_from": sharp_near, "sharp_to": sharp_far,
         "radius": radius,
     }
@@ -491,18 +635,20 @@ def towards_sun(azimuth: float, altitude: float):
     return (math.sin(a) * math.cos(h), math.sin(h), -math.cos(a) * math.cos(h))
 
 
-def sky_rays(turns: int = 24) -> list:
+def sky_rays(turns: int = 24, start: float = 0.0) -> list:
     """Directions spread over the sky, from just above the horizon to
     straight up, each with the share of the whole sky it stands for (the
     shares add up to 1). The low ones matter: light comes in under a canopy
-    and along a street from the side."""
+    and along a street from the side. start: the side (degrees from +Z
+    towards +X) the first of each ring points to, so the rays can be turned
+    with the view."""
     edges = (0.0, 6.5, 15.0, 27.5, 45.0, 65.0, 82.0)
     rays = []
     for band, (low, high) in enumerate(zip(edges, edges[1:])):
         lift = math.radians((low + high) / 2.0)
         share = (math.sin(math.radians(high)) - math.sin(math.radians(low))) / turns
         for turn in range(turns):
-            around = 2.0 * math.pi * (turn + 0.5 * (band % 2)) / turns
+            around = math.radians(start) + 2.0 * math.pi * (turn + 0.5 * (band % 2)) / turns
             rays.append(((math.sin(around) * math.cos(lift), math.sin(lift),
                           math.cos(around) * math.cos(lift)), share))
     rays.append(((0.0, 1.0, 0.0), 1.0 - math.sin(math.radians(edges[-1]))))

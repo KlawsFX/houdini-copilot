@@ -197,18 +197,14 @@ class Ground(unittest.TestCase):
         self.assertAlmostEqual(camera["position"][1], 2005.0, places=6)
 
     def test_what_holds_the_subject_up(self):
-        self.assertEqual(look_rig.stands_on([0.0, None, 0.0], 2.0, 0.0), "ground")
-        self.assertEqual(look_rig.stands_on([-0.8], 30.0, 19.0), "ground")      # sunk into a hill
-        self.assertEqual(look_rig.stands_on([40.0, 41.0], 2.0, 40.0), "air")    # a bird over land
-        self.assertEqual(look_rig.stands_on([None] * 5, 2.0, 0.0), "nothing")   # alone at the floor
-        self.assertEqual(look_rig.stands_on([None] * 5, 10.0, 2000.0), "air")   # an aircraft
-
-    def test_only_something_wide_and_low_is_its_own_ground(self):
-        self.assertTrue(look_rig.is_terrain((1800.0, 240.0, 1400.0)))
-        self.assertTrue(look_rig.is_terrain((400.0, 0.0, 400.0)))
-        for size in ((60.0, 12.0, 20.0), (25.0, 4.0, 3.0), (30.0, 10.0, 35.0), (0.3, 0.001, 0.2)):
-            self.assertFalse(look_rig.is_terrain(size), size)   # a building, a train, a plane, paper
-
+        self.assertEqual(look_rig.stands_on([0.0, None, 0.0], 2.0), "ground")
+        self.assertEqual(look_rig.stands_on([-0.8], 30.0), "ground")            # sunk into a hill
+        self.assertEqual(look_rig.stands_on([40.0, 41.0], 2.0), "air")          # a bird over land
+        # With nothing under it, it is alone: wherever in the world it is,
+        # since no height is the world's floor.
+        self.assertEqual(look_rig.stands_on([None] * 5, 2.0), "nothing")
+        self.assertEqual(look_rig.stands_on([None] * 5, 10.0), "nothing")
+        self.assertEqual(look_rig.stands_on([2000.0] * 5, 10.0), "air")         # an aircraft over land
 
 class Subject(unittest.TestCase):
     def test_the_ground_is_not_the_subject(self):
@@ -416,22 +412,21 @@ class KeySide(unittest.TestCase):
         self.assertLess(look_rig.screen_side(camera, (-1.0, 0.0, 0.0)), -0.99)
         self.assertAlmostEqual(look_rig.screen_side(camera, (0.0, 1.0, 0.0)), 0.0, places=6)
 
-    def test_left_alone_the_key_crosses_the_face_the_camera_mostly_sees(self):
-        # From each side: the face of a box the camera mostly sees, and the
-        # one it sees edge on. The first is lit, the second models the form.
-        faces = ((25.0, (0, 0, 1), (1, 0, 0)), (-25.0, (0, 0, 1), (-1, 0, 0)),
-                 (65.0, (1, 0, 0), (0, 0, 1)), (115.0, (1, 0, 0), (0, 0, -1)),
-                 (205.0, (0, 0, -1), (-1, 0, 0)), (-70.0, (-1, 0, 0), (0, 0, 1)))
-        for view, broad, narrow in faces:
+    def test_a_key_from_either_side_lights_what_the_camera_sees(self):
+        # No side of a subject is taken for its front, so the key does not
+        # go by one: from the camera's left or right, it comes from the
+        # camera's half of the sky and lights what faces the camera.
+        for view in (25.0, -25.0, 45.0, 65.0, 115.0, 205.0, -70.0):
             camera = look_rig.place_camera(*BOXES["car"], "medium", view)
-            side = look_rig.key_side(camera["view_from"])
+            back = tuple(-value for value in camera["forward"])
+            flat = math.hypot(back[0], back[2])
             for name in ("midday", "afternoon", "golden_hour"):
-                towards = self.sun(camera, name, side)
-                flat = math.hypot(towards[0], towards[2])
-                self.assertGreater(look_rig._dot(towards, broad) / flat, 0.6, (view, name))
-                self.assertLess(look_rig._dot(towards, narrow), 0.0, (view, name))
-        self.assertEqual([look_rig.key_side(view) for view in (0.0, 25.0, -25.0, 65.0, 115.0)],
-                         ["left", "left", "right", "right", "left"])
+                for side in ("left", "right"):
+                    towards = self.sun(camera, name, side)
+                    across = math.hypot(towards[0], towards[2])
+                    self.assertGreater((towards[0] * back[0] + towards[2] * back[2])
+                                       / (flat * across), 0.3, (view, name, side))
+        self.assertFalse(hasattr(look_rig, "key_side"))
 
     def test_studio_key_fill_and_rim_keep_their_sides(self):
         camera = look_rig.place_camera(*BOXES["car"], "product", 25.0)
@@ -471,24 +466,22 @@ class WhatWasFound(unittest.TestCase):
         self.assertEqual(look_rig.guess_subject(boxes), ["car", "shed"])
         self.assertEqual(look_rig.guess_subject({"dome": boxes["shed"]}), ["dome"])
 
-    def test_land_with_hills_is_a_terrain_and_a_rug_is_not(self):
-        self.assertTrue(look_rig.is_terrain((1000.0, 200.0, 1000.0)))       # a fifth as high as wide
-        self.assertTrue(look_rig.lies_flat((1000.0, 200.0, 1000.0)))
+    def test_what_lies_flat_is_left_out_of_a_guessed_subject_and_nothing_is_called_land(self):
+        self.assertTrue(look_rig.lies_flat((1000.0, 200.0, 1000.0)))        # a fifth as high as wide
         self.assertFalse(look_rig.is_flat((1000.0, 200.0, 1000.0)))
-        self.assertFalse(look_rig.is_terrain((1000.0, 450.0, 1000.0)))      # a mountain face
-        self.assertFalse(look_rig.is_terrain((150.0, 60.0, 150.0)))         # a block of flats
-        self.assertFalse(look_rig.is_terrain((5.0, 0.02, 5.0)))             # a rug
-        self.assertTrue(look_rig.lies_flat((5.0, 0.02, 5.0)))
+        self.assertTrue(look_rig.lies_flat((5.0, 0.02, 5.0)))               # a rug
+        # Whether a named subject is land to stand on is for the caller to say.
+        self.assertFalse(hasattr(look_rig, "is_terrain"))
 
     def test_most_of_the_subject_has_to_rest_on_something(self):
         on = look_rig.stands_on
-        self.assertEqual(on([0.0, 0.0, 0.0, None, None], 2.0, 0.0), "ground")
-        self.assertEqual(on([0.0, 0.0, None, None, None], 30.0, 0.0), "nothing")   # a prop under a corner
-        self.assertEqual(on([0.0, 0.0, None, None, None], 30.0, 500.0), "air")
-        self.assertEqual(on([0.09] * 5, 2.0, 0.0), "ground")                       # a gap of a twentieth
-        self.assertEqual(on([0.11] * 5, 2.0, 0.0), "air")
-        self.assertEqual(on([0.015] * 5, 0.1, 0.0), "ground")                      # 2 cm under a cup
-        self.assertEqual(on([-2.4] * 5, 4.0, -2.4), "ground")                      # a boulder half buried
+        self.assertEqual(on([0.0, 0.0, 0.0, None, None], 2.0), "ground")
+        self.assertEqual(on([0.0, 0.0, None, None, None], 30.0), "nothing")        # a prop under a corner
+        self.assertEqual(on([0.0, 0.0, 7.0, None, None], 30.0), "air")             # and a deck far under
+        self.assertEqual(on([0.09] * 5, 2.0), "ground")                            # a gap of a twentieth
+        self.assertEqual(on([0.11] * 5, 2.0), "air")
+        self.assertEqual(on([0.015] * 5, 0.1), "ground")                           # 2 cm under a cup
+        self.assertEqual(on([-2.4] * 5, 4.0), "ground")                            # a boulder half buried
 
     def test_a_portrait_of_someone_with_arms_out_is_still_head_and_shoulders(self):
         t_pose = ((-0.9, 0.0, -0.15), (0.9, 1.8, 0.15))
@@ -541,29 +534,6 @@ class ThirdLook(unittest.TestCase):
     """The third judge's cases."""
 
     FULL = [50.0] * 25                      # a top surface everywhere, at one height
-
-    def test_land_is_told_from_houses_and_buildings_by_its_own_top(self):
-        hills = [0.0, 4.0, 9.0, 15.0, 30.0] * 5
-        self.assertTrue(look_rig.is_terrain((120.0, 30.0, 120.0), hills, 0.0))
-        self.assertTrue(look_rig.is_terrain((60.0, 20.0, 60.0), [1.0, 8.0, 14.0, 20.0, 5.0] * 5, 0.0))
-        # A hall as wide and high: its roof never comes down near its base.
-        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [30.0] * 25, 0.0))
-        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [12.0, 30.0] * 12 + [30.0], 0.0))
-        # Too steep for its width to be stood on.
-        self.assertFalse(look_rig.is_terrain((60.0, 30.0, 60.0), [0.0, 30.0] * 12 + [5.0], 0.0))
-        # Houses with streets between them: a quarter of it has no top.
-        gaps = [6.0] * 18 + [None] * 7
-        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), gaps, 0.0))
-        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), [6.0] * 23 + [None] * 2, 0.0))
-        self.assertFalse(look_rig.is_terrain((60.0, 6.0, 60.0), [], 0.0))
-        # A train, a street front, a wall: long, not wide.
-        for size in ((120.0, 4.0, 3.0), (68.0, 6.0, 10.0), (200.0, 12.0, 0.5)):
-            self.assertFalse(look_rig.is_terrain(size), size)
-            self.assertFalse(look_rig.is_terrain(size, self.FULL, 0.0), size)
-        # The base is where it is, not at zero.
-        self.assertTrue(look_rig.is_terrain((120.0, 30.0, 120.0), [h + 400.0 for h in hills], 400.0))
-        self.assertFalse(look_rig.is_terrain((120.0, 30.0, 120.0), [h + 400.0 for h in hills], 0.0))
-        self.assertFalse(look_rig.is_terrain((15.0, 0.1, 15.0), [0.1] * 25, 0.0))     # a patio
 
     def test_guessing_among_thousands_is_quick_and_the_same(self):
         import time
@@ -655,30 +625,6 @@ class ThirdLook(unittest.TestCase):
 class FourthLook(unittest.TestCase):
     """The fourth judge's cases."""
 
-    def test_a_flat_roof_is_not_ground_and_a_slab_is(self):
-        roof = [3.0] * 25
-        self.assertFalse(look_rig.is_terrain((20.0, 3.0, 20.0), roof, 0.0))        # a bungalow
-        self.assertFalse(look_rig.is_terrain((60.0, 8.0, 40.0), [8.0] * 25, 0.0))   # a supermarket
-        self.assertFalse(look_rig.is_terrain((40.0, 5.0, 30.0), [5.0] * 25, 0.0))   # a low wide ship
-        self.assertFalse(look_rig.is_terrain((200.0, 6.0, 200.0), [5.5] * 25, 0.0)) # a wood's crowns
-        self.assertTrue(look_rig.is_terrain((60.0, 0.3, 60.0), [0.3] * 25, 0.0))    # a slab
-        self.assertTrue(look_rig.is_terrain((400.0, 0.0, 400.0), [0.0] * 25, 0.0))  # a plane
-
-    def test_streets_between_sheer_walls_are_a_town_not_land(self):
-        town = [0.0, 45.0, 0.0, 50.0, 40.0] * 5
-        self.assertTrue(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0))           # by its top alone
-        self.assertFalse(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0, cliffs=8))
-        self.assertTrue(look_rig.is_terrain((200.0, 58.0, 200.0), town, 0.0, cliffs=3))  # a canyon or two
-
-    def test_a_round_island_and_land_with_a_lake_cut_out_are_land(self):
-        hills = [0.0, 4.0, 9.0, 15.0, 30.0] * 5
-        island = [None if index in (0, 4, 20, 24) else top for index, top in enumerate(hills)]
-        self.assertTrue(look_rig.is_terrain((500.0, 30.0, 500.0), island, 0.0))     # 21 of 25
-        lake = [None if index in (6, 7, 11) else top for index, top in enumerate(hills)]
-        self.assertTrue(look_rig.is_terrain((1000.0, 30.0, 1000.0), lake, 0.0))
-        half = [None if index % 2 else top for index, top in enumerate(hills)]
-        self.assertFalse(look_rig.is_terrain((500.0, 30.0, 500.0), half, 0.0))
-
     def test_the_camera_stands_as_far_out_on_the_land_as_asked(self):
         lo, hi = (-500.0, 0.0, -500.0), (500.0, 60.0, 500.0)
         near = look_rig.place_camera(lo, hi, "establishing", 0.0, within=0.4)
@@ -710,48 +656,6 @@ class FourthLook(unittest.TestCase):
         self.assertEqual(look_rig.spread([], 1), [])
         self.assertEqual(look_rig.spread([5], 5), [])
 
-    def test_a_footprint_is_as_big_whichever_way_the_subject_faces(self):
-        def turned(points, degrees):
-            c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
-            return [(x * c - z * s + 7.0, x * s + z * c - 3.0) for x, z in points]
-
-        chair = [(-0.7, -0.4), (0.7, -0.4), (0.7, 0.4), (-0.7, 0.4), (0.1, 0.2)]
-        flat = look_rig.footprint(chair)
-        self.assertEqual((flat["turn"], flat["size"]), (0.0, (1.4, 0.8)))   # as its box
-        self.assertEqual(flat["centre"], (0.0, 0.0))
-        for degrees in (5.0, 10.0, 20.0, 33.3, 45.0, 89.0, 100.0, 160.0, 271.5):
-            found = look_rig.footprint(turned(chair, degrees))
-            self.assertAlmostEqual(max(found["size"]), 1.4, places=4, msg=degrees)
-            self.assertAlmostEqual(min(found["size"]), 0.8, places=4, msg=degrees)
-            self.assertAlmostEqual(found["centre"][0], 7.0, places=4, msg=degrees)
-            self.assertAlmostEqual(found["centre"][1], -3.0, places=4, msg=degrees)
-            self.assertTrue(0.0 <= found["turn"] < 90.0)
-            # The rectangle's sides lie along the chair's.
-            self.assertAlmostEqual((found["turn"] - degrees) % 90.0 % 89.9999, 0.0, delta=1e-3,
-                                   msg=degrees)
-            self.assertEqual(look_rig.pick_shot((found["size"][0], 0.9, found["size"][1])), "product")
-        # The world's box of it turned 20 degrees is wider, and would pick another shot.
-        xs, zs = zip(*turned(chair, 20.0))
-        self.assertEqual(look_rig.pick_shot((max(xs) - min(xs), 0.9, max(zs) - min(zs))), "medium")
-        # A round thing has no way it faces: the same size at any turn.
-        disc = [(math.cos(math.radians(a)) * 3.0, math.sin(math.radians(a)) * 3.0)
-                for a in range(0, 360, 5)]
-        for degrees in (0.0, 12.0, 47.0):
-            found = look_rig.footprint(turned(disc, degrees))
-            self.assertAlmostEqual(found["size"][0], 6.0, delta=0.01)
-            self.assertAlmostEqual(found["size"][1], 6.0, delta=0.01)
-        # A line, and a single point.
-        line = look_rig.footprint([(0.0, 0.0), (3.0, 4.0), (1.5, 2.0)])
-        self.assertAlmostEqual(max(line["size"]), 5.0, places=4)
-        self.assertAlmostEqual(min(line["size"]), 0.0, places=4)
-        self.assertEqual(look_rig.footprint([(2.0, 5.0)])["size"], (0.0, 0.0))
-
-    def test_square_on_to_a_face_the_key_comes_from_the_left_whatever_the_rounding(self):
-        for view in (0.0, 90.0, -90.0, 180.0, 1e-7, -1e-7, 89.99999, 90.00001):
-            self.assertEqual(look_rig.key_side(view), "left", view)
-        self.assertEqual(look_rig.key_side(-0.5), "right")
-        self.assertEqual(look_rig.key_side(0.5), "left")
-
     def test_sky_rays_cover_the_whole_sky_from_the_horizon_up(self):
         rays = look_rig.sky_rays()
         self.assertAlmostEqual(sum(share for _, share in rays), 1.0, places=9)
@@ -773,6 +677,199 @@ class FourthLook(unittest.TestCase):
             self.assertGreaterEqual(len(ring), 16)
             self.assertAlmostEqual(sum(t[0] for t in ring), 0.0, places=6)
             self.assertAlmostEqual(sum(t[2] for t in ring), 0.0, places=6)
+
+
+def turned(points, degrees, move=(0.0, 0.0)):
+    """Points (x, z) turned about the up axis, +Z towards +X, and moved."""
+    c, t = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    return [(x * c + z * t + move[0], z * c - x * t + move[1]) for x, z in points]
+
+
+def ngon(sides, radius=1.0):
+    return [(radius * math.sin(2.0 * math.pi * i / sides), radius * math.cos(2.0 * math.pi * i / sides))
+            for i in range(sides)]
+
+
+class Shape(unittest.TestCase):
+    """A subject as a shot needs it: nothing of it hangs on which way it
+    faces, where it is, or how many sides it has."""
+
+    CHAIR = [(-0.7, -0.4), (0.7, -0.4), (0.7, 0.4), (-0.7, 0.4), (0.1, 0.2)]
+    SOFA = [(-1.2, -0.45), (1.2, -0.45), (1.2, 2.05), (0.3, 2.05), (0.3, 0.45), (-1.2, 0.45)]
+    TURNS = (0.0, 5.0, 10.0, 20.0, 33.3, 45.0, 61.0, 89.0, 90.0, 123.0, 160.0, 271.5)
+    SHAPES = {"chair": CHAIR, "sofa": SOFA, "triangle": ngon(3), "pentagon": ngon(5),
+              "hexagon": ngon(6), "drum": ngon(12), "barrel": ngon(24), "table": ngon(32, 0.8),
+              "wall": [(-4.0, -0.1), (4.0, -0.1), (4.0, 0.1), (-4.0, 0.1)]}
+
+    def test_a_rectangle_is_as_long_and_wide_as_it_is_and_a_disc_its_diameter(self):
+        chair = look_rig.shape(self.CHAIR, 0.0, 0.9)
+        self.assertEqual(len(chair["outline"]), 4)                  # the point inside is no corner
+        self.assertAlmostEqual(chair["length"], 1.4, places=9)
+        self.assertAlmostEqual(chair["width"], 0.8, places=9)
+        self.assertAlmostEqual(chair["radius"], math.hypot(0.7, 0.4), places=9)
+        self.assertAlmostEqual(math.hypot(*chair["centre"]), 0.0, places=9)
+        self.assertEqual((chair["low"], chair["high"]), (0.0, 0.9))
+        disc = look_rig.shape(ngon(360, 3.0), 0.0, 1.0)
+        self.assertAlmostEqual(disc["length"], 6.0, delta=0.001)
+        self.assertAlmostEqual(disc["width"], 6.0, delta=0.001)
+        self.assertAlmostEqual(disc["radius"], 3.0, places=6)
+        # Three sides: as wide as it is high, as long as a side.
+        side = math.sqrt(3.0)
+        three = look_rig.shape(ngon(3), 0.0, 1.0)
+        self.assertAlmostEqual(three["width"], 1.5, places=9)
+        self.assertAlmostEqual(three["length"], side, places=9)
+        self.assertAlmostEqual(three["radius"], 1.0, places=9)
+        # A line is as long as it is, and a point is a point.
+        line = look_rig.shape([(0.0, 0.0), (3.0, 4.0), (1.5, 2.0)], 0.0, 1.0)
+        self.assertAlmostEqual(line["length"], 5.0, places=9)
+        self.assertAlmostEqual(line["width"], 0.0, places=9)
+        self.assertAlmostEqual(line["radius"], 2.5, places=9)
+        point = look_rig.shape([(2.0, 5.0)], 0.0, 1.0)
+        self.assertEqual((point["length"], point["width"], point["radius"], point["centre"]),
+                         (0.0, 0.0, 0.0, (2.0, 5.0)))
+        # An obtuse triangle: the circle round it has its longest side for a diameter.
+        blunt = look_rig.shape([(-2.0, 0.0), (2.0, 0.0), (0.0, 0.5)], 0.0, 1.0)
+        self.assertAlmostEqual(blunt["radius"], 2.0, places=9)
+        self.assertAlmostEqual(math.hypot(*blunt["centre"]), 0.0, places=9)
+
+    def test_a_shape_turned_and_moved_measures_the_same(self):
+        for name, points in self.SHAPES.items():
+            first = look_rig.shape(points, 0.0, 1.0)
+            for degrees in self.TURNS:
+                for move in ((0.0, 0.0), (137.3, -48.6), (-2000.0, 1500.0)):
+                    found = look_rig.shape(turned(points, degrees, move), 0.0, 1.0)
+                    said = (name, degrees, move)
+                    for key in ("length", "width", "radius"):
+                        self.assertAlmostEqual(found[key], first[key], delta=1e-8, msg=said + (key,))
+                    back = turned([(found["centre"][0] - move[0], found["centre"][1] - move[1])],
+                                  -degrees)[0]
+                    self.assertAlmostEqual(math.dist(back, first["centre"]), 0.0, delta=1e-8, msg=said)
+                    # How far it reaches towards a side turns with it.
+                    for side in (0.0, 25.0, 70.0, 180.0, 250.0):
+                        self.assertAlmostEqual(look_rig.reach(found, side + degrees),
+                                               look_rig.reach(first, side), delta=1e-8, msg=said)
+
+    def test_the_reach_of_a_shape_is_to_its_outline(self):
+        chair = look_rig.shape(self.CHAIR, 0.0, 0.9)
+        self.assertAlmostEqual(look_rig.reach(chair, 0.0), 0.4, places=9)       # towards +Z
+        self.assertAlmostEqual(look_rig.reach(chair, 90.0), 0.7, places=9)      # towards +X
+        self.assertAlmostEqual(look_rig.reach(chair, 180.0), 0.4, places=9)
+        self.assertAlmostEqual(look_rig.reach(chair, math.degrees(math.atan2(0.7, 0.4))),
+                               math.hypot(0.7, 0.4), places=9)                  # to a corner
+        x, z = look_rig.spot(chair, 90.0, 0.5)
+        self.assertAlmostEqual(x, 0.35, places=9)
+        self.assertAlmostEqual(z, 0.0, places=9)
+        x, z = look_rig.spot(chair, 0.0, 1.0, 0.5)
+        self.assertAlmostEqual(z, 0.9, places=9)
+        # The points a camera should see lie inside it, whichever the view.
+        for view in (0.0, 25.0, 45.0, 200.0):
+            points = look_rig.sight_points_in(chair, view)
+            self.assertEqual(len(points), 9)
+            self.assertEqual(points[0], (0.0, 0.45, 0.0))
+            for x, y, z in points:
+                self.assertTrue(abs(x) <= 0.7 and abs(z) <= 0.4 and 0.0 < y < 0.9, (view, x, y, z))
+            self.assertEqual(sorted({round(y, 9) for _, y, _ in points}), [0.225, 0.45, 0.675])
+
+    def test_the_shot_of_a_shape_is_the_same_however_it_and_the_view_are_turned(self):
+        for name, points in self.SHAPES.items():
+            for shot in ("product", "medium", "portrait", "environment"):
+                for view in (25.0, 45.0, -60.0):
+                    first = look_rig.place_camera(None, None, shot, view,
+                                                  shape=look_rig.shape(points, 0.0, 1.9))
+                    for degrees in self.TURNS[1:]:
+                        move = (41.5, -7.25)
+                        found = look_rig.place_camera(
+                            None, None, shot, view + degrees,
+                            shape=look_rig.shape(turned(points, degrees, move), 0.0, 1.9))
+                        said = (name, shot, view, degrees)
+                        for key in ("focal", "fstop", "framing", "cut"):
+                            self.assertEqual(found[key], first[key], said + (key,))
+                        for key in ("distance", "fills", "focus", "radius", "near", "far"):
+                            self.assertAlmostEqual(found[key], first[key],
+                                                   delta=1e-6 * max(1.0, first[key]), msg=said + (key,))
+                        for key in ("position", "target"):
+                            x, y, z = found[key]
+                            back = turned([(x - move[0], z - move[1])], -degrees)[0]
+                            self.assertAlmostEqual(math.dist((back[0], y, back[1]), first[key]), 0.0,
+                                                   delta=1e-6 * max(1.0, first["distance"]),
+                                                   msg=said + (key,))
+
+    def test_a_shape_is_held_as_tightly_as_its_outline_allows(self):
+        # A box as a shape is the box: the same shot as from its corners.
+        lo, hi = BOXES["car"]
+        car = look_rig.shape([(lo[0], lo[2]), (hi[0], lo[2]), (hi[0], hi[2]), (lo[0], hi[2])],
+                             lo[1], hi[1])
+        for view in (0.0, 25.0, 90.0, 200.0):
+            boxed = look_rig.place_camera(lo, hi, "medium", view)
+            shaped = look_rig.place_camera(None, None, "medium", view, shape=car)
+            for key in ("distance", "fills", "radius", "focus"):
+                self.assertAlmostEqual(shaped[key], boxed[key], places=6, msg=(view, key))
+            self.assertAlmostEqual(math.dist(shaped["position"], boxed["position"]), 0.0, places=6)
+        # A barrel is held nearer than the box round it would be: its
+        # outline has no corners out there.
+        barrel = look_rig.shape(ngon(24, 0.3), 0.0, 0.9)
+        round_ = look_rig.place_camera(None, None, "product", 25.0, shape=barrel)
+        square = look_rig.place_camera((-0.3, 0.0, -0.3), (0.3, 0.9, 0.3), "product", 25.0)
+        self.assertLess(round_["distance"], square["distance"])
+        self.assertAlmostEqual(round_["fills"], look_rig.SHOTS["product"]["fill"], delta=1e-6)
+        # The camera stands outside the circle round the shape.
+        self.assertGreater(math.hypot(round_["position"][0], round_["position"][2]), 0.3)
+        # The scene as a ball: the far plane holds all of it.
+        far = look_rig.place_camera(None, None, "product", 25.0, shape=barrel,
+                                    scene={"centre": (0.0, 0.45, 0.0), "radius": 900.0})
+        self.assertGreater(far["far"], far["distance"] + 900.0)
+
+    def test_a_portrait_of_a_shape_is_its_head_and_shoulders_from_any_side(self):
+        figure = look_rig.shape([(-0.9, -0.15), (0.9, -0.15), (0.9, 0.15), (-0.9, 0.15)], 0.0, 1.8)
+        part, what = look_rig.framed_shape(figure, "portrait", 25.0)
+        self.assertIn("head and shoulders", what)
+        self.assertAlmostEqual(part["radius"], 0.17 * 1.8, places=9)               # shoulders
+        self.assertAlmostEqual(part["low"], 1.8 * (1.0 - look_rig.HEAD_AND_SHOULDERS), places=9)
+        self.assertEqual(part["centre"], figure["centre"])
+        for x, z in part["outline"]:
+            self.assertAlmostEqual(math.hypot(x, z), 0.17 * 1.8, places=9)
+        distances = [look_rig.place_camera(None, None, "portrait", view, shape=figure)["distance"]
+                     for view in (0.0, 25.0, 45.0, 90.0, 200.0)]
+        self.assertLess(max(distances) - min(distances), 1e-6)
+        # A sofa is not a figure: all of it is framed.
+        sofa = look_rig.shape(self.SOFA, 0.0, 0.9)
+        self.assertEqual(look_rig.framed_shape(sofa, "portrait")[1], "the whole subject")
+        self.assertIs(look_rig.framed_shape(sofa, "portrait")[0], sofa)
+
+    def test_land_is_stood_on_as_far_out_as_its_outline_goes(self):
+        land = look_rig.shape(turned([(-500.0, -300.0), (500.0, -300.0), (500.0, 300.0),
+                                      (-500.0, 300.0)], 30.0), 0.0, 40.0)
+        for view, edge in ((30.0, 300.0), (120.0, 500.0), (210.0, 300.0)):
+            camera = look_rig.place_camera(None, None, "establishing", view, shape=land,
+                                           ground_at=lambda x, z: 12.0, within=0.8)
+            self.assertAlmostEqual(math.hypot(camera["position"][0], camera["position"][2]),
+                                   0.8 * edge, delta=1e-6, msg=view)
+            self.assertAlmostEqual(camera["position"][1], 12.0 + 1.6, places=6)
+            self.assertIn("from a point on it", camera["framing"])
+
+    def test_a_ground_a_hair_off_level_moves_the_camera_a_hair(self):
+        # Where the real ground lifts the camera so the subject no longer
+        # fits, it steps back; a ground a thousandth of a millimetre higher
+        # must not step it back a tenth of the way.
+        lo, hi = (-30.0, 0.0, -30.0), (30.0, 8.0, 30.0)
+        level = look_rig.place_camera(lo, hi, "environment", 25.0, ground_at=lambda x, z: 0.0)
+        for lift in (1e-9, 1e-6, -1e-6, 1e-3):
+            lifted = look_rig.place_camera(lo, hi, "environment", 25.0, ground_at=lambda x, z: lift)
+            self.assertAlmostEqual(lifted["distance"], level["distance"], delta=0.01, msg=lift)
+            self.assertLessEqual(lifted["fills"], look_rig.SHOTS["environment"]["fill"] + 1e-6)
+        # A ground a metre up does move it, and the subject still fits.
+        up = look_rig.place_camera(lo, hi, "environment", 25.0, ground_at=lambda x, z: 1.0)
+        self.assertLessEqual(up["fills"], look_rig.SHOTS["environment"]["fill"] + 1e-6)
+
+    def test_sky_rays_turn_with_the_view(self):
+        plain, some = look_rig.sky_rays(), look_rig.sky_rays(start=37.0)
+        self.assertEqual(len(plain), len(some))
+        self.assertAlmostEqual(sum(weight for _, weight in some), 1.0, places=9)
+        for (a, weight_a), (b, weight_b) in zip(plain, some):
+            self.assertEqual(weight_a, weight_b)
+            self.assertAlmostEqual(a[1], b[1], places=12)
+            x, z = turned([(a[0], a[2])], 37.0)[0]
+            self.assertAlmostEqual(math.dist((x, z), (b[0], b[2])), 0.0, places=9)
 
 
 if __name__ == "__main__":

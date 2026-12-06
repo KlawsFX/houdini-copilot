@@ -336,6 +336,68 @@ def Xform "world"
 """
 
 
+# A person on a floor by a post from an instancer. The post's prototype has a
+# wide roof in it, under a group that is hidden or not.
+POSTS = """#usda 1.0
+(
+    defaultPrim = "world"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "world"
+{{
+    def Cube "floor"
+    {{
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, -0.1, 0)
+        float3 xformOp:scale = (40, 0.2, 40)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }}
+    def Cube "person"
+    {{
+        double size = 1
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double3 xformOp:translate = (0, 0.9, 0)
+        float3 xformOp:scale = (0.5, 1.8, 0.3)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }}
+    def PointInstancer "posts"
+    {{
+        point3f[] positions = [(3, 0, -2)]
+        int[] protoIndices = [0]
+        rel prototypes = </world/posts/Prototypes/post>
+        def Scope "Prototypes"
+        {{
+            def Xform "post"
+            {{
+                def Cube "shaft"
+                {{
+                    double size = 1
+                    float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+                    double3 xformOp:translate = (0, 1.5, 0)
+                    float3 xformOp:scale = (0.2, 3, 0.2)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+                }}
+                def Xform "proxy"
+                {{
+                    token visibility = "{seen}"
+                    def Cube "roof"
+                    {{
+                        double size = 1
+                        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+                        double3 xformOp:translate = (-3, 3.2, 2)
+                        float3 xformOp:scale = (30, 0.2, 30)
+                        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}
+"""
+
+
 def setUpModule():
     global houdini
     if headless.find_hython() is None:
@@ -410,10 +472,11 @@ class LookRig(unittest.TestCase):
         other = self.rig(subject="/obj/tower", sun_side="right", lighting="midday")
         self.assertEqual(other["key_light"]["side_of_picture"], "right")
         self.assertGreater(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), 0.2)
-        # A camera that stands to the left of the front is lit from the right.
+        # Left alone, the key comes from the left whichever side the camera
+        # stands on: no side of the subject is taken for its front.
         self.assertEqual(self.rig(subject="/obj/tower", view_from=-25.0)["key_light"]
-                         ["side_of_picture"], "right")
-        self.assertGreater(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), 0.3)
+                         ["side_of_picture"], "left")
+        self.assertLess(houdini.value(OBJ, "_from_sun('/obj/look_sun')"), -0.3)
         self.rig(subject="/obj/tower", sun_side="right", lighting="midday")
         self.assertEqual(houdini.value(OBJ, "_rig('/obj')"), ["look_cam", "look_sky", "look_sun"])
         self.assertAlmostEqual(houdini.value(OBJ, "_elevation('/obj/look_sun')"), 65.0, delta=1.0)
@@ -491,7 +554,7 @@ class LookRig(unittest.TestCase):
         houdini.value("hou.node('/obj/car').parm('ty').set(2000.7)", "1")
         data = self.rig(subject="/obj/car")
         self.assertFalse(data["ground_added"])
-        self.assertIn("in the air", data["subject_stands_on"])
+        self.assertIn("it hangs", data["subject_stands_on"])
         self.assertIsNone(data["camera"]["height_above_ground_m"])
         self.assertGreater(houdini.value(OBJ, "_where(_cam())[1]"), 2000.0)
         houdini.value(
@@ -548,7 +611,7 @@ class LookRig(unittest.TestCase):
             "plane.createNode('box').parmTuple('size').set((30, 4, 35))\n"
             "obj.createNode('geo', 'land').createNode('grid').parmTuple('size').set((5000, 5000))\n")
         data = self.rig(subject="/obj/aircraft")
-        self.assertIn("in the air", data["subject_stands_on"])
+        self.assertIn("it hangs", data["subject_stands_on"])
         self.assertGreater(houdini.value(OBJ, "_where(_cam())[1]"), 490.0)
         self.assertGreater(houdini.value(OBJ, "_in_view('/obj/aircraft')"), 0.6)
         # A prop under one corner of a tower is not its floor.
@@ -569,12 +632,21 @@ class LookRig(unittest.TestCase):
                  "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n")
         ground = "100 + 100 * math.sin(x * 0.004) * math.cos(z * 0.003)"
         houdini.value(CLEAR + hills)
+        # Named and nothing more said, land is a thing like any other: framed
+        # whole from outside, and the reply asks.
         data = self.rig(subject="/obj/land")
+        self.assertEqual(data["shot"], "establishing")
+        self.assertNotIn("itself", data["subject_stands_on"])
+        self.assertIn('ground="subject"', data["note"])
+        self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/land')"), 0.86)
+        # Said to be the ground, it is stood on.
+        data = self.rig(subject="/obj/land", ground="subject")
         self.assertEqual((data["shot"], data["ground_added"]), ("establishing", False))
         self.assertIn("itself", data["subject_stands_on"])
+        self.assertNotIn('ground="subject"', data["note"])
         # The camera stands on the land, at eye height over the hill under it.
         for side in (25.0, 0.0, 90.0, 200.0):
-            data = self.rig(subject="/obj/land", view_from=side)
+            data = self.rig(subject="/obj/land", view_from=side, ground="subject")
             x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
             self.assertTrue(abs(x) < 500 and abs(z) < 500, (side, x, z))
             self.assertGreater(math.hypot(x, z), 199.0, side)       # well out from its middle
@@ -583,7 +655,8 @@ class LookRig(unittest.TestCase):
             self.assertNotIn("no ground under the camera", data["note"])
             self.assertIn("from a point on it", data["camera"]["frames"])
         self.assertLess(data.get("ground_size_m", 0), 1.0)
-        # A small plot with steep hills is land too; a hall of the same size is a building.
+        # A small plot with steep hills is stood on when said to be land; a
+        # hall of the same size, of which nothing is said, is framed.
         houdini.value(
             CLEAR + "land = hou.node('/obj').createNode('geo', 'land')\n"
             "grid = land.createNode('grid'); grid.parmTuple('size').set((120, 120))\n"
@@ -591,7 +664,7 @@ class LookRig(unittest.TestCase):
             "lift = land.createNode('attribwrangle'); lift.setInput(0, grid)\n"
             "lift.parm('snippet').set('@P.y = 15 + 15 * sin(@P.x * 0.04) * cos(@P.z * 0.03);')\n"
             "lift.setDisplayFlag(True); lift.setRenderFlag(True)\n")
-        data = self.rig(subject="/obj/land")
+        data = self.rig(subject="/obj/land", ground="subject")
         self.assertIn("itself", data["subject_stands_on"])
         self.assertFalse(data["ground_added"])
         houdini.value(
@@ -728,11 +801,11 @@ class LookRig(unittest.TestCase):
         data = self.rig(subject="/obj/person", ignore="/obj/room")
         self.assertEqual(data["light_on_subject"],
                          {"sky_seen_percent": 100, "sun_reaches": "9 of 9 points of the subject"})
-        self.assertIn("world's floor", data["subject_stands_on"])
+        self.assertIn("nothing under it", data["subject_stands_on"])
         self.assertIn("Left out of every check as asked: /obj/room", data["note"])
         self.assertNotIn("nearer than they are", data["note"])
-        # The same on a stage, where a sun shut out is given no fog box
-        # that would fill the room.
+        # The same on a stage. Golden hour brings its haze whatever the rays
+        # found: no part of the light hangs on a measure.
         houdini.value(
             CLEAR + "stage = hou.node('/stage')\n"
             "room = stage.createNode('cube', 'room'); room.parm('primpath').set('/world/room')\n"
@@ -749,7 +822,8 @@ class LookRig(unittest.TestCase):
         data = self.rig(subject="/world/person", lighting="golden_hour")
         self.assertEqual(data["lighting"], "golden_hour")
         self.assertEqual(data["light_on_subject"]["sun_reaches"], "0 of 9 points of the subject")
-        self.assertNotIn("look_haze", houdini.value(STAGE, "_rig('/stage')"))
+        self.assertIn("look_haze", houdini.value(STAGE, "_rig('/stage')"))
+        self.assertGreater(data["haze_density_per_m"], 0.0)
         data = self.rig(subject="/world/person", lighting="studio")
         self.assertEqual(data["lighting"], "studio")
         self.assertNotIn("indoors", data["note"])
@@ -806,8 +880,9 @@ class LookRig(unittest.TestCase):
         # can be, and then nothing holds the subject up.
         data = self.rig(subject="/obj/statue", ignore="/obj/statue /obj/props /obj/ground")
         self.assertEqual(data["subject"], ["/obj/statue"])
+        self.assertIn("part of the subject, so not left out: /obj/statue.", data["note"])
         self.assertIn("as asked: /obj/ground, /obj/props/glass, /obj/props/parasol.", data["note"])
-        self.assertIn("world's floor", data["subject_stands_on"])
+        self.assertIn("nothing under it", data["subject_stands_on"])
         self.assertTrue(data["ground_added"])
         # With no subject named, what is left out is not guessed as it.
         data = self.rig(ignore="/obj/props")
@@ -1152,7 +1227,7 @@ class LookRig(unittest.TestCase):
             # A house that is an instance has geometry to frame, and its lamp is a light.
             data = self.rig(subject="/world/house1")
             self.assertEqual(data["shot"], "medium")
-            for got, wanted in zip(data["subject_size_m"], (8.0, 6.0, 10.0)):
+            for got, wanted in zip(data["subject_size_m"], (10.0, 6.0, 8.0)):   # long, high, wide
                 self.assertAlmostEqual(got, wanted, delta=0.01)
             self.assertAlmostEqual(data["camera"]["looks_at"][0], 30.0, delta=0.01)
             self.assertIn("none added", data["lighting"])
@@ -1166,6 +1241,25 @@ class LookRig(unittest.TestCase):
             guessed = self.rig()["subject"]
             self.assertIn("/world/trees", guessed)
             self.assertFalse([name for name in guessed if "Prototypes" in name], guessed)
+            # A piece of a prototype is shown or not as the group it is in
+            # inside the prototype says: a hidden roof shades nobody.
+            for seen in ("inherited", "invisible"):
+                path = Path(folder) / f"posts_{seen}.usda"
+                path.write_text(POSTS.format(seen=seen))
+                houdini.value(CLEAR + "layer = hou.node('/stage').createNode('sublayer', 'asset')\n"
+                              f"layer.parm('filepath1').set({path.as_posix()!r})\n"
+                              "layer.setDisplayFlag(True)\n")
+                data = self.rig(subject="/world/person")
+                self.assertEqual(data["subject_stands_on"], "a surface in the scene: /world/floor")
+                if seen == "invisible":
+                    self.assertGreater(data["light_on_subject"]["sky_seen_percent"], 95, seen)
+                    self.assertEqual(data["light_on_subject"]["sun_reaches"],
+                                     "9 of 9 points of the subject", seen)
+                    self.assertNotIn("over_camera", data)
+                else:
+                    self.assertLess(data["light_on_subject"]["sky_seen_percent"], 60, seen)
+                    self.assertEqual([one["path"] for one in data["over_camera"]],
+                                     ["/world/posts"], seen)
 
     def test_only_its_own_nodes_are_replaced_and_a_failed_call_changes_nothing(self):
         state = "(_rig('/stage'), _rig('/obj'), hou.node('/stage').displayNode().name())"
@@ -1215,7 +1309,8 @@ class LookRig(unittest.TestCase):
             self.assertGreater(z, 5.0, slope)                           # uphill of the tower
             self.assertAlmostEqual(y, (z + 100) * slope + 1.4, delta=0.05, msg=slope)
             self.assertAlmostEqual(data["camera"]["height_above_ground_m"], 1.4, delta=0.05)
-            self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/tower')"), 0.93, slope)
+            # (Its box, with the corners that are under the slope.)
+            self.assertLessEqual(houdini.value(OBJ, "_in_view('/obj/tower')"), 0.95, slope)
             self.assertFalse(data["ground_added"])
         # A stage: the tower on a tilted slab.
         houdini.value(
@@ -1361,24 +1456,33 @@ class LookRig(unittest.TestCase):
             "car.parm('tx').setExpression('20 + ($F - 1) * 0.5')\n"
             "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
             "hou.setFrame(1)\n")
+        # Nothing said: it is framed where it is, and the reply says it may move.
         data = self.rig(subject="/obj/car", shot="action")
+        self.assertIn("changes with time", data["note"])
+        self.assertIn("hold_path=True", data["note"])
+        self.assertNotIn("subject_path_size_m", data)
+        self.assertNotIn("moves over", data["note"])
+        data = self.rig(subject="/obj/car", shot="action", hold_path=True)
         self.assertIn("moves over frames 1 to 240", data["note"])
-        self.assertAlmostEqual(data["subject_size_m"][0], 1.8, delta=0.01)   # the car itself
+        self.assertNotIn("changes with time", data["note"])
+        self.assertAlmostEqual(data["subject_size_m"][0], 4.4, delta=0.01)   # the car itself
         self.assertGreater(data["subject_path_size_m"][0], 100.0)           # and its path
-        self.assertEqual(self.rig(subject="/obj/car")["shot"], "medium")    # by the car's size
-        self.rig(subject="/obj/car", shot="action")
+        self.assertEqual(self.rig(subject="/obj/car", hold_path=True)["shot"],
+                         "medium")                                           # by the car's size
+        self.rig(subject="/obj/car", shot="action", hold_path=True)
         for frame in (1, 120, 240):
             self.assertLessEqual(
                 houdini.value(OBJ + f"hou.setFrame({frame})\n", "_in_view('/obj/car')"), 0.8, frame)
         houdini.value("hou.setFrame(1)", "1")
-        still = self.rig(subject="/obj/tower")
+        still = self.rig(subject="/obj/tower", hold_path=True)
         self.assertNotIn("moves over", still["note"])
+        self.assertNotIn("changes with time", still["note"])
         # Measuring stops when it takes too long, and says so: one look is
         # always taken, at the far end of the range.
         patch = "from houdini_copilot_bridge.handlers import look_handlers\n"
         houdini.value(patch + "look_handlers.BUDGET = -1.0", "1")
         try:
-            slow = self.rig(subject="/obj/car", shot="action")
+            slow = self.rig(subject="/obj/car", shot="action", hold_path=True)
         finally:
             houdini.value(patch + "look_handlers.BUDGET = 5.0", "1")
         # (Which end is the far one hangs on the frame this request's thread
@@ -1390,7 +1494,8 @@ class LookRig(unittest.TestCase):
         houdini.value(CLEAR + HERO + "hero.parm('tx').setExpression('($F - 1) * 0.25')\n"
                       "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
                       "hou.setFrame(1)\n")
-        data = self.rig(subject="/world/hero")
+        self.assertIn("changes with time", self.rig(subject="/world/hero")["note"])
+        data = self.rig(subject="/world/hero", hold_path=True)
         self.assertIn("moves over frames 1 to 240", data["note"])
         self.assertGreater(data["subject_path_size_m"][0], 55.0)
         # (The frame is set in the call that measures: each request thread of
@@ -1448,6 +1553,30 @@ class LookRig(unittest.TestCase):
                 houdini.value(STAGE, "hou.node('/stage/look_haze').evalParm('density')")
                 / (data["haze_density_per_m"] * 0.01), 1.0, delta=1e-3)
             self.assertGreater(data["haze_density_per_m"], 0.001)
+            # Turned and moved, the stage in centimetres gives the same shot.
+            before = self.rig(subject="/world/person", lighting="studio")
+            houdini.value("turn = hou.node('/stage').createNode('xform', 'turn')\n"
+                          "turn.setInput(0, hou.node('/stage/asset'))\n"
+                          "turn.parm('primpattern').set('/world')\n"
+                          "turn.parmTuple('t').set((2500, 0, -900)); turn.parm('ry').set(33)\n"
+                          "turn.setDisplayFlag(True)\n", "1")
+            after = self.rig(subject="/world/person", lighting="studio", view_from=58.0)
+            self.assertEqual(after["subject_size_m"], before["subject_size_m"])
+            for key in ("distance_to_subject_m", "focus_distance_m", "height_above_ground_m",
+                        "subject_fills_frame"):
+                self.assertAlmostEqual(after["camera"][key], before["camera"][key], delta=0.011,
+                                       msg=key)
+            c, s = math.cos(math.radians(33)), math.sin(math.radians(33))
+            places = [(after["camera"]["position"], before["camera"]["position"]),
+                      (after["camera"]["looks_at"], before["camera"]["looks_at"])]
+            places += [(mine["position"], theirs["position"])
+                       for mine, theirs in zip(after["lights"], before["lights"])
+                       if "position" in theirs]
+            self.assertEqual(len(places), 5)
+            for mine, theirs in places:                 # in the stage's centimetres
+                x, y, z = mine[0] - 2500, mine[1], mine[2] + 900
+                self.assertLess(math.dist((x * c - z * s, y, z * c + x * s), theirs), 1.5,
+                                (mine, theirs))
             scene(folder, 1.0, "Z")
             self.refused("Z-up", subject="/world/person")
             self.assertEqual(houdini.value(STAGE, "_rig('/stage')"), [])
@@ -1617,11 +1746,18 @@ def Xform "world"
             self.assertEqual(data["key_light"]["altitude_deg"], 28.0)
             self.assertAlmostEqual(data["camera"]["distance_to_subject_m"], 5.334, delta=0.01)
             self.assertNotIn("indoors", data["note"])
-        # With no ground in it, the dome's bottom far below is not a floor.
+        # With no ground in it, the dome's bottom far below is what is under
+        # the person: the reply says so, and it is the caller who says the
+        # dome is a backdrop.
         houdini.value(CLEAR + person + dome.format(r=500))
         data = self.rig(subject="/obj/person")
-        self.assertIn("world's floor", data["subject_stands_on"])
+        self.assertEqual(data["subject_stands_on"], "nothing: it hangs 500 m above /obj/backdrop")
+        self.assertFalse(data["ground_added"])
+        self.assertIn("pass that in ignore", data["note"])
+        data = self.rig(subject="/obj/person", ignore="/obj/backdrop")
+        self.assertIn("nothing under it", data["subject_stands_on"])
         self.assertTrue(data["ground_added"])
+        self.assertIn('ground="no" if it flies', data["note"])
 
         # A courtyard with 6 m walls: the afternoon sun does not get over
         # them, a higher one does, and the reply names the wall.
@@ -1746,7 +1882,7 @@ def Xform "world"
             "roof.createNode('grid').parmTuple('size').set((1000, 1000))\n"
             "cloud = obj.createNode('geo', 'cloud'); cloud.parm('ty').set(600)\n"
             "cloud.createNode('box').parmTuple('size').set((700, 20, 700))\n")
-        data = self.rig(subject="/obj/land")
+        data = self.rig(subject="/obj/land", ground="subject")
         self.assertIn("itself", data["subject_stands_on"])
         x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
         self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0)
@@ -1762,18 +1898,18 @@ def Xform "world"
         houdini.value("hou.node('/obj/canopy').destroy(); hou.node('/obj/cloud').destroy()\n"
                       "lake = hou.node('/obj').createNode('geo', 'lake'); lake.parm('ty').set(100)\n"
                       "lake.createNode('grid').parmTuple('size').set((1000, 1000))\n", "1")
-        data = self.rig(subject="/obj/land", view_from=-90.0)
+        data = self.rig(subject="/obj/land", view_from=-90.0, ground="subject")
         x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
         self.assertLess(eval(ground), 50.0)                  # the bed is far down here
         self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0)
         self.assertEqual([one["path"] for one in data["over_camera"]], ["/obj/lake"])
         self.assertAlmostEqual(data["over_camera"][0]["m_above"], 100.0 - y, delta=0.05)
         self.assertIn("name that one as the subject", data["note"])
-        data = self.rig(subject="/obj/lake", view_from=-90.0)
+        data = self.rig(subject="/obj/lake", view_from=-90.0, ground="subject")
         self.assertIn("itself", data["subject_stands_on"])
         self.assertAlmostEqual(houdini.value(OBJ, "_where(_cam())[1]"), 101.6, delta=0.01)
         self.assertNotIn("over_camera", data)
-        data = self.rig(subject="/obj/land", view_from=90.0)
+        data = self.rig(subject="/obj/land", view_from=90.0, ground="subject")
         x, y, z = houdini.value(OBJ, "list(_where(_cam()))")
         self.assertGreater(eval(ground), 110.0)
         self.assertAlmostEqual(y, eval(ground) + 1.6, delta=1.0)
@@ -1856,24 +1992,30 @@ def Xform "world"
         data = self.rig(subject=" ".join(f"/obj/hut{i:02d}" for i in range(12)))
         self.assertEqual((len(data["subject"]), data["subject_count"]), (8, 12))
 
-    def test_measuring_over_time_keeps_to_its_time_and_no_simulation_is_cooked(self):
-        setup = ("import time\n"
+    def test_measuring_over_time_keeps_to_its_time_and_is_done_only_when_asked(self):
+        setup = ("import time, numpy\n"
                  "from houdini_copilot_bridge.handlers import look_handlers\n"
                  "hou.playbar.setFrameRange(1, 240); hou.playbar.setPlaybackRange(1, 240)\n"
                  "hou.setFrame({frame})\n"
                  "asked = []\n"
-                 "def box_at(frame):\n"
+                 "def outer(frame):\n"
+                 "    return {{'xz': numpy.array([[frame, 0.0], [frame + 1.0, 0.0], [frame + 1.0, 1.0],\n"
+                 "                              [frame, 1.0]]), 'low': 0.0, 'high': 1.0}}\n"
+                 "def outer_at(frame):\n"
                  "    asked.append(frame)\n"
                  "    time.sleep({cost})\n"
-                 "    return ([frame, 0.0, 0.0], [frame + 1.0, 1.0, 1.0])\n"
-                 "now = ([hou.frame(), 0.0, 0.0], [hou.frame() + 1.0, 1.0, 1.0])\n"
+                 "    return outer(frame)\n"
+                 "default = (look_handlers.BUDGET, look_handlers.FRAMES)\n"
                  "look_handlers.BUDGET = 1.0\n"
                  "started = time.monotonic()\n"
                  "try:\n"
-                 "    whole, moving, said = look_handlers._over_time(now, box_at)\n"
+                 "    whole, here, moving, said = look_handlers._over_time(outer(hou.frame()), outer_at)\n"
                  "finally:\n"
                  "    look_handlers.BUDGET = 5.0\n"
                  "took = time.monotonic() - started\n")
+        # Five seconds and thirteen frames, unless a test says otherwise.
+        self.assertEqual(houdini.value(CLEAR + setup.format(frame=1, cost="0.0"), "default"),
+                         [5.0, 13])
         result = "(asked, moving, said, took)"
         # A slow subject: the far end of the range first, then the middle,
         # then as many frames between as the time pays for.
@@ -1900,14 +2042,23 @@ def Xform "world"
         self.assertEqual(len(asked), 3)
         self.assertLess(took, 1.2)
         self.assertIn("slow (about 0.7 s a frame)", said)
+        # A dear one is not forgotten when cheap ones follow it: no frame is
+        # begun that would run over if it cost what the dearest did.
+        asked, moving, said, took = houdini.value(
+            CLEAR + setup.format(frame=1, cost="(0.4 if len(asked) == 1 else 0.05)"), result)
+        self.assertTrue(4 <= len(asked) <= 9, asked)
+        self.assertLess(took, 1.3)
+        self.assertIn("slow (about 0.4 s a frame)", said)
         # One look is always taken, however dear: it is the far end.
         asked, moving, said, took = houdini.value(CLEAR + setup.format(frame=1, cost="1.3"), result)
         self.assertEqual(asked, [240])
         self.assertIn("besides the current frame it was looked at on frame 240", said)
         self.assertEqual(moving, [1, 240, 2])
 
-        # A Solver SOP is a simulation, a keyframed box is not. A simulation
-        # is never cooked at another frame: the reply says it was not.
+        # Nothing is cooked at another frame unless the caller says the
+        # subject moves: this tool does not tell a simulation, which cannot
+        # afford that, from keyframes, which can. Each SOP here writes down
+        # the frames it is cooked at.
         houdini.value(
             CLEAR + "obj = hou.node('/obj')\n"
             "hou.playbar.setFrameRange(1, 48); hou.playbar.setPlaybackRange(1, 48)\n"
@@ -1925,88 +2076,68 @@ def Xform "world"
             "seen = car.createNode('python', 'seen'); seen.setInput(0, body)\n"
             "seen.parm('python').set(spy)\n"
             "seen.setDisplayFlag(True); seen.setRenderFlag(True)\n"
+            # Moved by a channel that reads the simulation: no network to walk.
+            "led = obj.createNode('geo', 'led'); led.parm('tz').set(-6)\n"
+            "led.createNode('box').parm('ty').set(0.5)\n"
+            "led.parm('tx').setExpression('point(\"/obj/sim/seen\", 0, \"P\", 1)')\n"
             "obj.createNode('geo', 'ground').createNode('grid').parmTuple('size').set((100, 100))\n")
-        find = "from houdini_copilot_bridge.handlers import look_handlers\n"
 
-        def cooked(name: str) -> list:
+        def cooked(name: str) -> set:
             """The frames the object's last SOP has been cooked at."""
-            return sorted({frame for path, frame in houdini.value("pass", "hou.session.cooked")
-                           if path == f"/obj/{name}/seen"})
+            return {frame for path, frame in houdini.value("pass", "hou.session.cooked")
+                    if path == f"/obj/{name}/seen"}
 
-        self.assertTrue(houdini.value(
-            find, "look_handlers._simulated(hou.node('/obj/sim').displayNode())"))
-        self.assertFalse(houdini.value(
-            find, "look_handlers._simulated(hou.node('/obj/car').displayNode())"))
-        data = self.rig(subject="/obj/sim")
-        self.assertIn("cooks no simulation", data["note"])
-        self.assertIn("framed where it is at frame 1", data["note"])
-        self.assertNotIn("subject_path_size_m", data)
-        self.assertNotIn("moves over", data["note"])
-        self.assertEqual(cooked("sim"), [1])
-        # The keyframed one is cooked over the range, which costs the same
-        # at any frame.
-        data = self.rig(subject="/obj/car")
-        self.assertIn("moves over frames 1 to 48", data["note"])
-        self.assertEqual(len(cooked("car")), 13)
-        # Named together with a simulation, nothing is cooked either.
+        def stood(data: dict) -> set:
+            """The one frame the reply says it looked at (the test server
+            keeps a current frame for each thread that answers)."""
+            self.assertNotIn("subject_path_size_m", data)
+            self.assertNotIn("moves over", data["note"])
+            self.assertIn("call again with hold_path=True", data["note"])
+            found = re.search(r"framed where it is at frame ([\d.]+): no other frame was "
+                              r"looked at", data["note"])
+            self.assertTrue(found, data["note"])
+            return {float(found.group(1))}
+
+        for subject in ("/obj/sim", "/obj/car", "/obj/led", "/obj/sim /obj/car /obj/led"):
+            houdini.value("hou.session.cooked = []", "1")
+            at = stood(self.rig(subject=subject))
+            self.assertLessEqual(cooked("sim"), at, subject)
+            self.assertLessEqual(cooked("car"), at, subject)
+        # Said to move, it is looked at over the range, whatever it is made
+        # by: the caller knows what a frame of it costs.
         houdini.value("hou.session.cooked = []", "1")
-        data = self.rig(subject="/obj/sim /obj/car")
-        self.assertIn("cooks no simulation", data["note"])
-        self.assertLessEqual(len(houdini.value("pass", "hou.session.cooked")), 2)
-        # A network too big to read through is taken for a simulation.
-        houdini.value(find + "look_handlers.WALK = 1", "1")
-        try:
-            self.assertTrue(houdini.value(
-                find, "look_handlers._simulated(hou.node('/obj/car').displayNode())"))
-            data = self.rig(subject="/obj/car")
-        finally:
-            houdini.value(find + "look_handlers.WALK = 5000", "1")
-        self.assertIn("cooks no simulation", data["note"])
-        # On a stage, keyframes on a LOP are no simulation; a solver brought
-        # in from SOPs is one, and is not cooked.
-        houdini.value(find + "stage = hou.node('/stage')\n"
+        data = self.rig(subject="/obj/car", hold_path=True)
+        self.assertIn("moves over frames 1 to 48", data["note"])
+        self.assertNotIn("changes with time", data["note"])
+        self.assertEqual(len(cooked("car")), 13)
+        self.assertLessEqual(len(cooked("sim")), 1)
+        self.rig(subject="/obj/sim", hold_path=True)
+        self.assertGreater(len(cooked("sim")), 1)
+        # A subject that does not change is looked at once, asked or not.
+        houdini.value("hou.session.cooked = []", "1")
+        data = self.rig(subject="/obj/ground", hold_path=True)
+        self.assertNotIn("changes with time", data["note"])
+        self.assertEqual(houdini.value("pass", "hou.session.cooked"), [])
+        # On a stage the same: a solver brought in from SOPs is left at its
+        # frame, and keyframes on a LOP are followed when asked.
+        houdini.value("stage = hou.node('/stage')\n"
                       "move = stage.createNode('xform', 'move'); move.setInput(0, stage.createNode('cube'))\n"
                       "move.parm('tx').setExpression('$F * 0.2')\n"
                       "bring = stage.createNode('sopimport', 'bring')\n"
                       "bring.parm('soppath').set(hou.node('/obj/sim').displayNode().path())\n"
+                      "bring.setDisplayFlag(True)\n"
                       "hou.session.cooked = []\n", "1")
-        self.assertTrue(houdini.value(find, "hou.node('/stage/move').isTimeDependent()"))
-        self.assertFalse(houdini.value(find, "look_handlers._stage_simulated(hou.node('/stage/move'))"))
-        self.assertTrue(houdini.value(find, "look_handlers._stage_simulated(hou.node('/stage/bring'))"))
-        # However it gets there: from further up the chain, through a LOP
-        # that fetches another, from an object named in place of its SOP,
-        # or made inside a LOP. What is only keyframed stays what it is.
-        houdini.value(find + "stage = hou.node('/stage')\n"
-                      "after = stage.createNode('xform', 'after'); after.setInput(0, hou.node('/stage/bring'))\n"
-                      "fetched = stage.createNode('fetch', 'fetched'); fetched.parm('loppath').set('/stage/bring')\n"
-                      "calm = stage.createNode('fetch', 'calm'); calm.parm('loppath').set('/stage/move')\n"
-                      "byobj = stage.createNode('sopimport', 'byobj'); byobj.parm('soppath').set('/obj/sim')\n"
-                      "made = stage.createNode('sopcreate', 'made')\n"
-                      "inner = hou.node('/stage/made/sopnet/create')\n"
-                      "box = inner.createNode('box'); solver = inner.createNode('solver')\n"
-                      "solver.setInput(0, box); solver.setDisplayFlag(True)\n"
-                      "plain = stage.createNode('sopcreate', 'plain')\n"
-                      "hou.node('/stage/plain/sopnet/create').createNode('box').setDisplayFlag(True)\n", "1")
-        for name, simulated in (("after", True), ("fetched", True), ("calm", False),
-                                ("byobj", True), ("made", True), ("plain", False)):
-            self.assertEqual(houdini.value(
-                find, f"look_handlers._stage_simulated(hou.node('/stage/{name}'))"), simulated, name)
-        houdini.value("hou.node('/stage/bring').setDisplayFlag(True)", "1")
-        data = self.rig(context="solaris")
-        self.assertIn("cooks no simulation", data["note"])
-        self.assertNotIn("subject_path_size_m", data)
-        # At no frame but the one it says it stands at (the test server keeps
-        # a current frame for each thread that answers).
-        at = float(re.search(r"framed where it is at frame ([\d.]+),", data["note"]).group(1))
-        self.assertLessEqual(set(cooked("sim")), {at})
+        at = stood(self.rig(context="solaris"))
+        self.assertLessEqual(cooked("sim"), at)
         houdini.value("hou.node('/stage/move').setDisplayFlag(True)", "1")
-        data = self.rig(context="solaris")
+        stood(self.rig(context="solaris"))
+        data = self.rig(context="solaris", hold_path=True)
         self.assertIn("moves over frames 1 to 48", data["note"])
-        houdini.value(find + "look_handlers.WALK = 1", "1")
-        try:
-            self.assertTrue(houdini.value(find, "look_handlers._stage_simulated(hou.node('/stage/move'))"))
-        finally:
-            houdini.value(find + "look_handlers.WALK = 5000", "1")
+        self.assertIn("subject_path_size_m", data)
+        # No list of what a simulation is called is kept to be wrong.
+        source = ROOT / "houdini/scripts/python/houdini_copilot_bridge/handlers/look_handlers.py"
+        self.assertNotIn("vellum", source.read_text(encoding="utf-8").lower().replace(
+            "cached simulation", ""))
 
     def test_wrong_arguments_and_an_empty_scene_are_clear_errors(self):
         houdini.value(CLEAR)
@@ -2016,11 +2147,26 @@ def Xform "world"
                            ("Unknown lighting", {"lighting": "disco"}),
                            ("sun_side is auto, left or right", {"sun_side": "banana"}),
                            ("view_from is a number", {"view_from": "north"}),
+                           ("view_from is a number", {"view_from": "nan"}),
+                           ("view_from is a number", {"view_from": "-inf"}),
+                           ("hold_path is true or false", {"hold_path": "maybe"}),
+                           ("ground is auto, yes, no or subject", {"ground": "terrain"}),
                            ("No node at /obj/nothing", {"subject": "/obj/nothing"}),
                            ("give what to ignore as object or subnet paths",
                             {"ignore": "/obj/nowhere"})):
             self.refused(text, **args)
         self.assertEqual(houdini.value(OBJ, "_rig('/obj')"), [])
+        # Said as text, hold_path is still yes or no.
+        self.assertNotIn("subject_path_size_m", self.rig(hold_path="true"))
+        self.assertNotIn("subject_path_size_m", self.rig(hold_path="False"))
+        # On a stage the whole stage cannot be left out, and the prims must be there.
+        houdini.value(CLEAR + "cube = hou.node('/stage').createNode('cube', 'thing')\n"
+                      "cube.parm('primpath').set('/world/thing'); cube.setDisplayFlag(True)\n")
+        self.refused("not the whole stage", ignore="/")
+        self.refused("No prim at /world/nothing", ignore="/world/nothing")
+        self.refused("No prim at world/thing", ignore="world/thing")
+        self.assertEqual(houdini.value(OBJ, "_rig('/stage')"), [])
+        houdini.value(CLEAR + "hou.node('/obj').createNode('geo', 'box').createNode('box')\n")
         # A hidden subject is framed, and said to be hidden.
         houdini.value("hou.node('/obj/box').setDisplayFlag(False)\n"
                       "hou.node('/obj').createNode('geo', 'other').createNode('sphere')", "1")
@@ -2045,6 +2191,10 @@ class Corpus(unittest.TestCase):
             "altitude": key.get("altitude_deg"), "side": key.get("side_of_picture"),
             "nearer": "nearer than they are" in data["note"],
             "indoors": "does not decide whether the subject is indoors" in data["note"],
+            "size": data["subject_size_m"], "moving": "subject_path_size_m" in data,
+            "animated": "changes with time" in data["note"],
+            "land_asked": 'ground="subject"' in data["note"],
+            "view": re.findall(r"the camera stands at ([-\d.]+) instead", data["note"]),
         }
 
     def shoot(self, scene: str, args: dict, move=(0.0, 0.0, 0.0), turn: float = 0.0):
@@ -2052,10 +2202,12 @@ class Corpus(unittest.TestCase):
                       + look_corpus.PLACE.format(move=move, turn=turn))
         args = dict(args, view_from=args.get("view_from", 25.0) + turn)
         started = time.monotonic()
-        reply = houdini.execute("workflow.setup_look_rig", args, timeout=120)
-        took = time.monotonic() - started
-        self.assertEqual(reply.get("status"), "success", str(reply)[:900])
-        return reply["data"], took
+        # In one request with the frame: the test server keeps a current
+        # frame for each thread that answers.
+        data = houdini.value(
+            "hou.setFrame(1)\nfrom houdini_copilot_bridge.handlers import look_handlers\n"
+            f"args = {args!r}\n", "look_handlers._setup_look_rig(**args)")
+        return data, time.monotonic() - started
 
     def test_every_scene_says_what_was_measured_in_its_time(self):
         for name, scene, args, wanted in look_corpus.CASES:
@@ -2071,32 +2223,60 @@ class Corpus(unittest.TestCase):
 
     def same(self, base: dict, data: dict, move, turn: float) -> None:
         """The reply to a scene moved and turned is the reply to the scene."""
+        def round_about(a: float, b: float) -> float:
+            return abs((a - b + 180.0) % 360.0 - 180.0)
+
+        def back(point) -> tuple:                       # the move and the turn about +Y, undone
+            c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+            x, y, z = (point[axis] - move[axis] for axis in range(3))
+            return (x * c - z * s, y, z * c + x * s)
+
         first, got = self.outcome(base), self.outcome(data)
         for key in ("shot", "lighting", "stands", "ground_added", "over", "nearer",
-                    "side", "altitude", "indoors", "sun"):
+                    "side", "altitude", "indoors", "sun", "moving", "animated", "land_asked"):
             self.assertEqual(got[key], first[key], key)
         for key in ("shaded_by", "in_the_way"):
             self.assertEqual(set(got[key] or ()), set(first[key] or ()), key)
         if first["sky"] is not None:
             self.assertAlmostEqual(got["sky"], first["sky"], delta=1)
-        # The same shot: the same lens from the same place, once the place
-        # is moved and turned back.
+        # As long, as high and as wide, whichever way it faces.
+        for mine, theirs in zip(got["size"], first["size"]):
+            self.assertAlmostEqual(mine, theirs, delta=0.002, msg="size")
+        # A side the camera was moved round to turns with the scene.
+        self.assertEqual(len(got["view"]), len(first["view"]), "view")
+        for mine, theirs in zip(got["view"], first["view"]):
+            self.assertLess(round_about(float(mine) - turn, float(theirs)), 0.11, "view")
+        # The same shot: the same lens from the same place looking at the
+        # same place, once they are moved and turned back.
         here, there = data["camera"], base["camera"]
         self.assertEqual(here["focal_mm"], there["focal_mm"])
         self.assertEqual(here["fstop"], there["fstop"])
         near = 0.002 * max(1.0, there["distance_to_subject_m"])
-        self.assertAlmostEqual(here["distance_to_subject_m"], there["distance_to_subject_m"],
-                               delta=near)
-        c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
-        x, y, z = (here["position"][axis] - move[axis] for axis in range(3))
-        back = (x * c - z * s, y, z * c + x * s)        # a turn about +Y, undone
-        for axis in range(3):
-            self.assertAlmostEqual(back[axis], there["position"][axis], delta=near,
-                                   msg=(axis, back, there["position"]))
-        self.assertEqual(len(data["lights"]), len(base["lights"]))
+        for key in ("distance_to_subject_m", "focus_distance_m", "height_above_ground_m",
+                    "subject_fills_frame"):
+            self.assertEqual(here[key] is None, there[key] is None, key)
+            if there[key] is not None:
+                self.assertAlmostEqual(here[key], there[key], msg=key,
+                                       delta=0.011 if key == "subject_fills_frame" else near)
+        for key in ("position", "looks_at"):
+            self.assertLess(math.dist(back(here[key]), there[key]), near,
+                            (key, back(here[key]), there[key]))
+        # The same light: the sun at the same bearing from the subject, each
+        # lamp at the same place by it.
+        mine, theirs = (one.get("key_light", {}).get("solar_azimuth") for one in (data, base))
+        self.assertEqual(mine is None, theirs is None, "sun")
+        if theirs is not None:
+            self.assertLess(round_about(mine + turn, theirs), 0.11, (mine, theirs, turn))
+        self.assertEqual([one.get("kind") for one in data["lights"]],
+                         [one.get("kind") for one in base["lights"]])
         for mine, theirs in zip(data["lights"], base["lights"]):
             self.assertAlmostEqual(mine.get("distance_m", 0.0), theirs.get("distance_m", 0.0),
                                    delta=near)
+            self.assertAlmostEqual(mine.get("size_m", 0.0), theirs.get("size_m", 0.0), delta=near)
+            self.assertEqual("position" in mine, "position" in theirs)
+            if "position" in theirs:
+                self.assertLess(math.dist(back(mine["position"]), theirs["position"]), near,
+                                (theirs["kind"], back(mine["position"]), theirs["position"]))
 
     def test_a_scene_moved_or_turned_says_the_same(self):
         for name, scene, args, _ in look_corpus.CASES:
@@ -2114,7 +2294,10 @@ class Corpus(unittest.TestCase):
                  "chair = stage.createNode('cube', 'chair'); chair.setInput(0, room)\n"
                  "chair.parm('primpath').set('/world/chair'); chair.parm('size').set(1)\n"
                  "chair.parmTuple('s').set((1.4, 0.9, 0.8)); chair.parm('ty').set(0.45)\n"
-                 "place = stage.createNode('xform', 'place'); place.setInput(0, chair)\n"
+                 "far = stage.createNode('cube', 'far'); far.setInput(0, chair)\n"
+                 "far.parm('primpath').set('/world/far'); far.parm('size').set(1)\n"
+                 "far.parmTuple('t').set((0, 0.5, -300))\n"
+                 "place = stage.createNode('xform', 'place'); place.setInput(0, far)\n"
                  "place.parm('primpattern').set('/world')\n"
                  "place.parmTuple('t').set({move}); place.parm('ry').set({turn})\n"
                  "place.setDisplayFlag(True)\n")
@@ -2128,11 +2311,24 @@ class Corpus(unittest.TestCase):
 
         for args in ({"subject": "/world/chair"},
                      {"subject": "/world/chair", "lighting": "afternoon"},
-                     {"subject": "/world/chair", "ignore": "/world/room"}):
+                     {"subject": "/world/chair", "lighting": "studio"},
+                     {"subject": "/world/chair", "ignore": "/world/room"},
+                     {"subject": "/world/chair", "ignore": "/world/room /world/far"},
+                     {"subject": "/world/chair", "ignore": "/world"}):
             base = shoot(args)
             # The scene is what the cases above say of the same in /obj.
             self.assertEqual(base["shot"], "product")
+            self.assertEqual(base["subject"], ["/world/chair"])
             self.assertEqual("nearer than they are" in base["note"], "ignore" not in args)
+            # What is left out of the checks still renders: the far plane
+            # holds it, 300 m off.
+            self.assertGreater(base["camera"]["clip_near_far_m"][1], 300.0)
+            # A subject under what is ignored is not left out of its own shot.
+            self.assertEqual("part of the subject, so not left out: /world." in base["note"],
+                             args.get("ignore") == "/world")
+            if args.get("lighting") == "studio":
+                self.assertEqual([len(one.get("position", ())) for one in base["lights"]],
+                                 [3, 3, 3, 0])
             for move, turn in look_corpus.PLACES:
                 with self.subTest(args=args, move=move, turn=turn):
                     self.same(base, shoot(args, move, turn), move, turn)
