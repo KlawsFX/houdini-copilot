@@ -1031,27 +1031,27 @@
     "checks": [
       {
         "name": "the displayed result has a few hundred packed instances",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len(packed()) >= 100)[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len(packed()) >= 100)[1]"
       },
       {
         "name": "at least two different assets are used",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len({variant(p) for p in packed()}) >= 2)[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len({variant(p) for p in packed()}) >= 2)[1]"
       },
       {
         "name": "each copy has its own scale",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), (lambda s: len(s) > 1 and np.std(s) / np.mean(s) > 0.08)([scale(p) for p in packed()]))[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), (lambda s: len(s) > 1 and np.std(s) / np.mean(s) > 0.08)([scale(p) for p in packed()]))[1]"
       },
       {
         "name": "copies are not on an even grid",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), spacing_cv() > 0.2)[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), spacing_cv() > 0.2)[1]"
       },
       {
         "name": "there are small and large size classes, with more small than large",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), classes_ok())[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), classes_ok())[1]"
       },
       {
         "name": "copies sit on the ground",
-        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    mid = (s[0] * s[-1]) ** 0.5\\n    big = [v for v in s if v > mid]\\n    return len(big) >= 1 and len(s) - len(big) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), on_ground())[1]"
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), on_ground())[1]"
       }
     ],
     "solution": [
@@ -1212,6 +1212,10 @@
       {
         "name": "sits on y = 0",
         "expr": "poly_count() > 0 and abs(min_y()) < 0.002"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1301,6 +1305,10 @@
       {
         "name": "asymmetric: it differs from its own mirror image",
         "expr": "asymmetry() > 0.025"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1375,6 +1383,10 @@
       {
         "name": "stands on y = 0 with its axis on Y",
         "expr": "abs(min_y()) < 0.002 and abs(center_xz()[0]) < 0.005 and abs(center_xz()[1]) < 0.005"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1433,6 +1445,10 @@
       {
         "name": "a pitched roof sits above the top storey",
         "expr": "roof_area(7.0) >= 15.0"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1577,6 +1593,10 @@
       {
         "name": "the original is still there, untouched",
         "expr": "hou.node('/obj/prop/dirty') is not None and hou.node('/obj/prop/dirty').geometry().intrinsicValue('primitivecount') == 55"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1665,6 +1685,10 @@
       {
         "name": "it is not fractured already",
         "expr": "not looks_fractured()"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1740,6 +1764,10 @@
       {
         "name": "the parts are closed solids",
         "expr": "closed_piece_share() >= 0.9"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
       }
     ],
     "solution": [
@@ -1831,6 +1859,84 @@
       "m.parm('shop_materialpath1').set(mat.path())",
       "m.setDisplayFlag(True)",
       "m.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_parts_file_rig",
+    "mode": "build",
+    "prompt": "I want a model of a small radio telescope in /obj, built section by section from a parts file. Metres, Y up, standing on the floor (y = 0), about 3 m wide and 4.2 m tall. Five sections in this order. 10_base: a 3 m square concrete pad, 0.3 m thick, with a round plinth on it. 20_tower: a round tower 0.6 m across standing on the plinth, with a cross beam at its top and two yoke arms rising from the beam at x = +1.2 and -1.2. 30_dish: a round dish 2 m across facing +z, carried by a hub and an axle between the two yoke arms, at 3.2 m high. 40_feed: a mast out of the front of the dish at its centre with a feed horn at its tip. 50_drive: a motor box and a gearbox on the pad beside the tower. Every section is fixed to what it attaches to (tower to base, dish to yoke, feed to dish, drive to base): nothing floats, and parts may be seated a little into each other. Make the finished model the displayed geometry.",
+    "checks": [
+      {
+        "name": "laid out as sections: one subnet each under the model, four or more",
+        "expr": "len(part_sections()) >= 4"
+      },
+      {
+        "name": "no section is still a stand-in box",
+        "expr": "len(part_sections()) >= 4 and part_sections(True) == []"
+      },
+      {
+        "name": "about 4.2 tall and 3 wide",
+        "expr": "near(bbox()[1], 4.2, 0.15) and near(bbox()[0], 3.0, 0.15)"
+      },
+      {
+        "name": "it stands on the floor",
+        "expr": "abs(min_y()) < 0.01"
+      },
+      {
+        "name": "nothing floats: every piece is held up through what it touches",
+        "expr": "held_up() == 1.0"
+      },
+      {
+        "name": "the parts are closed solids",
+        "expr": "closed_piece_share() >= 0.9"
+      },
+      {
+        "name": "every primitive is measured polygons",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "uses": [
+      "^check_parts_spec$",
+      "^build_part_standins$",
+      "^check_parts_assembly$"
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'telescope')",
+      "merge = g.createNode('merge', 'MERGE_SECTIONS')",
+      "AX = {'x': 0, 'y': 1, 'z': 2}",
+      "def section(name, items):",
+      "    s = g.createNode('subnet', name)",
+      "    m = s.createNode('merge')",
+      "    for it in items:",
+      "        if it[0] == 'box':",
+      "            n = s.createNode('box')",
+      "            n.parmTuple('size').set(it[2])",
+      "        else:",
+      "            n = s.createNode('tube')",
+      "            n.parm('type').set(1)",
+      "            n.parm('cap').set(1)",
+      "            n.parm('rad1').set(it[2]); n.parm('rad2').set(it[2])",
+      "            n.parm('height').set(it[3])",
+      "            n.parm('orient').set(AX[it[4]])",
+      "            n.parm('cols').set(24)",
+      "        n.parmTuple('t').set(it[1])",
+      "        m.setNextInput(n)",
+      "    out = s.createNode('output', 'output0')",
+      "    out.setInput(0, m)",
+      "    out.setDisplayFlag(True)",
+      "    s.layoutChildren()",
+      "    merge.setNextInput(s)",
+      "section('10_base', [('box', (0, 0.15, 0), (3, 0.3, 3)), ('tube', (0, 0.4, 0), 0.6, 0.2, 'y')])",
+      "section('20_tower', [('tube', (0, 1.45, 0), 0.3, 2.0, 'y'), ('box', (0, 2.45, 0), (2.6, 0.2, 0.4)),",
+      "                     ('box', (1.2, 3.05, 0), (0.15, 1.05, 0.3)), ('box', (-1.2, 3.05, 0), (0.15, 1.05, 0.3))])",
+      "section('30_dish', [('tube', (0, 3.2, 0), 0.08, 2.5, 'x'), ('tube', (0, 3.2, -0.15), 0.2, 0.5, 'z'),",
+      "                    ('tube', (0, 3.2, 0.04), 1.0, 0.08, 'z')])",
+      "section('40_feed', [('tube', (0, 3.2, 0.58), 0.04, 1.04, 'z'), ('box', (0, 3.2, 1.1), (0.2, 0.2, 0.2))])",
+      "section('50_drive', [('box', (0.8, 0.48, 0), (0.4, 0.4, 0.4)), ('box', (-0.8, 0.43, 0.3), (0.3, 0.3, 0.3))])",
+      "out = g.createNode('null', 'OUT')",
+      "out.setFirstInput(merge)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
     ]
   }
 ]

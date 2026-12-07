@@ -926,6 +926,32 @@ def held_up(gap=0.002):
     return float(held.sum()) / k
 
 
+def part_sections(standins=False):
+    """Section subnets of the parts-file layout (a geo with MERGE_SECTIONS and OUT):
+    their names, or with standins=True only those still showing an untouched stand-in box."""
+    import json
+    names = []
+    for obj in hou.node("/obj").children():
+        if obj.type().name() != "geo" or not (obj.node("MERGE_SECTIONS") and obj.node("OUT")):
+            continue
+        for sub in obj.children():
+            if sub.type().name() != "subnet":
+                continue
+            if standins:
+                outs = [c for c in sub.children() if c.type().name() == "output"]
+                src = outs[0].input(0) if outs else sub.displayNode()
+                raw = src.userData("houdini_copilot_parts_standin") if src else ""
+                try:
+                    want = json.loads(raw)
+                    if not all(abs(a - b) <= 1e-6 for k in ("size", "t")
+                               for a, b in zip(src.parmTuple(k).eval(), want[k])):
+                        continue
+                except Exception:
+                    continue
+            names.append(sub.name())
+    return names
+
+
 def texel_spread():
     """p90 / p10 of sqrt(uv area / surface area) over the faces: 1.0 when every
     face gets the same texture density, large when some are stretched."""

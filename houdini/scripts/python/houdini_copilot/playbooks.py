@@ -171,7 +171,7 @@ _TRIGGERS = {
     "modeling-by-parts": ("robot", "engine", "vehicle", "mech", "spaceship", "starship",
                           "aircraft", "airplane", "helicopter", "locomotive", "excavator",
                           "bulldozer", "by part", "section by section",
-                          "parts file", "in sections", "sections that meet"),
+                          "parts file"),
     "modeling-finish": ("ready to texture", "clean it up", "clean up", "cleanup"),
 }
 _FORMS = ("modeling-architecture", "modeling-hard-surface", "modeling-organic",
@@ -245,8 +245,10 @@ def suggest(text: str, already=(), folder: Path | None = None) -> list[str]:
             scored.append((-hits, order, slug))
     topics = [slug for _, _, slug in sorted(scored)]
     # Every model needs the rules in the base playbook: a model request that
-    # names no kind gets it, after the topics it did name.
-    if modeling and not any(slug.startswith("modeling") for slug in topics):
+    # names no kind gets it, after the topics it did name. The parts file is
+    # a way of working, not a kind: a robot vacuum is hinted it and skips it.
+    if modeling and not any(slug.startswith("modeling") and slug != "modeling-by-parts"
+                            for slug in topics):
         topics.append("modeling")
     if routing.judged_by_eye(request) and not modeling:
         if _SHOT_WORDS.search(plain):
