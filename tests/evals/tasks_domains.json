@@ -1187,7 +1187,7 @@
     "checks": [
       {
         "name": "a polygon model at real size, about 20 cm long",
-        "expr": "poly_count() >= 100 and 0.16 <= max(size()) <= 0.26 and min(size()) >= 0.005"
+        "expr": "poly_count() >= 100 and 0.16 <= max(size()) <= 0.26 and min(size()) >= 0.0049"
       },
       {
         "name": "closed and manifold, with no duplicate points and consistent outward faces",

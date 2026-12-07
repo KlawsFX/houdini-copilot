@@ -220,6 +220,22 @@ class PreludeSurfaces(unittest.TestCase):
         for name in self.ns["_SURFACES"]:
             self.assertIn('"%s"' % name, self.ns["_TESSELLATE_VEX"])
 
+    def test_a_failed_check_is_not_reported_as_an_error_of_its_own_detail(self):
+        # shot_camera_lens in out/evals/20261207-230126-sonnet: the check was
+        # false, and the detail read "SyntaxError: unterminated string literal"
+        # because its helpers hold " == ".
+        helpers = '(exec("def kind():\\n    return \'a\' == \'b\'", globals()), kind())[1]'
+        rows = self.ns["run_checks"]([
+            {"name": "helpers", "expr": helpers},
+            {"name": "count", "expr": "len([1, 2, 3]) == 2"},
+            {"name": "raises", "expr": "missing_name() == 1"},
+            {"name": "passes", "expr": "1 == 1"}])
+        self.assertEqual(rows[0], ["helpers", False, ""])
+        self.assertEqual(rows[1], ["count", False, "got 3"])
+        self.assertFalse(rows[2][1])
+        self.assertIn("NameError", rows[2][2])
+        self.assertEqual(rows[3], ["passes", True, ""])
+
     def test_unmeasured_prims_is_documented(self):
         doc = self.ns["unmeasured_prims"].__doc__
         self.assertTrue(doc and chr(10) not in doc.strip())

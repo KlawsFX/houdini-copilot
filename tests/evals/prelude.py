@@ -1000,9 +1000,15 @@ def run_checks(checks):
     for check in checks:
         try:
             passed, detail = bool(eval(check["expr"], globals())), ""
-            if not passed and " == " in check["expr"]:
-                detail = "got %r" % (eval(check["expr"].split(" == ")[0], globals()),)
         except Exception as exc:
             passed, detail = False, "%s: %s" % (type(exc).__name__, exc)
+        if not passed and not detail and " == " in check["expr"]:
+            # The measured value, when the left of the first " == " is one. An
+            # expression that defines its own helpers has " == " inside them:
+            # that half does not parse, and the check stays a plain fail.
+            try:
+                detail = "got %r" % (eval(check["expr"].split(" == ")[0], globals()),)
+            except Exception:
+                detail = ""
         out.append([check["name"], passed, detail[:200]])
     return out
