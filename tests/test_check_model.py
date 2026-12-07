@@ -225,6 +225,94 @@ class Measurements(unittest.TestCase):
         points, faces = boxes((0, 0, 0), (3, 0, 0))
         self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 0)
 
+    def test_a_box_seated_into_another_reports_how_deep(self):
+        # A half-size box centred 0.74 up: its foot sinks 0.01 into the first.
+        points, faces = boxes((0, 0, 0), (0, .74, 0), size=0.5)
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"]), (1, 0))
+        self.assertEqual(len(r["overlaps"]), 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.01, places=4)
+        self.assertEqual(r["overlap_depth_max"], r["overlaps"][0]["depth"])
+        prims = r["overlaps"][0]["prims"]
+        self.assertTrue(prims[0] < 6 <= prims[1])
+        self.assertIn("up to 0.01 m deep", r["issues"][0])
+
+    def test_flush_boxes_have_no_overlap_and_no_depth(self):
+        points, faces = boxes((0, 0, 0), (0, 1, 0))
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"], r["overlaps"],
+                          r["overlap_depth_max"]), (0, 0, [], None))
+        self.assertEqual([i for i in r["issues"] if "piece" in i], [])
+
+    def test_a_box_wholly_inside_another_is_enclosed(self):
+        points, faces = boxes((0, 0, 0), (0, 0, 0), size=0.3)
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"]), (1, 1))
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.35, places=3)
+        self.assertTrue(any(i.startswith("1 closed piece wholly inside another")
+                            for i in r["issues"]))
+        # Unmeasured: nothing is claimed.
+        r = check(BOX_P, BOX_F)
+        self.assertIsNone(r["enclosed_pieces"])
+        self.assertIsNone(r["overlaps"])
+
+    def test_faces_crossing_with_no_vertex_inside_still_have_a_depth(self):
+        # A long thin box (x and y -0.05..0.05, z -1.5..1.5) through the
+        # middle of a unit box: faces cross (hits given), but no vertex of
+        # either lies inside the other. The bar's side faces lie 0.45 from
+        # the box's x and y faces.
+        bar = [(x * 0.1, y * 0.1, z * 3.0) for x, y, z in BOX_P]
+        points = BOX_P + bar
+        faces = BOX_F + [[i + 8 for i in f] for f in BOX_F]
+        r = check(points, faces, hits=[(2, 7)])
+        self.assertEqual(r["overlapping_pieces"], 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.45, places=3)
+        self.assertAlmostEqual(r["overlap_depth_max"], 0.45, places=3)
+
+    def test_bars_crossing_like_a_plus_with_no_vertex_inside_have_a_depth(self):
+        # Bar A: x -2..2, y and z -0.1..0.1. Bar B: x -0.2..0.2, y -2..2,
+        # z -0.3..0.3. They cross in the middle and no corner of either lies
+        # inside the other. The deepest part of A below B's surface is on A's
+        # side faces at x = 0: 0.2 from B's x faces and from its z faces.
+        a = [(x * 4.0, y * 0.2, z * 0.2) for x, y, z in BOX_P]
+        b = [(x * 0.4, y * 4.0, z * 0.6) for x, y, z in BOX_P]
+        faces = BOX_F + [[i + 8 for i in f] for f in BOX_F]
+        r = None
+        for face_a in range(6):
+            for face_b in range(6, 12):
+                r = check(a + b, faces, hits=[(face_a, face_b)])
+                if r["overlapping_pieces"]:
+                    break
+            if r["overlapping_pieces"]:
+                break
+        self.assertEqual(r["overlapping_pieces"], 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.2, places=3)
+        self.assertTrue(any("up to 0.2 m deep" in i for i in r["issues"]))
+
+    def test_depth_is_a_lower_bound_never_more_than_the_truth(self):
+        # Two unit boxes, the second pushed 0.25 into the first along x with
+        # the faces crossing: the true depth is 0.25.
+        points, faces = boxes((0, 0, 0), (0.75, 0.2, 0.1))
+        r = check(points, faces, hits=[])
+        for entry in r["overlaps"]:
+            self.assertLessEqual(entry["depth"], 0.25 + 1e-9)
+        self.assertGreater(r["overlaps"][0]["depth"], 0.2)
+
+    def test_closest_distance_to_triangles(self):
+        import numpy as np
+        T = np.array([[[0., 0, 0], [1, 0, 0], [0, 1, 0]]])
+        Q = np.array([[.25, .25, 2], [-1, -1, 0], [2, 0, 0], [.7, .7, 0],
+                      [0, 2, 1], [.5, -1, 0]])
+        got = model_check._closest_distance(np, Q, T)
+        want = [2, 2 ** .5, 1, 0.5 ** .5 * 0.0 + abs(.7 + .7 - 1) / 2 ** .5,
+                2 ** .5, 1]
+        for g, w in zip(got, want):
+            self.assertAlmostEqual(float(g), w, places=9)
+        # The nearest of several triangles.
+        T2 = np.concatenate([T, T + np.array([0, 0, 5.])])
+        self.assertAlmostEqual(float(model_check._closest_distance(
+            np, np.array([[.2, .2, 4.]]), T2)[0]), 1.0)
+
     def test_coplanar_shifted_boxes_overlap(self):
         points, faces = boxes((0, 0, 0), (.5, 0, 0))
         self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 1)
@@ -282,6 +370,22 @@ class Issues(unittest.TestCase):
         self.assertIn("boolean union", found[2])
         self.assertIn("thinner than 0.5%", found[4])
 
+    def test_overlap_wording_reports_and_leaves_the_call_to_the_reader(self):
+        found = model_check.issues(dict(
+            self.CLEAN, overlapping_pieces=12, overlap_depth_max=0.02))
+        self.assertEqual(found, [
+            "12 pairs of closed pieces pass into each other, up to 0.02 m deep: "
+            "right where joined parts are seated for a render, a fault where the "
+            "parts are not joined; for fracture or a simulation make them meet "
+            "flush or boolean union"])
+        found = model_check.issues(dict(
+            self.CLEAN, overlapping_pieces=1, overlap_depth_max=None,
+            enclosed_pieces=2))
+        self.assertTrue(found[0].startswith("1 pair of closed pieces passes into each other: "))
+        self.assertNotIn("deep", found[0])
+        self.assertEqual(found[1], "2 closed pieces wholly inside another: "
+                                   "hidden geometry (delete it, or boolean union)")
+
     def test_what_blocks_a_fracture(self):
         ready = dict(self.CLEAN, self_intersections=0, overlapping_pieces=0)
         self.assertEqual(model_check.fracture(ready), (True, []))
@@ -302,6 +406,18 @@ class Issues(unittest.TestCase):
         self.assertEqual(model_check.issues(dict(self.CLEAN, uv_outside=0.004)), [])
         self.assertIn("uvlayout",
                       model_check.issues(dict(self.CLEAN, uv_outside=0.2))[0])
+
+    def test_primitives_that_are_not_polygons_are_named_by_type(self):
+        found = model_check.issues(dict(
+            self.CLEAN, unmeasured_prims={"Sphere": 2, "Mesh": 1}))
+        self.assertEqual(found, [
+            "3 primitives are not polygons (2 Sphere, 1 Mesh) and were not "
+            "measured: set the primitive type to Polygon or add a `convert`"])
+        self.assertEqual(model_check.unmeasured_sentence({"Tube": 1}),
+                         "1 primitive is not a polygon (1 Tube) and was not measured: "
+                         "set the primitive type to Polygon or add a `convert`")
+        self.assertEqual(model_check.issues(dict(self.CLEAN, unmeasured_prims={})), [])
+        self.assertIsNone(model_check.unmeasured_sentence(None))
 
     def test_nothing_to_check(self):
         self.assertIn("1 packed", model_check.issues(

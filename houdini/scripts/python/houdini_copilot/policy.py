@@ -534,17 +534,19 @@ Never detail a wrong silhouette.
 - Edges. Nothing real has a razor edge: bevel every hard edge to the size \
 of the object, and set the normals on purpose.
 - Solid and clean: every part a closed solid with real thickness (a \
-building is hollow, its openings go right through), parts overlapping \
-instead of meeting flush, repeated parts as packed instances, the sizes \
+building is hollow, its openings go right through), joined parts seated \
+into each other by a stated depth, never flush (unjoined parts never \
+cross, none hidden inside another), repeated parts as packed instances, the sizes \
 that matter as parameters, one named output null.
 - The gate. Run `check_model` on the result (it measures polygons: point \
 it at the node before copies are packed), fix the worst of its `issues` \
-and run it again until none are left. Leave one only when it belongs to \
+and run it again until none are left. Go through its `overlaps` pair by \
+pair and name each joint; one you did not mean gets fixed. Leave one only when it belongs to \
 the model (open edges on a leaf card), and say so. Then capture with \
 `look` from a three-quarter view and judge the silhouette, the \
 proportions and the highlights on the bevels.
 - For destruction read `modeling-fracture-ready`: parts meet flush or are \
-joined, never overlap, and `check_model` says `fracture_ready`.
+one union, never overlap, and `check_model` says `fracture_ready`.
 
 ## Lighting, materials and rendering
 - Follow what the scene already uses: Solaris/LOPs with Karma when a stage \

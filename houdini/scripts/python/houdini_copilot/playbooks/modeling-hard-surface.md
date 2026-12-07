@@ -36,7 +36,7 @@ Read `modeling` first. A beginner starts with detail at the wrong size. Work in 
 ## Panels and repeated detail
 
 - Panel: `groupcreate` by normal (Enable (`groupnormal`), Direction (`dir`), Spread Angle (`angle`)), then `polyextrude` Inset (`inset`), then a second `polyextrude` with a negative Distance (`dist`) of 2 to 5 mm.
-- Bolts on a circle: `circle` with Primitive Type (`type`) at Polygon and Divisions (`divs`) for the count, then `copytopoints` with Pack and Instance (`pack`). Bevel the bolt itself and sink it 0.5 mm into the surface. Vents in a row: points on a line, same copy.
+- Bolts on a circle: `circle` with Primitive Type (`type`) at Polygon and Divisions (`divs`) for the count, then `copytopoints` with Pack and Instance (`pack`). Bevel the bolt itself and seat it 0.5 to 2 mm into the surface. Vents in a row: points on a line, same copy.
 
 ## Settings that matter
 
@@ -52,5 +52,6 @@ Run `check_model` on OUT. A finished hard-surface model has zero `open_edges`, `
 - Detail before the forms read, or bevels before booleans and the mirror.
 - Razor edges, or bevels of different widths on one object.
 - Flush cutters and open cutters.
+- Flush joints, and overlaps between parts that are not joined (`modeling`, How parts meet). Seat a joined part 2 to 5 mm; read `overlaps` in `check_model` and name each joint.
 - Unpacked copies of repeated parts.
 - Faces left on the mirror plane: they become doubled internal faces and the seam does not fuse.

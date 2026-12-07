@@ -40,6 +40,16 @@ an axis with `"repeat": {"count": 6, "axis": "y", "about": [0, 0, 0],
 origin, `start` to 0, `step` to 360 / count). Items without a shape are read
 by people and skipped by the arithmetic. Any other field (note) is free.
 
+`"joints"` is `"seated"` (the default) or `"flush"`. In a model made for render
+joined parts are seated a little into each other on purpose (a column sunk
+10 mm into its base): items of attached sections that pass into each other get
+a note with the depth, never an issue, and no depth is judged by a limit. With
+`"flush"` (fracture, simulation) joined parts touch and do not overlap, so the
+same overlap is an issue. Parts of sections that do not attach never cross, in
+either mode. The built model is held to the same word: assembly() measures how
+deep two attached sections pass into each other, as a note with "seated" and
+an issue with "flush".
+
 A section that reaches the ground is held up; any other must attach, through
 other sections, to one that does, unless it says `"floats": true` (something
 outside the model holds it). The ground is `"ground": y`, else the bottom of
@@ -59,6 +69,7 @@ from itertools import combinations
 from typing import Any
 
 DEFAULT_TOL = 0.002
+JOINTS = ("seated", "flush")
 AXES = "xyz"
 # Section names become node names, so they must be valid ones.
 NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -407,6 +418,12 @@ def inspect(spec: Any) -> dict:
             issues.append('"bounds" must be {"min": [x, y, z], "max": [x, y, z]}.')
     if "interfaces" in spec and not isinstance(spec["interfaces"], dict):
         issues.append('"interfaces" must be an object of named entries.')
+    joints = spec.get("joints", "seated")
+    if joints not in JOINTS:
+        issues.append('"joints" must be "seated" (joined parts sink a little '
+                      'into each other, for render) or "flush" (joined parts '
+                      f'touch and do not overlap, for fracture or simulation), not {joints!r}.')
+        joints = "seated"
 
     env: dict[str, Any] = {}
     items: dict[str, list[tuple[str, Any, str]]] = {}
@@ -541,22 +558,41 @@ def inspect(spec: Any) -> dict:
             notes.append(f"interface {', '.join(covered[pair])}: {a} and {b} "
                          "neither attach nor meet.")
 
-    # Items of different sections passing through each other, joined or not:
-    # joined pieces touch, they do not interpenetrate.
+    # Items of different sections that pass into each other. In a model made
+    # for render, joined parts are seated a little into each other on purpose
+    # (flush coplanar joints flicker and leak light), so for an attached pair
+    # that is a note with the depth measured; with "joints": "flush" (fracture,
+    # simulation) joined parts touch and do not overlap, so it is an issue.
+    # Parts that are not joined never cross. No depth is judged by a limit.
     for a, b in combinations([n for n in names if items.get(n)], 2):
         nearest = (math.inf, "", "")
-        for la, sa, _ga in items[a]:
-            for lb, sb, _gb in items[b]:
+        joined = frozenset((a, b)) in attached
+        deepest: dict[tuple[str, str], float] = {}
+        for la, sa, ga in items[a]:
+            for lb, sb, gb in items[b]:
                 if _gap(sa.box(), sb.box()) > tol:
                     gap = _gap(sa.box(), sb.box())
                 else:
                     depth = _penetration(sa, sb)
                     if depth > tol:
-                        issues.append(f"{a}.{la} and {b}.{lb} pass {depth:.4g} m "
-                                      "into each other.")
+                        key = (ga, gb)
+                        deepest[key] = max(deepest.get(key, 0.0), depth)
                     gap = max(0.0, -depth)
                 if gap < nearest[0]:
                     nearest = (gap, la, lb)
+        # One sentence per pair of items (copies of a repeat count once).
+        for (la, lb), depth in deepest.items():
+            if joined and joints == "seated":
+                notes.append(f"{a}.{la} and {b}.{lb} seat {depth:.4g} m "
+                             "into each other.")
+            elif joined:
+                issues.append(f"{a}.{la} and {b}.{lb} pass {depth:.4g} m into "
+                              "each other; with \"joints\": \"flush\" joined "
+                              "pieces touch and do not overlap.")
+            else:
+                issues.append(f"{a}.{la} and {b}.{lb} pass {depth:.4g} m into "
+                              f"each other, and {a} and {b} do not attach. "
+                              "Move one, or attach the sections.")
         # Face-fit: attached sections join through their pieces.
         if frozenset((a, b)) in attached and nearest[0] > tol:
             text = (f"{a} and {b} attach, but none of their items meet: the "
@@ -658,12 +694,17 @@ def assembly(spec: Any, measured: dict[str, dict | None],
     `contacts`: what Houdini measured between two sections' surfaces, for
     the pairs it looked at: {"hits": points where the surfaces touch or
     cross, "distance": the nearest the surfaces come, "skipped": why it
-    could not measure}. Any key may be missing.
+    could not measure, "depth": for an attached pair, how deep the two
+    sections' geometry pass into each other in metres, "depth_skipped": why
+    that was not measured}. Any key may be missing. A depth above the
+    tolerance is a note with "joints": "seated" (the default) and an issue
+    with "flush"; the tool reports it and judges no depth by a limit.
 
     Returns per-section boxes, `issues` (sentences with the number and who
     owns the fix, where the file says) and `clean`."""
     spec = load(spec)
     tol = _tol(spec)
+    joints = spec.get("joints", "seated")
     sections = spec["sections"]
     contacts = contacts or {}
     attached, covered = _pairs(spec)
@@ -722,6 +763,18 @@ def assembly(spec: Any, measured: dict[str, dict | None],
                               f"apart. {_owner(spec, covered, a, b)}")
             elif c.get("skipped"):
                 notes.append(f"{a} and {b}: contact not measured ({c['skipped']}).")
+            depth = c.get("depth")
+            if _number(depth) and depth > tol:
+                if joints == "flush":
+                    issues.append(f"{a} and {b} pass {depth:.4g} m into each "
+                                  "other; with \"joints\": \"flush\" joined "
+                                  "sections touch and do not overlap. "
+                                  f"{_owner(spec, covered, a, b)}")
+                else:
+                    notes.append(f"{a} and {b} seat {depth:.4g} m into each other.")
+            elif c.get("depth_skipped"):
+                notes.append(f"{a} and {b}: depth not measured "
+                             f"({c['depth_skipped']}).")
             continue
         if not _meets(built[a], built[b]):
             continue

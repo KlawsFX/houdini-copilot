@@ -154,9 +154,10 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   the 22.0.368 install, so they were not used
   (`houdini_copilot_bridge/image_stats.py`).
 - **Fracture-ready models.** A model made to be destroyed is built as closed
-  solids that meet flush or are joined, named per part, with thin parts
+  solids that meet flush or are one union, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,
-  `overlapping_pieces`, `thin`, and `fracture_ready` with its
+  `overlapping_pieces` (with `overlaps`, `overlap_depth_max` and
+  `enclosed_pieces`: a render seats joined parts, a fracture does not), `thin`, and `fracture_ready` with its
   `fracture_blockers`; the rules were calibrated against real
   `rbdmaterialfracture` runs (`tests/real_houdini.py` fractures the test
   shapes and compares). The `model_fracture_ready` golden task fractures

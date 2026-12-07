@@ -161,17 +161,47 @@ def _array(raw, count, width, kind):
     return np.frombuffer(raw, dtype=dtype).reshape(count, width)
 
 
+# Surface primitives a renderer tessellates; flat() turns them into polygons.
+_SURFACES = ("Mesh", "NURBMesh", "BezierMesh", "Circle", "Sphere", "Tube", "PolySoup",
+             "TriFan", "TriStrip", "TriBezier")
+
+_TESSELLATE_VEX = (
+    "string kinds[] = {%s};"
+    "if (find(kinds, primintrinsic(0, \"typename\", @primnum)) >= 0)"
+    " setprimgroup(0, \"__cm_surface\", @primnum, 1);"
+    % ", ".join('"%s"' % k for k in _SURFACES))
+
+
+def _present(geo):
+    """Names of the primitive types this geometry actually holds."""
+    return [n for n in geo.primTypeNames() if geo.countPrimType(n)]
+
+
 def flat():
-    """One geometry with everything displayed merged, packed prims unpacked."""
+    """One geometry with everything displayed merged, packed prims unpacked and
+    surface prims (meshes, NURBS, spheres, tubes, poly soups) made polygons."""
     if "flat" not in _CACHE:
         geo = hou.Geometry()
         for g in shown():
             geo.merge(g)
         for _ in range(3):
-            if not any("Packed" in n or n == "AlembicRef" for n in geo.primTypeNames()):
+            if not any("Packed" in n or n == "AlembicRef" for n in _present(geo)):
                 break
             out = hou.Geometry()
             hou.sopNodeTypeCategory().nodeVerb("unpack").execute(out, [geo])
+            geo = out
+        if any(n in _SURFACES for n in _present(geo)):
+            marked = hou.Geometry()
+            verb = hou.sopNodeTypeCategory().nodeVerb("attribvop")
+            verb.setParms({"vexsrc": 3, "bindclass": 1, "vexsnippet": _TESSELLATE_VEX})
+            verb.execute(marked, [geo])
+            out = hou.Geometry()
+            verb = hou.sopNodeTypeCategory().nodeVerb("convert")
+            verb.setParms({"group": "__cm_surface", "fromtype": 0, "totype": 0})
+            verb.execute(out, [marked])
+            group = out.findPrimGroup("__cm_surface")
+            if group is not None:
+                group.destroy()
             geo = out
         _CACHE["flat"] = geo
     return _CACHE["flat"]
@@ -287,9 +317,15 @@ def topo():
         F=F, counts=counts, area=area, Nf=Nf, C=C, degen=degen, diag=diag, tol=tol,
         pt=pt, fid=fid, starts=starts, uniq=uniq, cnt=cnt, agree=agree, dot=dot,
         f1=f1, f2=f2, used=used, labels=labels, flabel=flabel, volume=volume,
-        uvp=uvp, nxt=nxt, ulo=ulo, uhi=uhi, root=root)
+        uvp=uvp, nxt=nxt, ulo=ulo, uhi=uhi, root=root, prim=pr[starts])
     _CACHE["topo"] = t
     return t
+
+
+def unmeasured_prims():
+    """Displayed primitives the topology checks cannot see: anything left that is not a polygon (volumes, metaballs, NURBS curves, particles)."""
+    geo = flat()
+    return sum(geo.countPrimType(n) for n in _present(geo) if n != "Poly")
 
 
 def poly_count():
@@ -668,6 +704,120 @@ def intersections(tol=0.0005):
     return result
 
 
+def piece_names():
+    """The `name` primitive attribute of every connected piece, in the order of
+    `_piece_arrays()`. "" when the attribute is missing, or when the piece's
+    primitives carry more than one distinct name."""
+    if "piece_names" not in _CACHE:
+        t = topo()
+        names = [""] * len(t.labels)
+        values = _prim_strings("name")
+        if t.F and values:
+            seen = [set() for _ in names]
+            for f in range(t.F):
+                seen[t.flabel[f]].add(values[t.prim[f]])
+            names = [next(iter(v)) if len(v) == 1 else "" for v in seen]
+        _CACHE["piece_names"] = names
+    return _CACHE["piece_names"]
+
+
+def unnamed_pieces():
+    """How many connected pieces have no usable `name` (see piece_names)."""
+    return sum(1 for n in piece_names() if not n)
+
+
+def _winding_inside(np, t, piece, pts):
+    """Per point: is it inside the closed piece (generalised winding number
+    over the piece's triangles, fanned from each polygon's first vertex)?"""
+    faces = np.flatnonzero(t.flabel == piece)
+    tri = []
+    for f in faces:
+        v = t.pt[t.starts[f]:t.starts[f] + t.counts[f]]
+        tri += [(v[0], v[i], v[i + 1]) for i in range(1, len(v) - 1)]
+    tri = np.asarray(tri, dtype=np.int64)
+    a, b, c = (t.P[tri[:, k]] for k in range(3))
+    wn = np.zeros(len(pts))
+    for i in range(0, len(pts), 64):
+        p = pts[i:i + 64, None, :]
+        ra, rb, rc = a[None] - p, b[None] - p, c[None] - p
+        la, lb, lc = (np.linalg.norm(r, axis=2) for r in (ra, rb, rc))
+        num = (ra * np.cross(rb, rc)).sum(axis=2)
+        den = la * lb * lc + (ra * rb).sum(axis=2) * lc + (rb * rc).sum(axis=2) * la + (rc * ra).sum(axis=2) * lb
+        wn[i:i + 64] = (2.0 * np.arctan2(num, den)).sum(axis=1) / (4.0 * np.pi)
+    return np.abs(wn) > 0.5
+
+
+def unjoined_crossings(joints, tol=0.0005):
+    """Sorted name pairs ("blade2 x ring") of pieces whose surfaces cross and
+    that are not joined. `joints` is "base-column, hub-blade": a piece is of a
+    kind when its name contains that word (case-insensitive); an unnamed piece
+    or one of no listed kind is joined to nothing, and two pieces of one kind
+    are joined only if the string says so ("blade-blade"). Pieces with the
+    very same name are one part (a strut made of two bars). A crossing that
+    lies wholly inside a third piece joined to both does not count.
+    The shrunk surface is triangulated, each triangle keeps its piece, and each
+    point where surfaces meet lists the triangles meeting there
+    (intersectionanalysis `sourceprim`); their pieces are the crossing pair.
+    Each piece is pulled in by `tol` first, as in intersections()."""
+    key = ("unjoined", joints, tol)
+    if key in _CACHE:
+        return _CACHE[key]
+    import numpy as np
+    t = topo()
+    result = []
+    if t.F:
+        pairs = {tuple(sorted(x.strip().lower() for x in j.split("-", 1)))
+                 for j in joints.split(",") if "-" in j}
+        kinds = {w for pair in pairs for w in pair}
+        names = piece_names()
+        mine = [{w for w in kinds if n and w in n.lower()} for n in names]
+
+        def joined(i, j):
+            if names[i] and names[i] == names[j]:
+                return True
+            return any(tuple(sorted((x, y))) in pairs for x in mine[i] for y in mine[j])
+
+        pn = np.stack([np.bincount(t.pt, t.Nf[t.fid, k] * t.area[t.fid], minlength=t.npts) for k in range(3)], axis=1)
+        length = np.linalg.norm(pn, axis=1)
+        pn = pn / np.where(length > 0, length, 1.0)[:, None]
+        shrunk = hou.Geometry(flat())
+        raw = shrunk.pointFloatAttribValuesAsString("P")
+        dtype = np.float32 if len(raw) // (t.npts * 3) == 4 else np.float64
+        shrunk.setPointFloatAttribValuesFromString("P", (t.P - pn * tol).astype(dtype).tobytes())
+        owner = np.full(flat().intrinsicValue("primitivecount"), -1, dtype=np.int64)
+        owner[t.prim] = t.flabel
+        shrunk.addAttrib(hou.attribType.Prim, "__piece", -1)
+        shrunk.setPrimIntAttribValues("__piece", owner.tolist())
+        tris = hou.Geometry()   # the analysis numbers its triangles, so triangulate first
+        divide = hou.sopNodeTypeCategory().nodeVerb("divide")
+        divide.setParms({"convex": 1, "usemaxsides": 1, "numsides": 3})
+        divide.execute(tris, [shrunk])
+        piece_of = list(tris.primIntAttribValues("__piece"))
+        verb = hou.sopNodeTypeCategory().nodeVerb("intersectionanalysis")
+        verb.setParms({"useproxtol": 0, "useprimnumattrib": 1})
+        out = hou.Geometry()
+        verb.execute(out, [tris])
+        found = {}
+        for point in out.points():
+            ids = sorted({piece_of[p] for p in point.attribValue("sourceprim") if p < len(piece_of)} - {-1})
+            for x in range(len(ids)):
+                for y in range(x + 1, len(ids)):
+                    found.setdefault((ids[x], ids[y]), []).append(point.position())
+        shown_names = {}
+        for (i, j), where in found.items():
+            if joined(i, j):
+                continue
+            pts = np.asarray([tuple(w) for w in where])
+            if any(c not in (i, j) and joined(c, i) and joined(c, j) and _winding_inside(np, t, c, pts).all()
+                   for c in range(len(names))):
+                continue
+            label = sorted(names[k] or "piece%d" % k for k in (i, j))
+            shown_names[" x ".join(label)] = 1
+        result = sorted(shown_names)
+    _CACHE[key] = result
+    return result
+
+
 def self_intersections():
     return intersections()[0]
 
@@ -824,6 +974,8 @@ def run_checks(checks):
     for check in checks:
         try:
             passed, detail = bool(eval(check["expr"], globals())), ""
+            if not passed and " == " in check["expr"]:
+                detail = "got %r" % (eval(check["expr"].split(" == ")[0], globals()),)
         except Exception as exc:
             passed, detail = False, "%s: %s" % (type(exc).__name__, exc)
         out.append([check["name"], passed, detail[:200]])

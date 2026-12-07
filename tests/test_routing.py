@@ -253,6 +253,34 @@ class PlaybookHints(unittest.TestCase):
         for text, wanted in cases.items():
             self.assertTrue(wanted <= set(self.topics(text)), (text, self.topics(text)))
 
+    def test_a_big_many_section_model_gets_the_parts_playbook(self):
+        for text in ("Model a robot arm section by section, about 1.2 m long, with a base, "
+                     "two links and a gripper",
+                     "Model a locomotive in /obj, about 6 m long, with a boiler, a cab "
+                     "and six wheels"):
+            self.assertIn("modeling-by-parts", self.topics(text), text)
+
+    def test_a_many_piece_prop_gets_the_base_modeling_playbook_not_the_parts_one(self):
+        topics = self.topics("Build a desk lamp as a model with a base, an arm and a "
+                             "shade, about 0.5 m tall")
+        self.assertIn("modeling", topics)
+        self.assertNotIn("modeling-by-parts", topics)
+
+    def test_the_old_eval_words_alone_do_not_send_a_prop_to_the_parts_file(self):
+        topics = self.topics("Build a desk fan in /obj as one model: a round base, a "
+                             "column and a motor housing, about 0.35 m wide")
+        self.assertNotIn("modeling-by-parts", topics)
+        self.assertIn("modeling", topics)
+
+    def test_a_request_with_a_modeling_kind_does_not_also_get_the_base_one(self):
+        topics = self.topics("Model a steel bracket with two bolt holes, about 0.1 m wide")
+        self.assertEqual(topics[0], "modeling-hard-surface")
+        self.assertNotIn("modeling", topics)
+
+    def test_a_build_that_is_not_a_model_does_not_get_the_base_modeling_playbook(self):
+        self.assertNotIn("modeling", self.topics(
+            "Create a pyro explosion with debris flying out of a crater"))
+
     def test_plain_misses_from_review(self):
         cases = {
             "Set up a waterfall hitting rocks with mist": ["flip"],

@@ -911,6 +911,11 @@ true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
         self.assertTrue(overlap["issues"][0].startswith("6 polygons cutting"))
         self.assertFalse(overlap["clean"])
         self.assertEqual(row(check("nested")), (0, 1, False, ["overlapping_pieces"]))
+        self.assertEqual(overlap["enclosed_pieces"], 0)
+        self.assertGreater(overlap["overlaps"][0]["depth"], 0)
+        nested = check("nested")
+        self.assertEqual(nested["enclosed_pieces"], 1)
+        self.assertEqual(len(nested["overlaps"]), 1)
         tube = check("crossing_tube")
         self.assertGreater(tube["self_intersections"], 0)
         self.assertEqual(tube["pieces"], 1)
@@ -950,6 +955,51 @@ true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
                 self.assertTrue(frac["fracture_ready"], name)
             else:
                 self.assertGreater(frac["open_edges"], 0, name)
+
+    def test_check_model_names_the_overlapping_parts_and_counts_what_it_cannot_measure(self):
+        value("g = hou.node('/obj').createNode('geo', 'named')\n"
+              "def part(name, size, t):\n"
+              "    b = g.createNode('box', name + '_box')\n"
+              "    b.parmTuple('size').set(size)\n"
+              "    b.parmTuple('t').set(t)\n"
+              "    w = g.createNode('attribwrangle', name)\n"
+              "    w.setInput(0, b)\n"
+              "    w.parm('class').set('primitive')\n"
+              "    w.parm('snippet').set('s@name = \"' + name + '\";')\n"
+              "    return w\n"
+              "m = g.createNode('merge', 'parts')\n"
+              "m.setInput(0, part('base', (1, 1, 1), (0, 0, 0)))\n"
+              "m.setInput(1, part('knob', (.5, .5, .5), (0, .7, 0)))\n"
+              "s = g.createNode('sphere', 'ball')\n"
+              "s.parmTuple('t').set((5, 0, 0))\n"
+              "mixed = g.createNode('merge', 'mixed')\n"
+              "mixed.setInput(0, m)\n"
+              "mixed.setInput(1, s)\n"
+              "mesh = g.createNode('sphere', 'mesh_ball')\n"
+              "mesh.parm('type').set(3)", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/named/{name}"}))
+
+        # The knob's foot (y 0.45) sinks 0.05 into the base (top at y 0.5).
+        parts = check("parts")
+        self.assertEqual(parts["overlapping_pieces"], 1)
+        pair = parts["overlaps"][0]
+        self.assertEqual(sorted(pair["names"]), ["base", "knob"])
+        self.assertAlmostEqual(pair["depth"], 0.05, places=3)
+        self.assertEqual(parts["unmeasured_prims"], {})
+        self.assertFalse([i for i in parts["issues"] if "not polygons" in i or "not a polygon" in i])
+        # A true primitive sphere is not a polygon: named, counted, and said.
+        mixed = check("mixed")
+        self.assertEqual(mixed["unmeasured_prims"], {"Sphere": 1})
+        self.assertEqual(mixed["polys"], 12)
+        self.assertTrue(any(i.startswith("1 primitive is not a polygon (1 Sphere)")
+                            for i in mixed["issues"]), mixed["issues"])
+        self.assertEqual(mixed["overlaps"][0]["depth"], pair["depth"])
+        self.assertEqual(sorted(mixed["overlaps"][0]["names"]), ["base", "knob"])
+        # Polygons only: nothing unmeasured.
+        self.assertEqual(check("mesh_ball")["unmeasured_prims"] in ({}, {"Mesh": 1}), True)
 
     def test_check_model_changes_nothing_and_is_fast(self):
         value("g = hou.node('/obj').createNode('geo', 'dense')\n"

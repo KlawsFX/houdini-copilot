@@ -631,6 +631,16 @@ def _attrib_class(geo: hou.Geometry, name: str) -> str | None:
     return None
 
 
+def _name_overlaps(geo: hou.Geometry, overlaps) -> None:
+    """Add the `name` of both primitives to each listed overlap, when the
+    geometry has a string primitive attribute `name`."""
+    attrib = geo.findPrimAttrib("name")
+    if not overlaps or attrib is None or attrib.dataType() != hou.attribData.String:
+        return
+    for entry in overlaps:
+        entry["names"] = [geo.prim(n).attribValue("name") for n in entry["prims"]]
+
+
 def _check_model(*, node_path: str) -> dict[str, Any]:
     """Measure the quality of a SOP node's polygon model. Read-only: the
     analysis runs on a copy of the cooked geometry, through a verb."""
@@ -643,14 +653,17 @@ def _check_model(*, node_path: str) -> dict[str, Any]:
     nverts = geo.intrinsicValue("vertexcount")
 
     other: dict[str, int] = {}
+    unmeasured: dict[str, int] = {}      # not polygons and not packed, by type name
     for name in geo.primTypeNames():
         if name == "Poly":
             continue
         found = geo.countPrimType(name)
         if found:
-            kind = ("packed" if name.startswith("Packed") or name == "AlembicRef"
-                    else _PRIM_KINDS.get(name, name.lower()))
+            packed = name.startswith("Packed") or name == "AlembicRef"
+            kind = "packed" if packed else _PRIM_KINDS.get(name, name.lower())
             other[kind] = other.get(kind, 0) + found
+            if not packed:
+                unmeasured[name] = found
 
     if nverts:
         copy = hou.Geometry(geo)
@@ -708,9 +721,11 @@ def _check_model(*, node_path: str) -> dict[str, Any]:
     if curves:
         other["curve"] = other.get("curve", 0) + curves
     report["other"] = other
+    report["unmeasured_prims"] = unmeasured
     if other:
         kinds = ", ".join(f"{v} {k}" for k, v in sorted(other.items()))
         report["skipped"].append(f"only polygons were checked, not {kinds}")
+    _name_overlaps(geo, report.get("overlaps"))
     report["N"] = _attrib_class(geo, "N")
     report["uv"] = uv_class
     report.update(model_check.placement(bbox.minvec(), bbox.maxvec())

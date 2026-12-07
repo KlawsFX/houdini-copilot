@@ -25,6 +25,10 @@ THIN = 0.005               # mean thickness 2V/A over the piece's bbox diagonal
 PAIR_CAP = 2_000           # piece pairs whose boxes overlap, tested for overlap
 SAMPLES = 16               # face centres per piece in the point-inside test
 WORK_CAP = 20_000_000      # sample-triangle evaluations in the point-inside test
+DEPTH_CAP = 10_000_000     # point-triangle evaluations measuring how deep pieces overlap
+DEPTH_STEPS = 5            # sample points along the part of an edge inside the other's box
+DEPTH_EXTRA = 3_000        # surface sample points per piece and direction, besides vertices
+OVERLAPS = 12              # overlapping pairs listed, deepest first
 ROW_CAP = 20_000           # intersection points tested for face-to-face contact
 UV_STRETCH = 2.0           # a texture drawn this many times longer one way than the other
 UV_GRID = 128              # cells along the longer side of the UVs, to find overlaps
@@ -34,7 +38,8 @@ FULL_CHECKS = ("open_edges", "nonmanifold_edges", "pieces", "degenerate_prims",
                "duplicate_points", "inconsistent_winding", "inside_out",
                "hard_edges", "uv_flipped", "uv_zero", "uv_outside",
                "uv_density_spread", "uv_stretched", "uv_overlap",
-               "self_intersections", "overlapping_pieces", "thin")
+               "self_intersections", "overlapping_pieces", "enclosed_pieces",
+               "thin")
 
 # What blocks a clean fracture (measured with rbdmaterialfracture in
 # Houdini 22). Duplicate points alone do not: two boxes touching corner to
@@ -91,7 +96,8 @@ def _components(np, n, lo, hi):
 
 
 def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
-            cap: int = CAP, hits=None, hit_map=None, hit_points=None) -> dict:
+            cap: int = CAP, hits=None, hit_map=None, hit_points=None,
+            listed: int | None = OVERLAPS) -> dict:
     """Measure the closed polygons of a geometry.
 
     P: (points, 3) positions. vpt, vpr, vvi, vpoly: per vertex of every
@@ -102,7 +108,8 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
     sequence of the primitives it lies on, or None when that check was
     skipped. hit_map maps those numbers to primitive numbers (the analysis
     runs on a triangulated copy); None when they already are. hit_points:
-    the positions of those points, if known.
+    the positions of those points, if known. listed: how many overlapping
+    pairs `overlaps` holds, deepest first; None for all of them.
     """
     np = _np()
     P = np.asarray(P, dtype=np.float64).reshape(-1, 3)
@@ -153,12 +160,13 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
     none = {k: None for k in FULL_CHECKS}
     if F > cap:
         rep.update(none, edges=None, closed=None, hard_edge_share=None,
-                   examples=examples,
+                   overlaps=None, overlap_depth_max=None, examples=examples,
                    skipped=[f"over {cap:,} polygons: only counts were made"])
         return rep
     if F == 0:
         rep.update({k: 0 for k in FULL_CHECKS}, edges=0, closed=None,
                    hard_edge_share=0.0, pieces=0, uv_outside=0.0,
+                   overlaps=[], overlap_depth_max=None,
                    examples=examples, skipped=[])
         return rep
 
@@ -267,19 +275,35 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
         if len(real_faces):
             examples["self_intersections"] = _first(np, prim_of[real_faces])
         pairs |= hit_pairs
-    inside_pairs, complete = _inside_pairs(
-        np, P, pt, starts, counts, fid, flabel, closed_piece, pmin, pmax,
-        pdiag, Nf, C, tol, pairs)
+    geom = _piece_geometry(np, P, pt, starts, counts, fid, flabel, L)
+    inside_pairs, complete, enclosed = _inside_pairs(
+        np, geom, P, pt, starts, flabel, closed_piece, pmin, pmax, pdiag, Nf,
+        tol, pairs)
     pairs |= inside_pairs
     if not complete:
         skipped.append("overlapping_pieces: too many piece pairs to test them all")
-    rep["overlapping_pieces"] = (len(pairs) if pairs else
-                                 0 if complete and hits is not None else None)
+    measured = pairs or (complete and hits is not None)
+    rep["overlapping_pieces"] = len(pairs) if pairs else 0 if measured else None
+    rep["enclosed_pieces"] = len(enclosed) if measured else None
+    rep["overlaps"] = [] if measured else None
+    rep["overlap_depth_max"] = None
     if pairs:
         first_face = np.zeros(L, dtype=np.int64)
         first_face[flabel[::-1]] = np.arange(F)[::-1]
         examples["overlapping_pieces"] = _first(
             np, prim_of[first_face[[a for pair in sorted(pairs) for a in pair]]])
+        depths, unmeasured = _depths(np, sorted(pairs), geom, pmin, pmax, tol)
+        if unmeasured:
+            skipped.append(f"overlaps: depth not measured for {unmeasured} "
+                           "pairs (too much work)")
+        known = [d for d in depths.values() if d is not None]
+        rep["overlap_depth_max"] = _sig(max(known)) if known else None
+        ranked = sorted(depths, key=lambda q: (depths[q] is None,
+                                               -(depths[q] or 0.0), q))
+        rep["overlaps"] = [
+            {"prims": [int(prim_of[first_face[q[0]]]), int(prim_of[first_face[q[1]]])],
+             "depth": None if depths[q] is None else _sig(depths[q])}
+            for q in ranked[:listed]]
 
     # Duplicate points: same cell of a grid one tolerance wide.
     cells = np.round(P / tol).astype(np.int64)
@@ -564,15 +588,48 @@ def _winding(np, Q, T):
     return np.abs(2 * np.arctan2(num, den).sum(axis=1) / (4 * math.pi))
 
 
-def _inside_pairs(np, P, pt, starts, counts, fid, flabel, closed_piece, pmin,
-                  pmax, pdiag, Nf, C, tol, known):
+def _sig(value: float) -> float:
+    """A number to 4 significant digits."""
+    return float(f"{value:.4g}")
+
+
+def _piece_geometry(np, P, pt, starts, counts, fid, flabel, L):
+    """(triangles, points): functions giving, for a piece, the fan triangles
+    of its faces (t, 3, 3) and the positions of its distinct points."""
+    n = max(len(P), 1)
+    V = len(pt)
+    local = np.arange(V) - starts[fid]
+    mid = (local >= 1) & (local <= counts[fid] - 2)
+    j = np.flatnonzero(mid)
+    tri = np.stack([P[pt[starts[fid[j]]]], P[pt[j]], P[pt[j + 1]]], axis=1)
+    tri_piece = flabel[fid[j]]
+    by_piece = np.argsort(tri_piece, kind="stable")
+    bounds = np.searchsorted(tri_piece[by_piece], np.arange(L + 1))
+    key = np.unique(flabel[fid] * n + pt)
+    key_piece, key_point = key // n, key % n
+    point_bounds = np.searchsorted(key_piece, np.arange(L + 1))
+
+    def triangles(piece):
+        return tri[by_piece[bounds[piece]:bounds[piece + 1]]]
+
+    def points(piece):
+        return P[key_point[point_bounds[piece]:point_bounds[piece + 1]]]
+
+    return triangles, points
+
+
+def _inside_pairs(np, geom, P, pt, starts, flabel, closed_piece, pmin, pmax,
+                  pdiag, Nf, tol, known):
     """Pairs of closed pieces whose boxes overlap and where points on the
     faces of one, nudged just inside it, lie inside the other: one piece
     inside another, or two overlapping without their faces crossing. Flush
-    contact is not an overlap: the nudged points stay outside."""
+    contact is not an overlap: the nudged points stay outside. Also the
+    pieces wholly inside another one (all their sample points inside it),
+    for pairs whose faces do not cross. Returns (pairs, complete, enclosed)."""
     closed = np.flatnonzero(closed_piece)
+    enclosed: set = set()
     if len(closed) < 2:
-        return set(), True
+        return set(), True, enclosed
     lo, hi = pmin[closed], pmax[closed]
     order = np.argsort(lo[:, 0])
     candidates = []
@@ -587,18 +644,10 @@ def _inside_pairs(np, P, pt, starts, counts, fid, flabel, closed_piece, pmin,
                 if pair not in known:
                     candidates.append(pair)
                     if len(candidates) > PAIR_CAP:
-                        return set(), False
+                        return set(), False, enclosed
     if not candidates:
-        return set(), True
-    # Fan triangles of every face, grouped by piece.
-    V = len(pt)
-    local = np.arange(V) - starts[fid]
-    mid = (local >= 1) & (local <= counts[fid] - 2)
-    j = np.flatnonzero(mid)
-    tri = np.stack([P[pt[starts[fid[j]]]], P[pt[j]], P[pt[j + 1]]], axis=1)
-    tri_piece = flabel[fid[j]]
-    by_piece = np.argsort(tri_piece, kind="stable")
-    bounds = np.searchsorted(tri_piece[by_piece], np.arange(len(pdiag) + 1))
+        return set(), True, enclosed
+    triangles, _points = geom
     face_piece_order = np.argsort(flabel, kind="stable")
     face_bounds = np.searchsorted(flabel[face_piece_order], np.arange(len(pdiag) + 1))
 
@@ -612,9 +661,6 @@ def _inside_pairs(np, P, pt, starts, counts, fid, flabel, closed_piece, pmin,
                  + P[pt[starts[faces] + 2]]) / 3.0
         return first - Nf[faces] * (1e-3 * pdiag[piece])
 
-    def triangles(piece):
-        return tri[by_piece[bounds[piece]:bounds[piece + 1]]]
-
     # Two sample points inside the other piece, in either direction, make
     # an overlap: one alone can be a sample on a boundary or a sliver.
     found, work = set(), 0
@@ -625,12 +671,144 @@ def _inside_pairs(np, P, pt, starts, counts, fid, flabel, closed_piece, pmin,
             Q = samples(x)
             work += len(T) * len(Q)
             if work > WORK_CAP:
-                return found, False
-            inside += int((_winding(np, Q, T) > 0.5).sum())
+                return found, False, enclosed
+            count = int((_winding(np, Q, T) > 0.5).sum())
+            if count == len(Q) and count >= 2:
+                enclosed.add(x)
+            inside += count
             if inside >= 2:
                 found.add((a, b))
                 break
-    return found, True
+    return found, True, enclosed
+
+
+def _closest_distance(np, Q, T):
+    """Distance from each point of Q (s, 3) to the nearest of the triangles
+    T (t, 3, 3): the closest point on a triangle by its vertex, edge and
+    face regions, taken for all pairs at once (in chunks)."""
+    a, b, c = T[None, :, 0, :], T[None, :, 1, :], T[None, :, 2, :]
+    ab, ac = b - a, c - a
+    out = np.empty(len(Q))
+    step = max(1, 200_000 // max(len(T), 1))
+
+    def dot(u, v):
+        return (u * v).sum(axis=2)
+
+    with np.errstate(all="ignore"):
+        for k in range(0, len(Q), step):
+            p = Q[k:k + step, None, :]
+            ap, bp, cp = p - a, p - b, p - c
+            d1, d2 = dot(ab, ap), dot(ac, ap)
+            d3, d4 = dot(ab, bp), dot(ac, bp)
+            d5, d6 = dot(ab, cp), dot(ac, cp)
+            vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+            total = va + vb + vc
+            at = np.where(total != 0, total, 1.0)[..., None]
+            best = a + ab * (vb[..., None] / at) + ac * (vc[..., None] / at)
+            e = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+            best = np.where(((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0))[..., None],
+                            b + (c - b) * e[..., None], best)
+            best = np.where(((vb <= 0) & (d2 >= 0) & (d6 <= 0))[..., None],
+                            a + ac * (d2 / (d2 - d6))[..., None], best)
+            best = np.where(((d6 >= 0) & (d5 <= d6))[..., None], c, best)
+            best = np.where(((vc <= 0) & (d1 >= 0) & (d3 <= 0))[..., None],
+                            a + ab * (d1 / (d1 - d3))[..., None], best)
+            best = np.where(((d3 >= 0) & (d4 <= d3))[..., None], b, best)
+            best = np.where(((d1 <= 0) & (d2 <= 0))[..., None], a, best)
+            best = np.where(np.isfinite(best), best, a)      # a degenerate triangle
+            dist = np.sqrt(((p - best) ** 2).sum(axis=2))
+            out[k:k + step] = dist.min(axis=1)
+    return out
+
+
+def _surface_samples(np, T, lo, hi):
+    """Deterministic sample points on the surface of the triangles T (t, 3, 3)
+    that lie in the box lo..hi: the centre of each triangle, and on each of
+    its three edges and three medians (vertex to the middle of the opposite
+    edge) the part inside the box, taken at DEPTH_STEPS evenly spaced points
+    from its entry to its exit (the ends included). The medians run across the
+    faces, so thin pieces crossing a face are met there too."""
+    if not len(T):
+        return np.zeros((0, 3))
+    near = np.all((T.max(axis=1) >= lo) & (T.min(axis=1) <= hi), axis=1)
+    T = T[near]
+    if not len(T):
+        return np.zeros((0, 3))
+    v0, v1, v2 = T[:, 0], T[:, 1], T[:, 2]
+    mid = lambda p, q: (p + q) / 2.0
+    starts = np.concatenate([v0, v1, v2, v0, v1, v2])
+    ends = np.concatenate([v1, v2, v0, mid(v1, v2), mid(v2, v0), mid(v0, v1)])
+    d = ends - starts
+    with np.errstate(all="ignore"):
+        t_lo, t_hi = (lo - starts) / d, (hi - starts) / d
+    flat = d == 0
+    inside = (starts >= lo) & (starts <= hi)
+    near_t = np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(t_lo, t_hi))
+    far_t = np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(t_lo, t_hi))
+    enter = np.maximum(near_t.max(axis=1), 0.0)
+    leave = np.minimum(far_t.min(axis=1), 1.0)
+    hit = enter <= leave
+    steps = np.linspace(0.0, 1.0, DEPTH_STEPS)
+    t = enter[hit, None] + (leave - enter)[hit, None] * steps[None, :]
+    on_segments = (starts[hit, None, :] + d[hit, None, :] * t[:, :, None]).reshape(-1, 3)
+    return np.concatenate([on_segments, T.mean(axis=1)])
+
+
+def _depths(np, pairs, geom, pmin, pmax, tol):
+    """How deep each overlapping pair of pieces passes into each other, in
+    scene units: the deepest sampled point of either piece below the surface
+    of the other (a point of x whose winding number for the triangles of y is
+    above 0.5; its distance to the nearest triangle of y; the largest over
+    both directions).
+
+    The points are the vertices, and the surface points of _surface_samples
+    (the centre of every triangle, DEPTH_STEPS points along each edge and
+    median inside the other piece's box), so a thin box pushed through a tube
+    is measured even when no vertex lies inside. The depth comes from sampled
+    points only, so it is a lower bound: the real deepest point can lie
+    between samples, by up to about a quarter of the length of the stretch
+    of an edge inside the other's box. None when no sampled point lies inside
+    the other piece, or when the vertices alone would take more than
+    DEPTH_CAP evaluations; the surface points are added while the pair's
+    share of the cap lasts (at most DEPTH_EXTRA per direction, evenly thinned
+    when there are more). Returns ({pair: depth or None}, how many pairs
+    were left unmeasured for the cap)."""
+    triangles, points = geom
+    result: dict = {}
+    work = unmeasured = 0
+    for a, b in pairs:
+        jobs = []
+        for x, y in ((a, b), (b, a)):
+            pts = points(x)
+            keep = np.all((pts > pmin[y] - tol) & (pts < pmax[y] + tol), axis=1)
+            T = triangles(y)
+            extra = _surface_samples(np, triangles(x), pmin[y] - tol, pmax[y] + tol)
+            jobs.append((pts[keep], extra, T))
+        cost = sum(len(Q) * len(T) for Q, _e, T in jobs)
+        if work + cost > DEPTH_CAP:
+            result[(a, b)] = None
+            unmeasured += 1
+            continue
+        work += cost
+        deepest = 0.0
+        for Q, extra, T in jobs:
+            if not len(T):
+                continue
+            room = min(DEPTH_EXTRA, (DEPTH_CAP - work) // (2 * len(T)))
+            if len(extra) > room:
+                extra = extra[np.linspace(0, len(extra) - 1, room).astype(np.int64)]                     if room > 0 else extra[:0]
+            work += len(extra) * len(T)
+            Q = np.concatenate([Q, extra]) if len(extra) else Q
+            if not len(Q):
+                continue
+            inside = np.zeros(len(Q), dtype=bool)
+            step = max(1, 200_000 // len(T))
+            for k in range(0, len(Q), step):
+                inside[k:k + step] = _winding(np, Q[k:k + step], T) > 0.5
+            if inside.any():
+                deepest = max(deepest, float(_closest_distance(np, Q[inside], T).max()))
+        result[(a, b)] = deepest if deepest > tol else None
+    return result, unmeasured
 
 
 def fracture(rep: dict) -> tuple:
@@ -651,8 +829,28 @@ def _n(count: int, noun: str) -> str:
     return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
+def _metres(value: float) -> str:
+    text = f"{value:.3g}"
+    return f"{value:.6f}".rstrip("0") if "e" in text else text
+
+
 def _pct(share: float) -> str:
     return f"{share * 100:.0f}%" if share >= 0.01 else f"{share * 100:.1f}%"
+
+
+def unmeasured_sentence(kinds) -> str | None:
+    """One sentence for the primitives that are not polygons, by type name
+    ({"Sphere": 2, "Mesh": 1}), or None when there are none."""
+    kinds = {k: v for k, v in (kinds or {}).items() if v}
+    if not kinds:
+        return None
+    total = sum(kinds.values())
+    names = ", ".join(f"{v} {k}" for k, v in
+                      sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0])))
+    what = ("1 primitive is not a polygon" if total == 1
+            else f"{total} primitives are not polygons")
+    return (f"{what} ({names}) and {'was' if total == 1 else 'were'} not "
+            "measured: set the primitive type to Polygon or add a `convert`")
 
 
 def issues(rep: dict) -> list[str]:
@@ -681,8 +879,17 @@ def issues(rep: dict) -> list[str]:
                    "through other polygons (boolean union, or vdbfrompolygons "
                    "then convertvdb for a messy mesh)")
     if count("overlapping_pieces"):
-        out.append(f"{_n(count('overlapping_pieces'), 'pair')} of closed "
-                   "pieces overlapping or one inside another (boolean union)")
+        n = count("overlapping_pieces")
+        deep = rep.get("overlap_depth_max")
+        out.append(f"{_n(n, 'pair')} of closed pieces "
+                   f"{'passes' if n == 1 else 'pass'} into each other"
+                   + (f", up to {_metres(deep)} m deep" if deep else "")
+                   + ": right where joined parts are seated for a render, a "
+                   "fault where the parts are not joined; for fracture or a "
+                   "simulation make them meet flush or boolean union")
+    if count("enclosed_pieces"):
+        out.append(f"{_n(count('enclosed_pieces'), 'closed piece')} wholly inside "
+                   "another: hidden geometry (delete it, or boolean union)")
     if count("inside_out"):
         out.append(f"{_n(count('inside_out'), 'closed piece')} inside out: "
                    "normals point inwards (reverse)")
@@ -700,6 +907,9 @@ def issues(rep: dict) -> list[str]:
     if count("open_edges"):
         out.append(f"{_n(count('open_edges'), 'open edge')}: the mesh is not closed "
                    "(polyfill, or fuse then clean)")
+    sentence = unmeasured_sentence(rep.get("unmeasured_prims"))
+    if sentence:
+        out.append(sentence)
     if count("hard_edges"):
         out.append(f"{_n(count('hard_edges'), 'hard edge')} sharper than "
                    f"{HARD_ANGLE:.0f} degrees with no bevel "

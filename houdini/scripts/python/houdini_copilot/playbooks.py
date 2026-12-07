@@ -165,7 +165,13 @@ _TRIGGERS = {
                               "furniture", "electronics", "bolt"),
     "modeling-organic": ("rock", "cliff", "creature", "organic", "boulder", "eroded"),
     "modeling-curves": ("bottle", "pipe", "cable", "vase", "hose", "lathe", "revolve"),
-    "modeling-by-parts": ("desk fan", "robot", "engine", "vehicle", "as one model"),
+    # A big model of several sections, each its own network (the playbook's
+    # "when:"), not any prop with many pieces. No "tank" (a flip tank), "rig"
+    # (a KineFX rig) or "crane" (a camera crane).
+    "modeling-by-parts": ("robot", "engine", "vehicle", "mech", "spaceship", "starship",
+                          "aircraft", "airplane", "helicopter", "locomotive", "excavator",
+                          "bulldozer", "by part", "section by section",
+                          "parts file", "in sections", "sections that meet"),
     "modeling-finish": ("ready to texture", "clean it up", "clean up", "cleanup"),
 }
 _FORMS = ("modeling-architecture", "modeling-hard-surface", "modeling-organic",
@@ -238,6 +244,10 @@ def suggest(text: str, already=(), folder: Path | None = None) -> list[str]:
         if hits:
             scored.append((-hits, order, slug))
     topics = [slug for _, _, slug in sorted(scored)]
+    # Every model needs the rules in the base playbook: a model request that
+    # names no kind gets it, after the topics it did name.
+    if modeling and not any(slug.startswith("modeling") for slug in topics):
+        topics.append("modeling")
     if routing.judged_by_eye(request) and not modeling:
         if _SHOT_WORDS.search(plain):
             topics.append("cinematography")

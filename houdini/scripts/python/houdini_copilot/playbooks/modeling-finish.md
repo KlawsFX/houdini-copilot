@@ -62,6 +62,9 @@ Run `check_model(node_path)` on the output null.
 - UVs for a texture: `uv_density_spread` near 1 (3 shows as sharp beside blurred), `uv_stretched` near 0, `uv_overlap` 0 unless the texture tiles.
 - Depends on the model: `open_edges` and `closed` (fine on leaf cards, ground planes, cloth), `ngons` (fine on flat caps of static props), `hard_edges` (expected on a faceted crystal, a bug on a machined part), UVs (a proxy may skip them).
 - Always: real size, ground contact, origin at the base centre.
+- Joints: `overlapping_pieces` counts pairs of closed pieces that share space. `overlaps` lists up to 12, deepest first, each with a primitive number from both pieces, their `name` values when a `name` attribute exists, and `depth` in metres (null when not measured). `overlap_depth_max` is the deepest. Go through the pairs and say for each which joint it is, at the depth you meant (`modeling`, How parts meet). A pair that is not a joint you intended gets fixed: move the part, or union it. For fracture or a simulation every pair is a fault.
+- `unmeasured_prims`: primitives that are not polygons (Sphere, Tube, Mesh, NURBS), by type. They were not measured: convert them to polygons, then check again.
+- `enclosed_pieces`: closed pieces wholly inside another. Hidden geometry: delete it or fold it into the outer part.
 
 Loop: run it, fix the worst issue, run it again, until `issues` is empty or each remaining one is explained to the user. Then `look` from three-quarter view and from the side.
 

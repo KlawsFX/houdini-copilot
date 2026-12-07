@@ -113,13 +113,73 @@ class InspectTests(unittest.TestCase):
         self.assertTrue(report["ok"], report["issues"])
         self.assertTrue(any("share space" in n for n in report["notes"]))
 
-    def test_items_of_two_sections_that_clash(self):
+    def _spiked(self, **extra):
         spec = beacon()
+        spec.update(extra)
         spec["sections"]["20_post"]["envelope"]["min"][1] = 0.0
         spec["sections"]["20_post"]["items"].append(
             {"id": "spike", "min": [-0.01, 0.02, -0.01], "max": [0.01, 0.1, 0.01]})
+        return spec
+
+    def test_attached_items_that_seat_are_a_note_by_default(self):
+        report = parts_spec.inspect(self._spiked())
+        self.assertTrue(report["ok"], report["issues"])
+        self.assertIn("10_base.plate and 20_post.spike seat 0.03 m into each other.",
+                      report["notes"])
+
+    def test_attached_items_that_overlap_are_an_issue_when_flush(self):
+        # The old rule, kept for fracture and simulation models.
+        issues = parts_spec.inspect(self._spiked(joints="flush"))["issues"]
+        self.assertIn('10_base.plate and 20_post.spike pass 0.03 m into each other; '
+                      'with "joints": "flush" joined pieces touch and do not overlap.',
+                      issues)
+
+    def test_unattached_items_that_cross_are_an_issue(self):
+        spec = self._spiked()
+        spec["sections"]["20_post"]["attaches_to"] = []
+        spec["interfaces"]["base_to_post"]["between"] = ["10_base", "20_post"]
         issues = parts_spec.inspect(spec)["issues"]
-        self.assertTrue(any("10_base.plate and 20_post.spike" in i for i in issues), issues)
+        self.assertIn("10_base.plate and 20_post.spike pass 0.03 m into each other, "
+                      "and 10_base and 20_post do not attach. Move one, or attach "
+                      "the sections.", issues)
+
+    def test_a_bad_joints_value_is_an_issue(self):
+        for bad in ("glued", 1, None):
+            issues = parts_spec.inspect(beacon() | {"joints": bad})["issues"]
+            self.assertTrue(any('"joints" must be "seated"' in i and '"flush"' in i
+                                for i in issues), issues)
+        for good in ("seated", "flush"):
+            self.assertTrue(parts_spec.inspect(beacon() | {"joints": good})["ok"])
+
+    def test_a_seated_pair_still_meets_for_face_fit_and_support(self):
+        spec = beacon()
+        # The post sinks 10 mm into the plate; its only contact is the seat.
+        spec["sections"]["20_post"]["envelope"]["min"][1] = 0.04
+        spec["sections"]["20_post"]["items"][0] = {
+            "id": "tube", "min": [-0.025, 0.04, -0.025], "max": [0.025, 0.45, 0.025]}
+        report = parts_spec.inspect(spec)
+        self.assertTrue(report["ok"], report["issues"])
+        self.assertTrue(any("seat 0.01 m" in n for n in report["notes"]), report["notes"])
+        self.assertFalse(any("none of their items meet" in i or "held up" in i
+                             for i in report["issues"]))
+
+    def test_many_copies_seated_in_one_neighbour_give_one_note(self):
+        spec = fan()
+        spec["sections"]["20_vanes"]["items"][0]["min"][0] = 0.09
+        report = parts_spec.inspect(spec)
+        self.assertTrue(report["ok"], report["issues"])
+        seats = [n for n in report["notes"] if " seat " in n]
+        self.assertEqual(len(seats), 1, seats)
+        self.assertIn("10_hub.hub and 20_vanes.vane seat", seats[0])
+
+    def test_assembly_lets_a_seated_attached_pair_pass(self):
+        spec = beacon()
+        measured = measured_as_designed(spec)
+        measured["20_post"]["min"] = [-0.03, 0.04, -0.03]  # sunk into the plate
+        report = parts_spec.assembly(
+            spec, measured, {frozenset(("10_base", "20_post")): {"hits": 40, "distance": 0.0}})
+        self.assertFalse(any("10_base and 20_post" in i for i in report["issues"]),
+                         report["issues"])
 
     def test_bad_references_and_shapes(self):
         spec = beacon()
@@ -309,6 +369,55 @@ class AssemblyTests(unittest.TestCase):
         touching = parts_spec.assembly(spec, measured, {pair: {"hits": 5}})
         self.assertTrue(touching["clean"], touching["issues"])
 
+    def test_built_sections_that_pass_into_each_other_seat_by_default(self):
+        spec = beacon()
+        pair = frozenset(("10_base", "20_post"))
+        report = parts_spec.assembly(spec, measured_as_designed(spec),
+                                     {pair: {"hits": 8, "depth": 0.01}})
+        self.assertIn("10_base and 20_post seat 0.01 m into each other.",
+                      report["notes"])
+        self.assertTrue(report["clean"], report["issues"])
+
+    def test_flush_joints_make_a_built_overlap_an_issue(self):
+        spec = beacon()
+        spec["joints"] = "flush"
+        pair = frozenset(("10_base", "20_post"))
+        report = parts_spec.assembly(spec, measured_as_designed(spec),
+                                     {pair: {"hits": 8, "depth": 0.01}})
+        self.assertFalse(report["clean"])
+        text = " | ".join(report["issues"])
+        self.assertIn("10_base and 20_post pass 0.01 m into each other; with "
+                      "\"joints\": \"flush\" joined sections touch and do not "
+                      "overlap.", text)
+        self.assertIn("interface base_to_post", text)
+
+    def test_no_depth_behaves_as_before(self):
+        spec = beacon()
+        spec["joints"] = "flush"
+        pair = frozenset(("10_base", "20_post"))
+        report = parts_spec.assembly(spec, measured_as_designed(spec),
+                                     {pair: {"hits": 8}})
+        self.assertTrue(report["clean"], report["issues"])
+        self.assertFalse(any("into each other" in n for n in report["notes"]))
+
+    def test_a_depth_within_the_tolerance_is_ignored(self):
+        for joints in ("seated", "flush"):
+            spec = beacon()
+            spec["joints"] = joints
+            pair = frozenset(("10_base", "20_post"))
+            report = parts_spec.assembly(spec, measured_as_designed(spec),
+                                         {pair: {"hits": 8, "depth": 0.002}})
+            self.assertTrue(report["clean"], report["issues"])
+            self.assertFalse(any("into each other" in n for n in report["notes"]))
+
+    def test_a_depth_that_could_not_be_measured_is_noted(self):
+        spec = beacon()
+        pair = frozenset(("10_base", "20_post"))
+        report = parts_spec.assembly(spec, measured_as_designed(spec), {
+            pair: {"hits": 8, "depth_skipped": "too much work"}})
+        self.assertTrue(any("depth not measured (too much work)" in n
+                            for n in report["notes"]), report["notes"])
+
     def test_skipped_pairs_are_noted_even_when_covered(self):
         spec = beacon()
         measured = measured_as_designed(spec)
@@ -380,11 +489,20 @@ class ShapeTests(unittest.TestCase):
         self.assertTrue(any("20_vanes.vane: leaves its section's envelope" in i
                             for i in issues), issues)
 
-    def test_a_vane_through_the_hub_is_a_clash(self):
+    def test_a_vane_through_the_hub_is_a_seat_unless_flush_or_unattached(self):
         spec = fan()
         spec["sections"]["20_vanes"]["items"][0]["min"][0] = 0.05
-        issues = parts_spec.inspect(spec)["issues"]
-        self.assertTrue(any("10_hub.hub and 20_vanes.vane#" in i for i in issues), issues)
+        report = parts_spec.inspect(spec)
+        self.assertTrue(report["ok"], report["issues"])
+        self.assertTrue(any("10_hub.hub and 20_vanes.vane seat" in n
+                            for n in report["notes"]), report["notes"])
+        spec["joints"] = "flush"
+        self.assertTrue(any("10_hub.hub and 20_vanes.vane pass" in i
+                            for i in parts_spec.inspect(spec)["issues"]))
+        spec["joints"] = "seated"
+        spec["sections"]["20_vanes"]["attaches_to"] = []
+        self.assertTrue(any("do not attach" in i and "10_hub" in i and "20_vanes" in i
+                            for i in parts_spec.inspect(spec)["issues"]))
 
     def test_an_angled_strut_is_measured_turned(self):
         spec = fan()

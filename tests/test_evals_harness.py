@@ -191,5 +191,39 @@ class Report(unittest.TestCase):
         self.assertEqual(entry["runs"], {"staircase": [2, 3], "copy_boxes": [3, 3]})
 
 
+class PreludeSurfaces(unittest.TestCase):
+    """The prelude's surface list, read without Houdini (hou is stubbed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import types
+        saved = sys.modules.get("hou")
+        sys.modules["hou"] = types.ModuleType("hou")
+        try:
+            cls.ns = {}
+            source = (ROOT / "tests" / "evals" / "prelude.py").read_text(encoding="utf-8")
+            exec(compile(source, "prelude", "exec"), cls.ns)
+        finally:
+            if saved is None:
+                sys.modules.pop("hou", None)
+            else:
+                sys.modules["hou"] = saved
+
+    def test_surfaces_become_polygons_but_volumes_and_polys_do_not(self):
+        surfaces = set(self.ns["_SURFACES"])
+        self.assertTrue({"Mesh", "NURBMesh", "BezierMesh", "Sphere", "Tube", "Circle",
+                         "PolySoup"} <= surfaces)
+        for kept in ("Poly", "Volume", "VDB", "PackedGeometry", "NURBCurve", "MetaBall"):
+            self.assertNotIn(kept, surfaces)
+
+    def test_every_surface_type_is_in_the_tessellation_snippet(self):
+        for name in self.ns["_SURFACES"]:
+            self.assertIn('"%s"' % name, self.ns["_TESSELLATE_VEX"])
+
+    def test_unmeasured_prims_is_documented(self):
+        doc = self.ns["unmeasured_prims"].__doc__
+        self.assertTrue(doc and chr(10) not in doc.strip())
+
+
 if __name__ == "__main__":
     unittest.main()

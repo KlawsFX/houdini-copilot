@@ -24,7 +24,7 @@ Model with the `modeling-*` playbooks, prepare here, simulate with `rbd`.
 ## One solid per part
 
 - One object in reality: `boolean` Operation (`booleanop`) Union, never a merge. Two overlapping merged boxes fractured into pieces with 14% extra volume. Union with the merge on input A alone fixed it exactly.
-- Separate objects: exact contact or a small gap, never overlapping. No internal faces or self-intersections.
+- Separate objects: exact contact or a small gap, never overlapping, not even the few millimetres a render seats a joint. No internal faces or self-intersections. `overlapping_pieces` must be 0; in a parts file write `"joints": "flush"`.
 - Too messy to fix: `vdbfrompolygons` Voxel Size (`voxelsize`), `convertvdb` Convert To (`conversion`) Polygons, `remesh` Target Size (`targetsize`) twice the voxel. Edges move up to one voxel: keep it under half the smallest detail. On a 1 m block, 0.05 gave 2,268 polygons, 0.01 gave 56,000.
 
 ## Build-up that breaks believably
