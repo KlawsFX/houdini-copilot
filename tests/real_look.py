@@ -2378,5 +2378,353 @@ class Corpus(unittest.TestCase):
                     self.same(base, shoot(args, move, turn), move, turn)
 
 
+EVAL_RUN = ROOT / "out" / "evals" / "20261207-230126-sonnet"
+
+# The sun's direction of travel against a camera's forward, round the up axis,
+# measured on the scene and not read back from the tool.
+SUN_AXIS = """
+def _axis_angle(sun, cam):
+    a, b = _dir(sun), _dir(cam)
+    return math.degrees(math.acos(max(-1.0, min(1.0, (a[0] * b[0] + a[2] * b[2]) / (math.hypot(a[0], a[2]) * math.hypot(b[0], b[2]))))))
+"""
+
+CAMERA_STAGE = ("cam = stage.createNode('camera', 'cam'); cam.setInput(0, hero)\n"
+                "cam.parm('primpath').set('/cameras/cam'); cam.parmTuple('t').set((0, 1.6, 8))\n")
+
+
+def sky_stage(azimuth: float, altitude: float = 6.0) -> str:
+    return (CLEAR + HERO + CAMERA_STAGE +
+            "sky = stage.createNode('karmaphysicalsky', 'sky'); sky.setInput(0, cam)\n"
+            f"sky.parm('primpath').set('/lights/sky'); sky.parm('solar_altitude').set({altitude})\n"
+            f"sky.parm('solar_azimuth').set({azimuth}); sky.setDisplayFlag(True)\n")
+
+
+class CheckShot(unittest.TestCase):
+    def shot(self, **args) -> dict:
+        reply = houdini.execute("workflow.check_shot", args, timeout=150)
+        self.assertEqual(reply.get("status"), "success", str(reply)[:900])
+        return reply["data"]
+
+    def rig(self, **args) -> dict:
+        reply = houdini.execute("workflow.setup_look_rig", args, timeout=150)
+        self.assertEqual(reply.get("status"), "success", str(reply)[:900])
+        return reply["data"]
+
+    def camera(self, data: dict, path: str) -> dict:
+        return next(one for one in data["cameras"] if one["path"] == path)
+
+    def test_a_physical_sky_is_measured_through_the_sun_it_makes(self):
+        # Solar Azimuth is a compass bearing: 200 puts the sun 20 degrees off the axis of
+        # a camera looking down -Z, 20 puts it 160 off, and the tool says so.
+        for azimuth, angle, side in ((200.0, 20.0, "left"), (20.0, 160.0, "right"),
+                                     (90.0, 90.0, "right"), (180.0, 0.0, "centre")):
+            with self.subTest(azimuth=azimuth):
+                houdini.value(sky_stage(azimuth))
+                data = self.shot(subject="/world/hero")
+                self.assertEqual(data["context"], "solaris")
+                cam = self.camera(data, "/cameras/cam")
+                (one,) = cam["lights"]
+                self.assertEqual(one["light"], "/lights/sky/sun")
+                self.assertAlmostEqual(one["angle_from_camera_deg"], angle, delta=1.0)
+                self.assertAlmostEqual(
+                    one["angle_from_camera_deg"],
+                    houdini.value(STAGE + SUN_AXIS, "_axis_angle('/lights/sky/sun', '/cameras/cam')"),
+                    delta=0.1)
+                self.assertEqual(one["side_of_picture"], side)
+                self.assertAlmostEqual(one["elevation_deg"], 6.0, delta=0.5)
+                # The sky dome is a light too, with its own parameters and no angle.
+                kinds = {light["path"]: light for light in data["lights"]}
+                self.assertEqual(kinds["/lights/sky/sun"]["kind"], "distant")
+                self.assertEqual(kinds["/lights/sky/sky"]["kind"], "sky dome")
+                self.assertEqual(kinds["/lights/sky/sky"]["sky_parameters"]["solar_azimuth"], azimuth)
+                self.assertIn("direction", kinds["/lights/sky/sky"])
+        self.assertIn("Solar Azimuth", " ".join(data["notes"]))
+
+    def test_the_lens_and_where_the_camera_stands(self):
+        houdini.value(sky_stage(200.0))
+        data = self.shot(subject="/world/hero")
+        cam = self.camera(data, "/cameras/cam")
+        lens, stands = cam["lens"], cam["stands"]
+        # The camera node's defaults: 50 mm on a 20.955 mm aperture, no f-stop.
+        self.assertAlmostEqual(lens["focal_mm"], 50.0, places=2)
+        self.assertAlmostEqual(lens["aperture_mm"], 20.955, places=2)
+        self.assertAlmostEqual(lens["full_frame_focal_mm"], 85.9, delta=0.2)
+        self.assertEqual(lens["fstop"], 0.0)
+        self.assertIn("no depth of field", " ".join(data["notes"]))
+        self.assertAlmostEqual(stands["height_above_ground_m"], 1.6, delta=0.01)
+        self.assertEqual(stands["ground"], "/world/ground")
+        self.assertAlmostEqual(stands["distance_to_subject_m"],
+                               math.dist((0, 1.6, 8), (0, 1.0, 0)), delta=0.01)
+        # An 86 mm equivalent lens 8 m from a 2 m sphere cuts it at the frame's top and bottom.
+        self.assertTrue(stands["cut_by_frame"])
+        self.assertGreater(stands["subject_fills_frame"], 1.0)
+        self.assertAlmostEqual(stands["focus_minus_distance_m"], 5.0 - stands["distance_to_subject_m"],
+                               delta=0.01)
+        # Changed after the first reading: the tool reads the scene as it is now.
+        houdini.value("c = hou.node('/stage/cam'); c.parm('focalLength').set(24); "
+                      "c.parm('fStop').set(4); c.parm('focusDistance').set(8); c.parm('ty').set(1.2)")
+        again = self.camera(self.shot(subject="/world/hero"), "/cameras/cam")
+        self.assertAlmostEqual(again["lens"]["focal_mm"], 24.0, places=2)
+        self.assertEqual(again["lens"]["fstop"], 4.0)
+        self.assertAlmostEqual(again["stands"]["height_above_ground_m"], 1.2, delta=0.01)
+        self.assertFalse(again["stands"]["cut_by_frame"])
+        self.assertLess(again["stands"]["subject_fills_frame"], 1.0)
+        self.assertAlmostEqual(again["stands"]["focus_minus_distance_m"],
+                               8.0 - again["stands"]["distance_to_subject_m"], delta=0.01)
+        near, far = again["stands"]["sharp_from_to_m"]
+        self.assertLess(near, 8.0)
+        self.assertTrue(far == "infinity" or far > 8.0)
+
+    def test_an_obj_scene_with_a_camera_and_lights(self):
+        houdini.value(
+            CLEAR + TOWER +
+            "cam = obj.createNode('cam', 'cam'); cam.parmTuple('t').set((0, 1.6, 60))\n"
+            "sun = obj.createNode('hlight', 'sun'); sun.parm('light_type').set('distant')\n"
+            "sun.parmTuple('r').set((-30, 40, 0)); sun.parm('light_intensity').set(2)\n"
+            "sun.parm('light_exposure').set(1)\n"
+            "lamp = obj.createNode('hlight', 'lamp'); lamp.parm('light_type').set('grid')\n"
+            "lamp.parmTuple('t').set((6, 3, 30)); lamp.parm('light_intensity').set(1)\n"
+            "off = obj.createNode('hlight', 'off'); off.parm('light_enable').set(0)\n")
+        data = self.shot(subject="/obj/tower")
+        self.assertEqual(data["context"], "obj")
+        self.assertEqual(data["subject"]["paths"], ["/obj/tower"])
+        self.assertFalse(data["subject"]["guessed"])
+        self.assertEqual(data["lights_off"], ["/obj/off"])
+        cam = self.camera(data, "/obj/cam")
+        # Neither a render node nor a window names a camera: the only one is the capture's.
+        self.assertTrue(cam["captures_through"])
+        self.assertAlmostEqual(cam["lens"]["focal_mm"], 50.0, places=2)
+        self.assertAlmostEqual(cam["lens"]["full_frame_focal_mm"], 50.0 / 41.4214 * 36.0, delta=0.1)
+        self.assertEqual(cam["lens"]["fstop"], 5.6)
+        self.assertAlmostEqual(cam["stands"]["distance_to_subject_m"],
+                               math.dist((0, 1.6, 60), (0, 15, 0)), delta=0.05)
+        lights = {one["light"]: one for one in cam["lights"]}
+        # The sun travels along -Z turned 40 degrees: 40 off the axis, 30 up, from the right.
+        self.assertAlmostEqual(lights["/obj/sun"]["angle_from_camera_deg"], 40.0, delta=0.5)
+        self.assertEqual(lights["/obj/sun"]["side_of_picture"], "right")
+        self.assertAlmostEqual(lights["/obj/sun"]["elevation_deg"], 30.0, delta=0.5)
+        # The lamp is where it stands, seen from the subject's middle.
+        self.assertAlmostEqual(lights["/obj/lamp"]["angle_from_camera_deg"],
+                               math.degrees(math.atan2(6.0, 30.0)), delta=0.5)
+        self.assertEqual(lights["/obj/lamp"]["side_of_picture"], "right")
+        self.assertNotIn("/obj/off", lights)
+        stops = {one["path"]: one["stops"] for one in data["lights"]}
+        self.assertAlmostEqual(stops["/obj/sun"], 2.0, delta=0.01)       # log2(2) + 1
+        self.assertAlmostEqual(stops["/obj/lamp"], 0.0, delta=0.01)
+        # With none named the subject is a guess, and the reply says so.
+        guessed = self.shot()
+        self.assertTrue(guessed["subject"]["guessed"])
+        self.assertIn("No subject was named", " ".join(guessed["notes"]))
+        # With nothing to measure from, a lamp has no angle and a sun still has one.
+        houdini.value("[n.destroy() for n in hou.node('/obj').children() if n.type().name() == 'geo']")
+        bare = self.shot()
+        self.assertNotIn("subject", bare)
+        self.assertEqual([one["light"] for one in self.camera(bare, "/obj/cam")["lights"]],
+                         ["/obj/sun"])
+
+    def test_nothing_changes_in_the_scene_and_an_empty_scene_is_a_clear_error(self):
+        houdini.value(sky_stage(200.0))
+        before = houdini.value("sorted(n.path() for n in hou.node('/').allSubChildren())")
+        self.shot(subject="/world/hero")
+        self.assertEqual(houdini.value("sorted(n.path() for n in hou.node('/').allSubChildren())"),
+                         before)
+        houdini.value(CLEAR)
+        reply = houdini.execute("workflow.check_shot", {})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIn("no camera and no light", str(reply))
+
+    def test_the_rig_lights_for_the_scene_s_own_camera_and_adds_none(self):
+        for sun_side in ("left", "right"):
+            with self.subTest(sun_side=sun_side):
+                houdini.value(CLEAR + HERO + CAMERA_STAGE + "cam.setDisplayFlag(True)\n")
+                put = houdini.value(
+                    STAGE, "[list(_xf('/cameras/cam').ExtractTranslation()), "
+                    "_attr('/cameras/cam', 'focalLength'), _attr('/cameras/cam', 'horizontalAperture')]")
+                data = self.rig(subject="/world/hero", camera="/cameras/cam",
+                                lighting="golden_hour", sun_side=sun_side)
+                self.assertEqual(data["camera"]["path"], "/cameras/cam")
+                self.assertTrue(data["camera"]["scene_camera"])
+                self.assertNotIn("look_cam", houdini.value(STAGE, "_rig('/stage')"))
+                self.assertNotIn("/cameras/look_cam",
+                                 houdini.value(STAGE, "[str(p.GetPath()) for p in _stg().Traverse()]"))
+                self.assertIn("not moved", data["note"])
+                # Its place and lens are as they were.
+                self.assertEqual(houdini.value(
+                    STAGE, "[list(_xf('/cameras/cam').ExtractTranslation()), "
+                    "_attr('/cameras/cam', 'focalLength'), _attr('/cameras/cam', 'horizontalAperture')]"),
+                    put)
+                # The key is off that camera's axis as the rig says and as the scene measures.
+                angle = houdini.value(STAGE + SUN_AXIS, "_axis_angle(_sun(), '/cameras/cam')")
+                self.assertAlmostEqual(angle, data["key_light"]["angle_from_camera_deg"], delta=1.0)
+                self.assertTrue(45.0 <= angle <= 150.0, angle)
+                measured = self.camera(self.shot(subject="/world/hero"), "/cameras/cam")["lights"][0]
+                self.assertAlmostEqual(measured["angle_from_camera_deg"], angle, delta=0.5)
+                self.assertEqual(measured["side_of_picture"], sun_side)
+                # Renders and captures go through it.
+                self.assertEqual(houdini.value(
+                    STAGE, "[str(t) for p in _stg().Traverse() if p.IsA(UsdRender.Settings) "
+                    "for t in UsdRender.Settings(p).GetCameraRel().GetTargets()]"),
+                    ["/cameras/cam"])
+                self.assertEqual(self.shot(subject="/world/hero")["capture_camera"], "/cameras/cam")
+
+    def test_without_a_camera_each_of_the_scene_s_cameras_is_named_with_the_key_s_angle(self):
+        houdini.value(CLEAR + HERO + CAMERA_STAGE + "cam.setDisplayFlag(True)\n")
+        data = self.rig(subject="/world/hero", lighting="golden_hour")
+        self.assertIn("/cameras/look_cam", houdini.value(
+            STAGE, "[str(p.GetPath()) for p in _stg().Traverse()]"))
+        (named,) = data["scene_cameras"]
+        self.assertEqual(named["path"], "/cameras/cam")
+        self.assertFalse(named["chosen"])
+        self.assertIn("/cameras/cam", data["note"])
+        self.assertIn("camera=<its path>", data["note"])
+        # What the rig says of the scene's camera is what the check measures.
+        shot = self.shot(subject="/world/hero")
+        measured = self.camera(shot, "/cameras/cam")["lights"][0]
+        self.assertAlmostEqual(measured["angle_from_camera_deg"],
+                               named["key_angle_from_camera_deg"], delta=0.5)
+        self.assertEqual(measured["side_of_picture"], named["side_of_picture"])
+        # The rig's own camera, which the render goes through, is not what the scene had.
+        self.assertEqual(shot["render_camera"], "/cameras/look_cam")
+        # A rig's camera is not the scene's: it cannot be named.
+        reply = houdini.execute("workflow.setup_look_rig", {
+            "subject": "/world/hero", "camera": "/cameras/look_cam"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIn("camera the look rig made", str(reply))
+        reply = houdini.execute("workflow.setup_look_rig", {
+            "subject": "/world/hero", "camera": "/world/hero"})
+        self.assertNotEqual(reply.get("status"), "success")
+        self.assertIn("not a camera of the scene", str(reply))
+        self.assertIn("/cameras/cam", str(reply))
+
+    def test_the_rig_lights_for_an_obj_camera_and_leaves_it_alone(self):
+        houdini.value(CLEAR + TOWER + "cam = obj.createNode('cam', 'cam'); "
+                      "cam.parmTuple('t').set((20, 1.6, 70)); cam.parmTuple('r').set((0, 15, 0))\n")
+        put = houdini.value("[list(hou.node('/obj/cam').worldTransform().asTuple()), "
+                            "hou.node('/obj/cam').evalParm('focal')]")
+        data = self.rig(subject="/obj/tower", camera="/obj/cam", lighting="afternoon")
+        self.assertEqual(data["camera"]["path"], "/obj/cam")
+        self.assertNotIn("look_cam", houdini.value(OBJ, "_rig('/obj')"))
+        self.assertEqual(houdini.value("[list(hou.node('/obj/cam').worldTransform().asTuple()), "
+                                       "hou.node('/obj/cam').evalParm('focal')]"), put)
+        measured = self.camera(self.shot(subject="/obj/tower"), "/obj/cam")["lights"]
+        sun = next(one for one in measured if one["light"] == "/obj/look_sun")
+        self.assertAlmostEqual(sun["angle_from_camera_deg"], data["key_light"]["angle_from_camera_deg"],
+                               delta=1.0)
+        self.assertTrue(45.0 <= sun["angle_from_camera_deg"] <= 150.0)
+        self.assertTrue(self.shot(subject="/obj/tower")["cameras"][0]["captures_through"])
+        # Another side of the subject is another view: the key follows the camera.
+        houdini.value("c = hou.node('/obj/cam'); c.parmTuple('t').set((-60, 1.6, -40)); "
+                      "c.parmTuple('r').set((0, 235, 0))")
+        again = self.rig(subject="/obj/tower", camera="/obj/cam", lighting="afternoon")
+        moved = next(one for one in self.camera(self.shot(subject="/obj/tower"), "/obj/cam")["lights"]
+                     if one["light"] == "/obj/look_sun")
+        self.assertAlmostEqual(moved["angle_from_camera_deg"],
+                               again["key_light"]["angle_from_camera_deg"], delta=1.0)
+
+    def test_the_scenes_the_model_left_say_the_angle_that_was_there(self):
+        for name, camera, angle, side in (
+                ("shot_golden_hour-2.hip", "/cameras/cam", 20.0, "left"),
+                ("shot_golden_hour-2.hip", "/cameras/look_cam", 45.0, "left"),
+                ("shot_golden_hour-1.hip", "/cameras/cam", 160.0, "right"),
+                ("shot_golden_hour-1.hip", "/cameras/look_cam", 135.0, "right")):
+            path = EVAL_RUN / name
+            if not path.exists():
+                self.skipTest("the saved eval scenes are not here")
+            with self.subTest(scene=name, camera=camera):
+                houdini.value("from houdini_copilot import guard\n"
+                              "with guard.trusted():\n"
+                              f"    hou.hipFile.load({str(path)!r}, suppress_save_prompt=True, "
+                              "ignore_load_warnings=True)\n")
+                one = self.camera(self.shot(subject="/world/hero"), camera)["lights"][0]
+                self.assertAlmostEqual(one["angle_from_camera_deg"], angle, delta=1.0)
+                self.assertEqual(one["side_of_picture"], side)
+
+
+# A box with a smaller sphere inside it, the sphere moving along X with time.
+INSIDE = ("obj = hou.node('/obj')\n"
+          "g = obj.createNode('geo', 'shell')\n"
+          "box = g.createNode('box'); box.parmTuple('size').set((2, 1, 3))\n"
+          "ball = g.createNode('sphere'); ball.parmTuple('rad').set((0.4, 0.4, 0.4))\n"
+          "ball.parm('type').set(2); ball.parm('tx').setExpression('$FF*0.05-0.5')\n"
+          "red = g.createNode('color'); red.setInput(0, ball); red.parmTuple('color').set((1, 0.2, 0.2))\n"
+          "both = g.createNode('merge'); both.setInput(0, box); both.setInput(1, red)\n"
+          "both.setDisplayFlag(True)\n")
+
+
+class ViewModes(unittest.TestCase):
+    """workflow.capture_views: the shading modes, a contact sheet of directions
+    and a strip of frames, each a real OpenGL render in a child hython. The
+    pictures are read inside Houdini, where Pillow is."""
+
+    def views(self, folder: str, name: str, **args) -> dict:
+        reply = houdini.execute("workflow.capture_views",
+                                {"output_path": f"{folder}/{name}.jpg", **args}, timeout=170)
+        self.assertEqual(reply.get("status"), "success", str(reply)[:900])
+        return reply["data"]
+
+    def pixels(self, data: dict, expression: str):
+        return houdini.value(
+            "from PIL import Image, ImageChops\n"
+            f"img = Image.open({data['output_path']!r}).convert('RGB')\n", expression)
+
+    def test_a_sheet_of_directions_is_one_labelled_image(self):
+        houdini.value(CLEAR + INSIDE)
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.views(folder, "sides", views="front,right,top,three_quarter")
+            self.assertEqual([one["view"] for one in data["views"]],
+                             ["front", "right", "top", "three quarter"])
+            self.assertTrue(all(one["covered"] > 0.1 for one in data["views"]), data["views"])
+            # 2 columns of 4: two label bands and two rows of pictures.
+            self.assertEqual(self.pixels(data, "list(img.size)"), [1280, 2 * (360 + 26)])
+            self.assertTrue(data["image_base64"])
+
+    def test_xray_shows_the_part_inside_and_a_plain_render_does_not(self):
+        houdini.value(CLEAR + INSIDE)
+        count = ("sum(1 for x in range(img.width) for y in range(26, img.height) "
+                 "if img.getpixel((x, y))[0] > 150 and img.getpixel((x, y))[1] < 140 "
+                 "and img.getpixel((x, y))[2] < 140)")
+        with tempfile.TemporaryDirectory() as folder:
+            hidden = self.pixels(self.views(folder, "solid", views="front", shading="solid"), count)
+            seen = self.pixels(self.views(folder, "xray", views="front", shading="xray"), count)
+            self.assertLess(hidden, 50)
+            self.assertGreater(seen, 800)
+
+    def test_wireframe_draws_edges_not_faces(self):
+        houdini.value(CLEAR + INSIDE)
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.views(folder, "wire", views="three_quarter", shading="wireframe")
+            filled = self.pixels(
+                data, "sum(1 for x in range(0, img.width, 4) for y in range(0, img.height, 4) "
+                      "if img.getpixel((x, y)) != img.getpixel((2, 2))) / "
+                      "((img.width // 4) * (img.height // 4))")
+            self.assertTrue(0.005 < filled < 0.2, filled)   # a solid fill covers about 0.3
+
+    def test_a_strip_of_frames_holds_one_camera_so_the_motion_shows(self):
+        houdini.value(CLEAR + INSIDE)
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.views(folder, "strip", frames="1-49", frame_count=3, shading="xray")
+            self.assertEqual([one["view"] for one in data["views"]],
+                             ["frame 1", "frame 25", "frame 49"])
+            self.assertEqual(houdini.value("hou.frame()"), 1.0)         # the frame is put back
+            # The same box in the same place in every frame; only the ball has moved.
+            moved = self.pixels(
+                data, "ImageChops.difference(img.crop((0, 26, 640, 386)), "
+                      "img.crop((1280, 26, 1920, 386))).getbbox() is not None")
+            same = self.pixels(data, "img.getpixel((40, 40)) == img.getpixel((1320, 40))")
+            self.assertTrue(moved)
+            self.assertTrue(same)
+
+    def test_a_stage_is_captured_too_and_nonsense_is_refused(self):
+        houdini.value(CLEAR + HERO)
+        with tempfile.TemporaryDirectory() as folder:
+            data = self.views(folder, "stage", views="front,top", shading="xray")
+            self.assertTrue(all(one["covered"] > 0 for one in data["views"]), data["views"])
+            self.assertIn("USD stage", data["note"])
+            reply = houdini.execute("workflow.capture_views",
+                                    {"output_path": f"{folder}/x.jpg", "shading": "glossy"})
+            self.assertNotEqual(reply.get("status"), "success")
+            self.assertIn("xray", str(reply))
+
+
 if __name__ == "__main__":
     unittest.main()

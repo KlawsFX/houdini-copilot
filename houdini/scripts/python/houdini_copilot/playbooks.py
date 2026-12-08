@@ -63,8 +63,10 @@ def all_playbooks(folder: Path | None = None) -> list[dict]:
 
 
 def index(folder: Path | None = None) -> str:
-    """One line per playbook: what the tool offers."""
-    return "\n".join(f"- {book['slug']}: {book['when'] or book['title']}"
+    """One line per playbook: its slug and title. The longer `when` text
+    stays out of the system prompt, which must fit on a Windows command
+    line; the [playbooks] hint routes a request by it instead."""
+    return "\n".join(f"- {book['slug']}: {book['title'] or book['when']}"
                      for book in all_playbooks(folder))
 
 

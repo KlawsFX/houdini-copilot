@@ -160,12 +160,13 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
     none = {k: None for k in FULL_CHECKS}
     if F > cap:
         rep.update(none, edges=None, closed=None, hard_edge_share=None,
-                   overlaps=None, overlap_depth_max=None, examples=examples,
+                   surface_detail=None, form_detail=None, overlaps=None, overlap_depth_max=None, examples=examples,
                    skipped=[f"over {cap:,} polygons: only counts were made"])
         return rep
     if F == 0:
         rep.update({k: 0 for k in FULL_CHECKS}, edges=0, closed=None,
-                   hard_edge_share=0.0, pieces=0, uv_outside=0.0,
+                   hard_edge_share=0.0, surface_detail=None,
+                   form_detail=None, pieces=0, uv_outside=0.0,
                    overlaps=[], overlap_depth_max=None,
                    examples=examples, skipped=[])
         return rep
@@ -224,6 +225,8 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
     rep["hard_edge_share"] = round(rep["hard_edges"] / E, 3) if E else 0.0
     if rep["hard_edges"]:
         examples["hard_edges"] = _first(np, prim_of[f1[hard]])
+    rep.update(_surface_detail(np, P, uniq, max(n, 1), Nf, f1, f2, agree, dot,
+                               degen, F, float((bmax - bmin).max())))
 
     # Pieces, and which closed ones are inside out.
     ulo, uhi = uniq // max(n, 1), uniq % max(n, 1)
@@ -346,6 +349,52 @@ def analyze(P, vpt, vpr, vvi, vpoly, uv=None, bbox=None,
     rep["examples"] = examples
     rep["skipped"] = skipped
     return rep
+
+
+def _surface_detail(np, P, uniq, n, Nf, f1, f2, agree, dot, degen, F,
+                    extent) -> dict:
+    """How bumpy the surface is, as a number for the caller to read: nothing
+    is judged here.
+
+    surface_detail: the mean angle between neighbouring faces over the angle
+    a smooth sphere of the same size and polygon size would show (mean edge
+    length over the radius, which is half the longest side of the box). About
+    1 for a smooth blob whatever its outline; pores, grain and cracks read
+    several times that.
+    form_detail: the same ratio after each face's normal is averaged with
+    its neighbours' (one ring, about three polygons wide). Grain finer than
+    that averages away, so a high surface_detail over a form_detail near 1
+    is fine grain on a plain form, and both high is lumpy or rough at the
+    scale of the forms. Measured on hython spheres: a smooth sphere reads
+    0.98 to 0.99 at 1,700 to 28,000 polygons; the same sphere with broad
+    noise 1.0 to 3.3 (form_detail 1.0 to 2.1), with fine noise 1.5 to 4.4
+    (form_detail 1.1 to 1.7).
+
+    Both are None when there is no pair of neighbouring faces to measure.
+    The reference is a sphere: flat walls and long thin shapes read below 1
+    and a box 0.8, so it is for organic surfaces, not hard-surface ones. Very
+    uneven polygon sizes make the mean edge length, and so the number, less
+    exact."""
+    none = {"surface_detail": None, "form_detail": None}
+    ok = ~degen[f1] & ~degen[f2] & (f1 != f2)
+    length = float(np.linalg.norm(P[uniq // n] - P[uniq % n], axis=1).mean()) if len(uniq) else 0.0
+    if not ok.any() or length <= 0.0 or extent <= 0.0:
+        return none
+    reference = length / (0.5 * extent)
+    fine = float(np.arccos(np.clip(dot[ok], -1.0, 1.0)).mean())
+    # Blur: every face's normal plus its neighbours', turned the same way.
+    sign = np.where(agree, 1.0, -1.0)[ok, None]
+    a, b = f1[ok], f2[ok]
+    blur = np.where(degen[:, None], 0.0, Nf)
+    for k in range(3):
+        blur[:, k] += np.bincount(a, (Nf[b, k] * sign[:, 0]), minlength=F)
+        blur[:, k] += np.bincount(b, (Nf[a, k] * sign[:, 0]), minlength=F)
+    length_of = np.linalg.norm(blur, axis=1)
+    blur = blur / np.where(length_of > 0, length_of, 1.0)[:, None]
+    coarse = float(np.arccos(np.clip(
+        (blur[a] * blur[b]).sum(axis=1) * sign[:, 0], -1.0, 1.0)).mean())
+    return {"surface_detail": round(fine / reference, 2),
+            "form_detail": round(coarse / reference, 2)}
 
 
 def _uv_spread(np, uvp, Pv, starts, counts, area, uvarea, good) -> dict:
@@ -839,8 +888,9 @@ def _pct(share: float) -> str:
 
 
 def unmeasured_sentence(kinds) -> str | None:
-    """One sentence for the primitives that are not polygons, by type name
-    ({"Sphere": 2, "Mesh": 1}), or None when there are none."""
+    """One sentence for the primitives that cannot be measured (not polygons
+    and not surfaces that convert to them: volumes, VDBs, metaballs...), by
+    type name ({"Volume": 2, "MetaBall": 1}), or None when there are none."""
     kinds = {k: v for k, v in (kinds or {}).items() if v}
     if not kinds:
         return None
@@ -850,7 +900,43 @@ def unmeasured_sentence(kinds) -> str | None:
     what = ("1 primitive is not a polygon" if total == 1
             else f"{total} primitives are not polygons")
     return (f"{what} ({names}) and {'was' if total == 1 else 'were'} not "
-            "measured: set the primitive type to Polygon or add a `convert`")
+            "measured: convert to polygons first (convertvolume, convertvdb)")
+
+
+def converted_sentence(kinds) -> str:
+    """A fact for the report: surface primitives measured as the polygons
+    they convert to ({"Tube": 4})."""
+    names = ", ".join(f"{v} {k}" for k, v in
+                      sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0])))
+    total = sum(kinds.values())
+    return (f"{names} primitive{'' if total == 1 else 's'} "
+            f"{'was' if total == 1 else 'were'} measured as the polygons "
+            "they convert to (primitive numbers in examples refer to that "
+            "converted copy)")
+
+
+def same_geometry(a: dict, b: dict, tol: float = 1e-4) -> bool:
+    """Whether two geometries look the same cheaply: equal point and
+    primitive counts and bounding boxes equal to `tol` of the larger
+    diagonal. Each is {"points", "prims", "bmin", "bmax"}. A null after a
+    node is the same geometry; node identity says nothing."""
+    if (a["points"], a["prims"]) != (b["points"], b["prims"]):
+        return False
+    diag = max(math.dist(a["bmin"], a["bmax"]), math.dist(b["bmin"], b["bmax"]), 1e-12)
+    return all(abs(x - y) <= tol * diag
+               for k in ("bmin", "bmax") for x, y in zip(a[k], b[k]))
+
+
+def displayed_sentence(measured_path: str, shown_path: str, here: dict,
+                       there: dict) -> str:
+    """The fact that the measured node is not what the object shows."""
+    if (here["points"], here["prims"]) == (there["points"], there["prims"]):
+        detail = (f"{shown_path} has the same counts but a different bounding "
+                  "box")
+    else:
+        detail = (f"{shown_path} has {there['prims']:,} primitives against "
+                  f"{here['prims']:,} measured here")
+    return f"{measured_path} is not what the object shows: {detail}"
 
 
 def issues(rep: dict) -> list[str]:

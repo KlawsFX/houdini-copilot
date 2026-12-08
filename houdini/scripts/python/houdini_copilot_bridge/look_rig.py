@@ -404,10 +404,12 @@ def frame_extent(position, target, lo, hi, focal: float, aspect: float = ASPECT,
     return extent, near, far
 
 
-def depth_of_field(focal: float, fstop: float, focus: float):
-    """The nearest and farthest distance (metres) that is still sharp."""
+def depth_of_field(focal: float, fstop: float, focus: float, confusion: float = CONFUSION):
+    """The nearest and farthest distance (metres) that is still sharp.
+    confusion: the blur (mm) the sensor still shows as sharp; the full-frame
+    one, scaled with the sensor's width for another."""
     f = focal / 1000.0
-    hyperfocal = f * f / (fstop * CONFUSION / 1000.0) + f
+    hyperfocal = f * f / (fstop * confusion / 1000.0) + f
     near = hyperfocal * focus / (hyperfocal + (focus - f))
     far = float("inf") if focus >= hyperfocal else hyperfocal * focus / (hyperfocal - (focus - f))
     return near, far
@@ -741,3 +743,90 @@ def screen_side(camera: dict, towards) -> float:
     """Where a direction points across the picture: negative to the camera's
     left, positive to its right."""
     return _dot(_basis(camera["position"], camera["target"])[1], towards)
+
+
+###### Measuring a shot that already stands (check_shot)
+
+def full_frame_focal(focal: float, aperture: float) -> float:
+    """The focal length that gives the same view on a 36 mm wide sensor.
+    focal and aperture are in the same unit, whichever it is."""
+    return focal / aperture * SENSOR
+
+
+def field_of_view(focal: float, aperture: float) -> float:
+    """The angle (degrees) across a sensor `aperture` wide, from a lens of
+    this focal length (same unit)."""
+    return math.degrees(2.0 * math.atan(aperture / 2.0 / focal))
+
+
+def _horizontal(vector, up):
+    """The unit vector round the up axis: `vector` with what runs along up
+    taken out. None when it points along up."""
+    along = _dot(vector, up)
+    flat = tuple(vector[i] - up[i] * along for i in range(3))
+    if _dot(flat, flat) <= 1e-12 * max(_dot(vector, vector), 1e-300):
+        return None
+    return _unit(flat)
+
+
+def light_off_axis(forward, towards, up=(0.0, 1.0, 0.0)) -> dict:
+    """A light as the lighting playbook counts it from a camera, measured
+    round the up axis. forward: the way the camera looks. towards: from the
+    scene to the light (a sun's travel reversed; for a lamp, from the
+    subject to it). "angle_from_camera_deg" is 0 when the light comes from
+    straight behind the camera (it travels along the camera's forward), 90
+    from the side, 180 when it faces the camera. "side_of_picture" is the
+    side of the frame it comes from ("centre" on the axis). "elevation_deg"
+    is how far the light is above the horizon, negative below it. The angle
+    and the side are None when the camera or the light points along up: a
+    direction round the up axis has none there."""
+    up = _unit(up)
+    towards = _unit(towards)
+    lift = math.degrees(math.asin(max(-1.0, min(1.0, _dot(towards, up)))))
+    ahead, from_ = _horizontal(forward, up), _horizontal(towards, up)
+    if ahead is None or from_ is None:
+        return {"angle_from_camera_deg": None, "side_of_picture": None, "elevation_deg": lift}
+    angle = math.degrees(math.acos(max(-1.0, min(1.0, -_dot(ahead, from_)))))
+    across = _dot(from_, _cross(ahead, up))
+    side = "centre" if abs(across) < 1e-6 else ("right" if across > 0 else "left")
+    return {"angle_from_camera_deg": angle, "side_of_picture": side, "elevation_deg": lift}
+
+
+def light_stops(intensity: float, exposure: float = 0.0):
+    """A light's intensity with its exposure, in stops from an intensity of
+    1 (each stop doubles it). None for a light that gives none. It is the
+    two numbers on the light and no more: the size of an area light, its
+    distance and what a sky makes of its own sun are not in it."""
+    return None if not intensity or intensity <= 0.0 else math.log2(intensity) + exposure
+
+
+def frame_fill(position, forward, right, up, points, focal: float, aperture: float,
+               aspect: float = ASPECT) -> dict:
+    """Where world points land in the frame of a camera as it really stands
+    (tilt and roll too, which frame_extent leaves level). focal and aperture
+    are in the same unit. "extent" is how far out the farthest point is, 1.0
+    on a frame edge, as in frame_extent; "width" and "height" are the shares
+    of the frame's width and height the points span; "near" and "far" the
+    depths along the axis. A point behind the camera makes the extent
+    infinite and the shares None."""
+    tan_w = aperture / 2.0 / focal
+    tan_h = tan_w / aspect
+    extent, near, far = 0.0, float("inf"), 0.0
+    low, high = [float("inf")] * 2, [float("-inf")] * 2
+    behind = False
+    for point in points:
+        offset = _sub(point, position)
+        depth = _dot(offset, forward)
+        near, far = min(near, depth), max(far, depth)
+        if depth <= 1e-9:
+            behind = True
+            continue
+        across = (_dot(offset, right) / (depth * tan_w), _dot(offset, up) / (depth * tan_h))
+        extent = max(extent, abs(across[0]), abs(across[1]))
+        for i in (0, 1):
+            low[i], high[i] = min(low[i], across[i]), max(high[i], across[i])
+    if behind or not points:
+        return {"extent": float("inf"), "width": None, "height": None, "near": near, "far": far,
+                "behind": behind}
+    return {"extent": extent, "width": (high[0] - low[0]) / 2.0,
+            "height": (high[1] - low[1]) / 2.0, "near": near, "far": far, "behind": False}

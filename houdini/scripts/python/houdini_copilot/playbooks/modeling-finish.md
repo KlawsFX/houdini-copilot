@@ -60,10 +60,12 @@ Run `check_model(node_path)` on the output null.
 
 - Zero on every model: `degenerate_prims`, `duplicate_points`, `unused_points`, `nonmanifold_edges`, `inconsistent_winding`, `uv_flipped`, `uv_outside`, `inside_out`.
 - UVs for a texture: `uv_density_spread` near 1 (3 shows as sharp beside blurred), `uv_stretched` near 0, `uv_overlap` 0 unless the texture tiles.
-- Depends on the model: `open_edges` and `closed` (fine on leaf cards, ground planes, cloth), `ngons` (fine on flat caps of static props), `hard_edges` (expected on a faceted crystal, a bug on a machined part), UVs (a proxy may skip them).
+- Depends on the model: `open_edges` and `closed` (fine on leaf cards, ground planes, cloth), `ngons` (fine on flat caps of static props), `hard_edges` (expected on a faceted crystal, a bug on a machined part), UVs (not on a proxy).
+- `surface_detail`: bumpiness at polygon scale, about 1 for a smooth blob, 3 for a rock with pores and broken faces (`modeling-organic`).
 - Always: real size, ground contact, origin at the base centre.
-- Joints: `overlapping_pieces` counts pairs of closed pieces that share space. `overlaps` lists up to 12, deepest first, each with a primitive number from both pieces, their `name` values when a `name` attribute exists, and `depth` in metres (null when not measured). `overlap_depth_max` is the deepest. Go through the pairs and say for each which joint it is, at the depth you meant (`modeling`, How parts meet). A pair that is not a joint you intended gets fixed: move the part, or union it. For fracture or a simulation every pair is a fault.
-- `unmeasured_prims`: primitives that are not polygons (Sphere, Tube, Mesh, NURBS), by type. They were not measured: convert them to polygons, then check again.
+- Joints: `overlapping_pieces` counts pairs of closed pieces that share space. `overlaps` lists up to 12, deepest first, each with a primitive number from both pieces, their `name` values when a `name` attribute exists, and `depth` in metres (null when not measured). Say for each pair which joint it is, at the depth you meant (`modeling`, How parts meet). A pair that is not a joint you intended gets fixed: move the part, or union it. For fracture or a simulation every pair is a fault.
+- `converted_prims`: Tube, Sphere, Mesh, NURBS, measured as the polygons they convert to. `unmeasured_prims`: volumes, VDBs: not measured.
+- `displayed`: the node you measured is not what the object shows; check that too.
 - `enclosed_pieces`: closed pieces wholly inside another. Hidden geometry: delete it or fold it into the outer part.
 
 Loop: run it, fix the worst issue, run it again, until `issues` is empty or each remaining one is explained to the user. Then `look` from three-quarter view and from the side.

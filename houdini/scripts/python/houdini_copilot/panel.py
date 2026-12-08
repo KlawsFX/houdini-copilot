@@ -2237,6 +2237,9 @@ class CopilotPanel(QtWidgets.QWidget):
             self._tools[event["id"]] = self._add(
                 "tool", name=name, state="running", detail=detail)
             self._on_tick()
+        elif kind == "gate":
+            self._close_stream()
+            self._add("note", text="Checking the model before finishing.")
         elif kind == "tool_end":
             item = self._tools.get(event["id"])
             if item is not None:

@@ -31,7 +31,7 @@ A viewport capture is not a Karma render: its brightness is not final, so read l
 - `karmaskydomelight`: Solar Altitude (`xn__inputssolar_altitude_n8a`), Solar Azimuth (`xn__inputssolar_azimuth_06a`), Turbidity (`xn__inputsturbidity_i0a`).
 
 ## Check the result
-- List the light prims and confirm paths, types and exposures.
+- List the light prims and confirm paths, types and exposures. `check_shot` (not in your tool list: call it through `use_read_tool`) does both and measures each light's `angle_from_camera_deg` for every camera, in the convention of lighting-scenes (0 behind the camera, 180 facing it). Solar Azimuth (`xn__inputssolar_azimuth_06a`) is a compass bearing, not that angle.
 - Do a low-resolution draft in the Karma viewport. Look for clipped highlights, black shadows, and lights facing away from the subject (rect, disk and distant lights emit along -Z).
 
 ## Avoid

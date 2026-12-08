@@ -142,6 +142,14 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   The playbooks add erosion at more than one scale, real-scale FX and
   upres, and weight, contact and secondary motion
   (`houdini_copilot_bridge/scatter_stats.py`, `motion_stats.py`).
+- **A shot's light and lens, measured.** `check_shot` (`lighting-scenes`,
+  `cinematography`) reads every camera and every light that is on, in /obj or
+  on the stage: the lens (with its full-frame equivalent), height above the
+  ground, distance to the subject, how much of the frame it fills and whether
+  the edge cuts it, and each light's angle off each camera's axis counted as
+  the playbooks count it (0 from behind the camera, 180 facing it; a physical
+  sky is read through its sun). `setup_look_rig` takes a `camera` the scene
+  already has and lights for it; without one it says what the key is to each.
 - **A reference photo, measured.** `check_reference` (`lighting`) reads an
   image file and, given a capture or render, a second one. It states
   luminance percentiles, the key in stops from 18% grey, contrast, clipped
@@ -613,9 +621,18 @@ is Linux-only).
 ## Licence
 
 Houdini Copilot is source-available under the Apache License 2.0 with the
-Commons Clause ([LICENSE](LICENSE)). In short: you may use it, including
-for paid work in Houdini, change it and fork it; you may not sell it, or a
-product or service whose value comes mainly from it. The bundled Houdini
+Commons Clause and a Studio Size Condition ([LICENSE](LICENSE)). In short:
+
+- **Individuals and studios with fewer than 5 people** (employees and
+  contractors, affiliates included) may use it free, including for paid
+  work in Houdini, and may change it and fork it.
+- **Studios with 5 or more people** need a separate paid commercial
+  licence. Ask through the
+  [repository](https://github.com/KlawsFX/houdini-copilot).
+- Nobody may sell it, or a product or service whose value comes mainly
+  from it.
+
+The bundled Houdini
 bridge and MCP server are derived from an MIT-licensed project and keep
 that notice ([LICENSES](LICENSES/README.md)). The Setup is free.
 

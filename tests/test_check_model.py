@@ -10,6 +10,7 @@ called through a fake bridge.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 import tempfile
@@ -338,8 +339,83 @@ class Measurements(unittest.TestCase):
         self.assertEqual((r["pieces"], r["inside_out"]), (2, 1))
 
 
+def sphere(rows=24, cols=48, bumps=0.0, grain=40.0):
+    """A UV sphere of radius 1 as points and faces (triangles at the poles),
+    its radius multiplied by 1 + bumps * a product of sines of `grain` waves
+    per unit, so it is rough at one scale."""
+    import numpy as np
+    points = [(0.0, 1.0, 0.0)]
+    for i in range(1, rows):
+        theta = math.pi * i / rows
+        for j in range(cols):
+            phi = 2 * math.pi * j / cols
+            points.append((math.sin(theta) * math.cos(phi), math.cos(theta),
+                           math.sin(theta) * math.sin(phi)))
+    points.append((0.0, -1.0, 0.0))
+    p = np.array(points)
+    if bumps:
+        wobble = (np.sin(grain * p[:, 0]) * np.sin(0.93 * grain * p[:, 1] + 1.0)
+                  * np.sin(1.07 * grain * p[:, 2] + 2.0))
+        p = p * (1.0 + bumps * wobble)[:, None]
+    ring = lambda i, j: 1 + (i - 1) * cols + j % cols
+    south = len(points) - 1
+    faces = [[0, ring(1, j + 1), ring(1, j)] for j in range(cols)]
+    for i in range(1, rows - 1):
+        faces += [[ring(i, j), ring(i, j + 1), ring(i + 1, j + 1), ring(i + 1, j)]
+                  for j in range(cols)]
+    faces += [[south, ring(rows - 1, j), ring(rows - 1, j + 1)] for j in range(cols)]
+    return [tuple(x) for x in p.tolist()], faces
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy is not installed (Houdini has it)")
+class SurfaceDetail(unittest.TestCase):
+    """surface_detail and form_detail: the mean angle between neighbouring
+    faces over the angle of a smooth sphere of the same size and polygon size.
+    Measured in hython on Houdini's own spheres: 0.98 to 0.99 from 1,700 to
+    28,000 polygons."""
+
+    def detail(self, points, faces):
+        r = check(points, faces)
+        return r["surface_detail"], r["form_detail"]
+
+    def test_a_smooth_sphere_reads_about_one_at_any_polygon_count(self):
+        for rows, cols in ((12, 24), (24, 48), (48, 96)):
+            fine, form = self.detail(*sphere(rows, cols))
+            self.assertAlmostEqual(fine, 1.0, delta=0.12, msg=(rows, cols))
+            self.assertAlmostEqual(form, 1.0, delta=0.12, msg=(rows, cols))
+
+    def test_a_noised_sphere_reads_higher_and_rises_with_the_amplitude(self):
+        reads = [self.detail(*sphere(48, 96, bumps=amp))[0] for amp in (0.0, 0.01, 0.03, 0.08)]
+        self.assertEqual(reads, sorted(reads))
+        self.assertGreater(reads[-1], 2 * reads[0])
+
+    def test_fine_grain_reads_above_the_form_and_broad_lumps_read_high_in_both(self):
+        grain_fine, grain_form = self.detail(*sphere(48, 96, bumps=0.02, grain=250.0))
+        lump_fine, lump_form = self.detail(*sphere(48, 96, bumps=0.08, grain=5.0))
+        self.assertGreater(grain_fine, 1.5)
+        self.assertLess(grain_form, 0.7 * grain_fine)
+        self.assertGreater(lump_form, 1.15)
+        self.assertGreater(lump_form, 0.8 * lump_fine)
+
+    def test_a_box_reads_below_a_sphere(self):
+        fine, _form = self.detail(BOX_P, BOX_F)
+        self.assertLess(fine, 1.0)
+
+    def test_nothing_to_measure_is_none_not_a_crash(self):
+        empty = check([], [])
+        self.assertEqual((empty["surface_detail"], empty["form_detail"]), (None, None))
+        triangle = check([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [[0, 1, 2]])
+        self.assertEqual((triangle["surface_detail"], triangle["form_detail"]), (None, None))
+        single_point = check([(0, 0, 0)], [])
+        self.assertIsNone(single_point["surface_detail"])
+
+    def test_a_model_over_the_cap_reports_none(self):
+        r = check(BOX_P, BOX_F, cap=2)
+        self.assertIsNone(r["surface_detail"])
+
+
 class Issues(unittest.TestCase):
-    CLEAN = {"points": 24, "prims": 26, "polys": 26, "tris": 8, "quads": 18,
+    CLEAN ={"points": 24, "prims": 26, "polys": 26, "tris": 8, "quads": 18,
              "ngons": 0, "open_edges": 0, "nonmanifold_edges": 0,
              "degenerate_prims": 0, "duplicate_points": 0, "unused_points": 0,
              "inconsistent_winding": 0, "inside_out": 0, "hard_edges": 0,
@@ -409,15 +485,39 @@ class Issues(unittest.TestCase):
 
     def test_primitives_that_are_not_polygons_are_named_by_type(self):
         found = model_check.issues(dict(
-            self.CLEAN, unmeasured_prims={"Sphere": 2, "Mesh": 1}))
+            self.CLEAN, unmeasured_prims={"Volume": 2, "MetaBall": 1}))
         self.assertEqual(found, [
-            "3 primitives are not polygons (2 Sphere, 1 Mesh) and were not "
-            "measured: set the primitive type to Polygon or add a `convert`"])
-        self.assertEqual(model_check.unmeasured_sentence({"Tube": 1}),
-                         "1 primitive is not a polygon (1 Tube) and was not measured: "
-                         "set the primitive type to Polygon or add a `convert`")
+            "3 primitives are not polygons (2 Volume, 1 MetaBall) and were not "
+            "measured: convert to polygons first (convertvolume, convertvdb)"])
+        self.assertEqual(model_check.unmeasured_sentence({"VDB": 1}),
+                         "1 primitive is not a polygon (1 VDB) and was not measured: "
+                         "convert to polygons first (convertvolume, convertvdb)")
         self.assertEqual(model_check.issues(dict(self.CLEAN, unmeasured_prims={})), [])
         self.assertIsNone(model_check.unmeasured_sentence(None))
+
+    def test_converted_surfaces_are_said_as_a_fact(self):
+        self.assertEqual(
+            model_check.converted_sentence({"Tube": 4}),
+            "4 Tube primitives were measured as the polygons they convert to "
+            "(primitive numbers in examples refer to that converted copy)")
+        self.assertTrue(model_check.converted_sentence({"Sphere": 1}).startswith(
+            "1 Sphere primitive was measured"))
+
+    def test_a_node_that_is_not_what_the_object_shows_is_told_from_one_that_is(self):
+        walls = {"points": 700, "prims": 812, "bmin": [0, 0, 0], "bmax": [10, 6, 8]}
+        shown = {"points": 900, "prims": 1240, "bmin": [0, 0, 0], "bmax": [10, 9, 8]}
+        self.assertFalse(model_check.same_geometry(walls, shown))
+        self.assertEqual(
+            model_check.displayed_sentence("/obj/h/walls_cut", "/obj/h/OUT", walls, shown),
+            "/obj/h/walls_cut is not what the object shows: /obj/h/OUT has 1,240 "
+            "primitives against 812 measured here")
+        # A null after the node: the same geometry, to float noise.
+        same = dict(walls, bmax=[10.0000001, 6, 8])
+        self.assertTrue(model_check.same_geometry(walls, same))
+        # Same counts, moved: still a different geometry.
+        moved = dict(walls, bmin=[1, 0, 0], bmax=[11, 6, 8])
+        self.assertFalse(model_check.same_geometry(walls, moved))
+        self.assertIn("same counts", model_check.displayed_sentence("a", "b", walls, moved))
 
     def test_nothing_to_check(self):
         self.assertIn("1 packed", model_check.issues(

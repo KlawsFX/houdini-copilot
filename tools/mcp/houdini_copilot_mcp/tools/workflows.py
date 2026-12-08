@@ -301,17 +301,16 @@ async def setup_look_rig(
     context: str = "auto",
     ignore: str = "",
     hold_path: bool = False,
+    camera: str = "",
 ) -> dict:
     """Build the camera, light and ground a realistic shot starts from.
 
-    One call measures the subject and makes a camera, a sun and sky or
-    studio lights, a ground when nothing is under the subject, and on a
-    stage Karma settings with depth of field and motion blur. It keeps the
-    scene's lights, cameras and render settings, and moves the camera
-    and a shaded sun to where they reach the subject. It measures, it does
+    Measures the subject; makes a camera, a sun and sky or studio lights, a
+    ground when nothing is under it, and on a stage Karma depth of field and
+    motion blur. Keeps the scene's own lights, cameras and settings. It does
     not decide what things are: say so in the arguments. The reply gives
-    the facts: light_on_subject, view_of_subject, over_camera,
-    subject_stands_on. Nodes are look_*; a second call replaces only those.
+    facts (light_on_subject, view_of_subject, over_camera, subject_stands_on,
+    scene_cameras). Nodes are look_*; a second call replaces only those.
     A Z-up stage is refused.
 
     Args:
@@ -325,7 +324,8 @@ async def setup_look_rig(
         ground: auto, yes, no, or subject (it is land or a set: stood on, looked across).
         context: auto, solaris or obj.
         ignore: Paths the checks leave out (sky dome, glass); they still render.
-        hold_path: True holds an animated subject's path (not an uncached simulation).
+        hold_path: True holds an animated subject's path (not an uncached sim).
+        camera: The scene's own camera (/obj cam or stage prim): lit for, none added.
     """
     bridge = _get_bridge(ctx)
     return await bridge.execute(
@@ -340,5 +340,6 @@ async def setup_look_rig(
             "context": context,
             "ignore": ignore,
             "hold_path": hold_path,
+            "camera": camera,
         },
     )

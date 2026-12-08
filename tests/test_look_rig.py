@@ -911,5 +911,225 @@ class Shape(unittest.TestCase):
             self.assertAlmostEqual(math.dist((x, z), (b[0], b[2])), 0.0, places=9)
 
 
+def travel(azimuth: float, altitude: float):
+    """The way a sun's light travels: the reverse of towards_sun."""
+    return tuple(-v for v in look_rig.towards_sun(azimuth, altitude))
+
+
+class MeasuredShot(unittest.TestCase):
+    """check_shot's numbers, on known vectors."""
+
+    FORWARD = (0.0, 0.0, -1.0)          # a camera at (0, 1.6, 8) looking down -Z
+
+    def off_axis(self, forward, travelling, up=(0.0, 1.0, 0.0)):
+        return look_rig.light_off_axis(forward, tuple(-v for v in travelling), up)
+
+    def test_light_travelling_along_the_camera_s_forward_is_0_and_against_it_180(self):
+        along = self.off_axis(self.FORWARD, (0.0, 0.0, -1.0))
+        against = self.off_axis(self.FORWARD, (0.0, 0.0, 1.0))
+        self.assertAlmostEqual(along["angle_from_camera_deg"], 0.0, places=6)
+        self.assertAlmostEqual(against["angle_from_camera_deg"], 180.0, places=6)
+        self.assertEqual((along["side_of_picture"], against["side_of_picture"]),
+                         ("centre", "centre"))
+
+    def test_the_side_is_the_side_of_the_picture_the_light_comes_from(self):
+        # Travelling towards +X means coming from -X: the camera's left here.
+        left = self.off_axis(self.FORWARD, (1.0, 0.0, 0.0))
+        right = self.off_axis(self.FORWARD, (-1.0, 0.0, 0.0))
+        self.assertAlmostEqual(left["angle_from_camera_deg"], 90.0, places=6)
+        self.assertEqual((left["side_of_picture"], right["side_of_picture"]), ("left", "right"))
+        # Turn the camera round: the same light is on the other side.
+        behind = self.off_axis((0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
+        self.assertEqual(behind["side_of_picture"], "right")
+
+    def test_the_angle_is_round_the_up_axis_and_the_elevation_is_above_the_horizon(self):
+        sloping = self.off_axis(self.FORWARD, (0.0, -0.5, -1.0))     # down and along
+        self.assertAlmostEqual(sloping["angle_from_camera_deg"], 0.0, places=6)
+        self.assertAlmostEqual(sloping["elevation_deg"], math.degrees(math.atan(0.5)), places=6)
+        # A camera looking up and a light below the horizon change neither.
+        tilted = self.off_axis((0.0, 0.5, -1.0), (0.0, 0.5, 1.0))
+        self.assertAlmostEqual(tilted["angle_from_camera_deg"], 180.0, places=6)
+        self.assertLess(tilted["elevation_deg"], 0.0)
+
+    def test_straight_overhead_has_no_direction_round_the_up_axis(self):
+        sun = self.off_axis(self.FORWARD, (0.0, -1.0, 0.0))
+        self.assertIsNone(sun["angle_from_camera_deg"])
+        self.assertIsNone(sun["side_of_picture"])
+        self.assertAlmostEqual(sun["elevation_deg"], 90.0, places=6)
+        self.assertIsNone(self.off_axis((0.0, 1.0, 0.0), (0.0, 0.0, -1.0))["angle_from_camera_deg"])
+
+    def test_a_z_up_scene_counts_round_its_own_up(self):
+        forward, sun = (0.0, 1.0, 0.0), (0.0, 1.0, -0.5)      # looking along +Y, sun along it, down
+        measured = look_rig.light_off_axis(forward, tuple(-v for v in sun), (0.0, 0.0, 1.0))
+        self.assertAlmostEqual(measured["angle_from_camera_deg"], 0.0, places=6)
+        self.assertGreater(measured["elevation_deg"], 0.0)
+
+    def test_the_sky_azimuth_the_rig_sets_is_measured_back_as_the_angle_it_asked_for(self):
+        # A camera at bearing 335 and the sun's azimuth for 45 degrees off it on its left:
+        # the number the tool reports is the angle, whatever the azimuth is.
+        for bearing in (0.0, 90.0, 200.0, 335.0):
+            for angle in (20.0, 45.0, 135.0, 160.0):
+                for mirrored in (False, True):
+                    azimuth = look_rig.sun_azimuth(bearing, angle, mirrored)
+                    forward = (math.sin(math.radians(bearing)), 0.0,
+                               -math.cos(math.radians(bearing)))
+                    measured = look_rig.light_off_axis(forward, look_rig.towards_sun(azimuth, 6.0))
+                    self.assertAlmostEqual(measured["angle_from_camera_deg"], angle, places=6)
+                    self.assertEqual(measured["side_of_picture"], "left" if mirrored else "right")
+                    self.assertAlmostEqual(measured["elevation_deg"], 6.0, places=6)
+
+    def test_the_eval_s_sky_numbers_are_the_angles_measured_off_each_camera(self):
+        # Solar Azimuth 200 on a sky node, read as the sun prim it makes
+        # (rotateY -20, rotateX -6): 20 degrees off a camera looking down -Z,
+        # 45 off one at bearing 335.
+        sun = (math.sin(math.radians(20.0)) * math.cos(math.radians(6.0)),
+               -math.sin(math.radians(6.0)),
+               -math.cos(math.radians(20.0)) * math.cos(math.radians(6.0)))
+        plain = self.off_axis(self.FORWARD, sun)
+        turned = self.off_axis((math.sin(math.radians(335.0)), 0.0,
+                                -math.cos(math.radians(335.0))), sun)
+        self.assertAlmostEqual(plain["angle_from_camera_deg"], 20.0, places=6)
+        self.assertAlmostEqual(turned["angle_from_camera_deg"], 45.0, places=6)
+        self.assertAlmostEqual(plain["elevation_deg"], 6.0, places=6)
+
+    def test_the_lens_in_full_frame_terms(self):
+        self.assertAlmostEqual(look_rig.full_frame_focal(50.0, 36.0), 50.0)
+        self.assertAlmostEqual(look_rig.full_frame_focal(50.0, 20.955), 85.9, places=1)
+        self.assertAlmostEqual(look_rig.full_frame_focal(0.5, 0.20955), 85.9, places=1)
+        self.assertAlmostEqual(look_rig.field_of_view(18.0, 36.0), 90.0, places=6)
+
+    def test_stops_are_intensity_and_exposure_from_an_intensity_of_one(self):
+        self.assertAlmostEqual(look_rig.light_stops(1.0), 0.0)
+        self.assertAlmostEqual(look_rig.light_stops(4.0, 1.0), 3.0)
+        self.assertAlmostEqual(look_rig.light_stops(0.5, 0.0), -1.0)
+        self.assertIsNone(look_rig.light_stops(0.0))
+
+    def test_the_frame_fill_follows_a_camera_as_it_stands(self):
+        box = [(x, y, z) for x in (-1, 1) for y in (0, 2) for z in (-1, 1)]
+        here = (0.0, 1.0, 8.0)
+        right, up = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+        # The same as frame_extent for a level camera.
+        level = look_rig.frame_fill(here, self.FORWARD, right, up, box, 40.0, 36.0)
+        again = look_rig.frame_extent(here, (0.0, 1.0, 0.0), (-1, 0, -1), (1, 2, 1), 40.0)[0]
+        self.assertAlmostEqual(level["extent"], again, places=9)
+        self.assertFalse(level["behind"])
+        self.assertAlmostEqual(level["near"], 7.0)
+        # A wider subject spans more of the frame, and a long lens cuts it.
+        self.assertLess(level["extent"], 1.0)
+        self.assertGreater(look_rig.frame_fill(here, self.FORWARD, right, up, box, 400.0,
+                                               36.0)["extent"], 1.0)
+        # Its width and height as shares of the frame's: the near face, 7 m off,
+        # is 2 m wide and 2 m tall.
+        tan_w = 36.0 / 2.0 / 40.0
+        self.assertAlmostEqual(level["width"], 1.0 / (7.0 * tan_w), places=6)
+        self.assertAlmostEqual(level["height"], 1.0 / (7.0 * tan_w / look_rig.ASPECT), places=6)
+        # A camera turned away has the subject behind it.
+        away = look_rig.frame_fill(here, (0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), up, box, 40.0, 36.0)
+        self.assertTrue(away["behind"])
+        self.assertTrue(math.isinf(away["extent"]))
+        self.assertIsNone(away["width"])
+
+    def test_a_rolled_camera_is_measured_where_it_stands(self):
+        box = [(x, y, 0.0) for x in (-1, 1) for y in (-0.2, 0.2)]
+        here = (0.0, 0.0, 8.0)
+        flat = look_rig.frame_fill(here, self.FORWARD, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), box,
+                                   40.0, 36.0)
+        turn = math.radians(90.0)
+        right, up = (math.cos(turn), math.sin(turn), 0.0), (-math.sin(turn), math.cos(turn), 0.0)
+        rolled = look_rig.frame_fill(here, self.FORWARD, right, up, box, 40.0, 36.0)
+        # The wide box now runs up the frame: it is taller than it is wide.
+        self.assertGreater(flat["width"], flat["height"])
+        self.assertGreater(rolled["height"], rolled["width"])
+
+    def test_the_depth_of_field_scales_with_the_sensor(self):
+        full = look_rig.depth_of_field(50.0, 4.0, 5.0)
+        same = look_rig.depth_of_field(50.0, 4.0, 5.0, look_rig.CONFUSION)
+        small = look_rig.depth_of_field(50.0, 4.0, 5.0, look_rig.CONFUSION * 0.5)
+        self.assertEqual(full, same)
+        self.assertLess(small[1] - small[0], full[1] - full[0])
+
+
+_views_spec = importlib.util.spec_from_file_location(
+    "look_views", ROOT / "houdini" / "scripts" / "python" / "houdini_copilot_bridge" / "look_views.py")
+look_views = importlib.util.module_from_spec(_views_spec)
+_views_spec.loader.exec_module(look_views)
+
+
+class ViewModes(unittest.TestCase):
+    def test_a_name_a_group_and_an_angle_make_views(self):
+        views = look_views.parse_views("front, 30:20, orthos")
+        self.assertEqual([v["label"] for v in views],
+                         ["front", "az 30 el 20", "front", "right", "top"])
+        self.assertEqual((views[1]["azimuth"], views[1]["elevation"]), (30.0, 20.0))
+
+    def test_no_view_is_one_three_quarter_view(self):
+        (one,) = look_views.parse_views("")
+        self.assertEqual((one["azimuth"], one["elevation"]), look_views.DIRECTIONS["three_quarter"])
+
+    def test_a_turntable_goes_all_the_way_round(self):
+        views = look_views.parse_views("turntable:4")
+        self.assertEqual([v["azimuth"] for v in views], [0.0, 90.0, 180.0, 270.0])
+
+    def test_the_scene_camera_is_a_view(self):
+        (one,) = look_views.parse_views("camera")
+        self.assertIsNone(one["azimuth"])
+
+    def test_nonsense_is_refused_with_what_is_allowed(self):
+        with self.assertRaises(ValueError) as error:
+            look_views.parse_views("sideways")
+        self.assertIn("front", str(error.exception))
+        with self.assertRaises(ValueError) as error:
+            look_views.parse_views("a:b")
+        self.assertIn("azimuth:elevation", str(error.exception))
+        with self.assertRaises(ValueError):
+            look_views.parse_views("turntable:12,front")
+
+    def test_shading_names_map_to_the_opengl_modes(self):
+        for name, mode in (("wireframe", "wire"), ("xray", "smoothwire"), ("solid", "smooth"),
+                           ("shaded", "smooth"), ("hidden-line", "hidden"), ("", "smooth")):
+            self.assertEqual(look_views.parse_shading(name)[1], mode, name)
+        with self.assertRaises(ValueError):
+            look_views.parse_shading("glossy")
+
+    def test_frames_are_listed_or_spread_across_a_range(self):
+        self.assertEqual(look_views.parse_frames("1, 12,24"), [1.0, 12.0, 24.0])
+        self.assertEqual(look_views.parse_frames("1-25", 5), [1.0, 7.0, 13.0, 19.0, 25.0])
+        self.assertEqual(len(look_views.parse_frames("1-48")), look_views.DEFAULT_FRAMES)
+        self.assertEqual(len(look_views.parse_frames("1-48:8")), 8)
+        self.assertEqual(look_views.parse_frames("-10-10:3"), [-10.0, 0.0, 10.0])
+        self.assertEqual(look_views.parse_frames(""), [])
+        with self.assertRaises(ValueError):
+            look_views.parse_frames(",".join(map(str, range(40))))
+
+    def test_a_direction_is_where_the_camera_sits(self):
+        for (az, el), want in (((0, 0), (0, 0, 1)), ((90, 0), (1, 0, 0)),
+                               ((180, 0), (0, 0, -1)), ((0, 90), (0, 1, 0))):
+            got = look_views.direction_of(az, el)
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, places=6)
+
+    def test_sheet_columns_fit_the_count(self):
+        self.assertEqual([look_views.columns_for(n) for n in (1, 2, 3, 4, 6, 9, 12)],
+                         [1, 2, 3, 2, 3, 3, 4])
+
+    def test_the_sheet_holds_every_picture_under_its_label(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is not here")
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            paths = []
+            for index in range(5):
+                path = f"{folder}/{index}.png"
+                Image.new("RGB", (640, 360), (40 * index, 90, 90)).save(path)
+                paths.append(path)
+            width, height = look_views.compose(paths, list("abcde"), f"{folder}/sheet.png")
+            self.assertEqual((width, height), (3 * 640, 2 * (360 + look_views.LABEL)))
+            with Image.open(f"{folder}/sheet.png") as sheet:
+                # The fourth picture is first in the second row, under its label.
+                self.assertEqual(sheet.getpixel((10, 360 + 2 * look_views.LABEL + 10)), (120, 90, 90))
+
+
 if __name__ == "__main__":
     unittest.main()

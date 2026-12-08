@@ -236,6 +236,44 @@ class PreludeSurfaces(unittest.TestCase):
         self.assertIn("NameError", rows[2][2])
         self.assertEqual(rows[3], ["passes", True, ""])
 
+    def _revolve_error(self, rings):
+        """revolve_error() on rings given as (height, radius, x scale, x offset),
+        48 points each, with float32 noise as Houdini stores them."""
+        import numpy as np
+        angle = np.arange(48) * 2 * np.pi / 48
+        pts = np.concatenate([
+            np.stack([radius * np.cos(angle) * sx + dx, np.full(48, y),
+                      radius * np.sin(angle)], axis=1)
+            for y, radius, sx, dx in rings]).astype(np.float32).astype(np.float64)
+        saved = self.ns.get("used_points")
+        self.ns["used_points"] = lambda: pts
+        try:
+            return self.ns["revolve_error"]()
+        finally:
+            self.ns["used_points"] = saved
+
+    def test_two_rings_two_millimetres_apart_at_one_height_are_two_rings(self):
+        # model_lathe_bottle-1 in out/evals/20261207-230126-sonnet: radii 0.0345
+        # and 0.0365 at y 0.21, merged into one ring with a spread of 0.056.
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed (Houdini has it)")
+        self.assertLess(self._revolve_error([(0.21, 0.0345, 1, 0), (0.21, 0.0365, 1, 0)]), 1e-5)
+        self.assertLess(self._revolve_error([(0.21, 0.0345, 1, 0), (0.21, 0.0347, 1, 0)]), 1e-5)
+        self.assertLess(self._revolve_error([(0.21, 0.0345, 1, 0), (0.21, 0.0365, 1, 0),
+                                             (0.3, 0.05, 1, 0)]), 1e-5)
+
+    def test_a_squashed_or_off_centre_ring_is_reported(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy is not installed (Houdini has it)")
+        squashed = self._revolve_error([(0.2, 0.05, 0.95, 0)])
+        self.assertGreater(squashed, 0.045)
+        self.assertGreater(self._revolve_error([(0.21, 0.0345, 1, 0), (0.21, 0.0365, 0.95, 0)]), 0.02)
+        self.assertGreater(self._revolve_error([(0.2, 0.05, 1, 0.004)]), 0.05)
+
     def test_unmeasured_prims_is_documented(self):
         doc = self.ns["unmeasured_prims"].__doc__
         self.assertTrue(doc and chr(10) not in doc.strip())

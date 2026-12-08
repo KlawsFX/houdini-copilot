@@ -44,6 +44,10 @@ Feed a point attribute to `attribnoise` Blend (`doblend`), Scale Mode (`blendmod
 
 Run `check_model(node_path)`. `open_edges`, `nonmanifold_edges`, `degenerate_prims`, `duplicate_points`, `unused_points`, `inconsistent_winding` and `inside_out` must be 0, `closed` true; `quads` above 95 percent for subdivision models, and `subdivide` Depth (`iterations`) 1 stays closed. Largest polygon under 3 times the median. Bounding box at real size, touching the ground. Judge silhouette and all three scales from four sides and above.
 
+`surface_detail` is how bumpy the surface is at polygon scale: about 1 is a smooth blob whatever its outline (a plain sphere reads 0.99 at any polygon count; a box 0.8). Of three rocks built the same way, the one that read as a smooth boulder measured 1.6; the two with pores and broken faces that held up close measured 2.9 and 3.4. `form_detail` is the same after the normals are averaged over each face and its neighbours, so grain drops out. Both high: the form itself is rough. `surface_detail` high and `form_detail` near 1: grain on a smooth form (a sphere with noise at a twentieth of its radius: 2.4 and 1.2).
+
+Low `surface_detail`: raise the pore noise (`attribnoise` amplitude after the remesh, sized to the grain) and make `remesh` Target Size (`targetsize`) small enough that polygons resolve it. Low `form_detail`: bigger cuts, strata or secondary noise at Element Size (`elementsize`) near a quarter of the rock. Raise one thing, check again.
+
 ## Avoid
 
 - Tertiary detail before the silhouette works.

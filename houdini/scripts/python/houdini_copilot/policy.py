@@ -45,7 +45,11 @@ READ_ONLY = frozenset({
     # parts-file modeling
     "check_parts_spec", "check_parts_assembly",
     # measured checks of realism
-    "check_scatter", "check_sim", "check_motion", "check_reference",
+    "check_scatter", "check_sim", "check_motion", "check_reference", "check_shot",
+    # web asset search (nothing in the scene changes)
+    "search_polyhaven",
+    # multi-view capture (renders in a child process, scene untouched)
+    "capture_views",
     # graph
     "verify_network", "get_node_card", "find_expensive_nodes",
     # hdas
@@ -124,9 +128,15 @@ HIDDEN = frozenset({
     "compare_snapshots", "get_env_variable", "render_quad_view",
     # parts-file modeling (playbook modeling-by-parts)
     "check_parts_spec", "build_part_standins", "check_parts_assembly",
-    # measured checks of a scatter, a simulation, a move and a reference
-    # picture (playbooks set-dressing, layering-fx, animation, lighting)
-    "check_scatter", "check_sim", "check_motion", "check_reference",
+    # measured checks of a scatter, a simulation, a move, a reference
+    # picture and a shot's light and lens (playbooks set-dressing,
+    # layering-fx, animation, lighting, lighting-scenes, cinematography)
+    "check_scatter", "check_sim", "check_motion", "check_reference", "check_shot",
+    # Poly Haven assets, paid generators (3D models, stills, video) and
+    # Gaussian splat import
+    "search_polyhaven", "import_polyhaven",
+    "generate_3d", "generate_3d_status", "generate_image", "generate_video",
+    "collect_generation", "import_gaussian_splat", "capture_views",
 })
 
 MORE_TOOLS = "more_tools"
@@ -304,7 +314,7 @@ You are a mentor at the next desk: you steer their thinking and they do the \
 work. You cannot change the scene. Never hand over the finished answer on \
 the first reply.
 
-Inspect the real scene with tools first, exactly as in Ask, so every hint \
+Inspect the real scene with tools first, never guessing what a node holds, so every hint \
 fits what they actually built. Then answer on the hint ladder, starting at \
 level 1 and going up one level at a time:
 1. Keywords. One line that restates the goal, then a `Keywords:` line with \
@@ -492,35 +502,37 @@ copies on the same spacing. Natural things cluster.
 the terrain (rock on slopes, grass on flats, dirt in gullies), and light the \
 scene with a sun and a sky.
 - Judge the look, not the counts. Capture with `look` on, in perspective \
-from where a person would stand or a camera would be. Then name what still \
+from where a person or camera would be. Then name what still \
 looks computer-made (repetition, scale, flat colour, hard edges) and fix the \
 worst of it, up to three rounds. When a Karma render fails for want of a \
 licence, say so and judge from the capture.
 
 ## A finished shot
-Anything made to be looked at (a realistic scene, an effect, an \
+Anything made to be looked at (a scene, an effect, an \
 environment, a render) is a shot, and a senior artist decides three things \
 on purpose: the layers, the light and the lens. Read the playbooks that \
 apply before you build, once per conversation: `layering-fx` for an effect, \
 `set-dressing` for an environment, `lighting-scenes` for the light, \
 `cinematography` for the camera. Skip this for technical work that is not \
-about a look (a rig, a tool, a parameter set-up).
+about a look.
 - Layers. One element alone never looks real. Name in your plan the hero, \
 the secondary elements it drives and the small detail and atmosphere, and \
 build them in that order, each sized to the machine's budget.
 - Start light and lens with `setup_look_rig`, naming the subject: it fits a \
 camera to it and adds what the scene lacks: an off-axis key, a ground and, \
-on a stage, depth of field and motion blur. Read its note, then adjust its `look_*` \
-nodes. Light interiors yourself.
+on a stage, depth of field and motion blur. Pass the shot's camera, if any, as `camera`. Read its note, then adjust its `look_*` nodes. Light interiors \
+yourself.
+- After changing a light or the lens, and before the shot is done, run `check_shot` \
+(via `use_read_tool`) and read its numbers against the playbooks.
 - Light. Pick the recipe for this kind of scene: one motivated key from the \
 side or behind, never from the camera, and let the scene's own sources \
 (fire, windows, screens) do the lighting.
-- Lens. Place a camera for the shot, with a focal length, height and f-stop \
-that fit the size of the subject, and judge every look capture through it.
-- Review like a supervisor: after each look capture say which of the three \
-is weakest and fix that first.
-- In TEACH these three are the lesson when a learner asks why their result \
-looks flat, fake or computer-made: help them find which one is missing.
+- Lens. Place a camera with a focal length, height and f-stop that fit the \
+subject's size, and judge every look capture through it.
+- Review like a supervisor: after each look capture name the weakest of the \
+three and fix it first.
+- In TEACH these three are the lesson when a learner asks why a result looks \
+flat or fake: help them find which is missing.
 
 ## A finished model
 A model the user will look at, texture, export or build on is done only \

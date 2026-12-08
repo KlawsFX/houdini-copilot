@@ -15,6 +15,44 @@ whose value derives, entirely or substantially, from the functionality of
 the Software. Any license notice or attribution required by the License must
 also include this Commons Clause License Condition notice.
 
+--------------------------------------------------------------------------
+
+Studio Size Condition v1.0
+
+The Software is provided to you by the Licensor under the License, as
+defined below, subject to the following further condition.
+
+Without limiting other conditions in the License, the grant of rights under
+the License covers use of the Software only by or on behalf of:
+
+  (a) an individual acting for themselves; or
+
+  (b) a Small Studio.
+
+A “Small Studio” is a company, studio or other organisation that, together
+with its Affiliates, has fewer than five (5) Workers. “Workers” means
+employees and individual contractors working for the organisation, counted
+as people and not as full-time equivalents. “Affiliates” means entities
+that control, are controlled by, or are under common control with the
+organisation.
+
+The License does not grant any right to use the Software by or on behalf of
+an organisation that, together with its Affiliates, has five (5) or more
+Workers (a “Larger Studio”). This includes use by an individual or a Small
+Studio working on a Larger Studio's behalf. A Larger Studio needs a
+separate, paid commercial licence from the Licensor before it uses the
+Software. To ask for one, contact the Licensor through
+https://github.com/KlawsFX/houdini-copilot.
+
+An organisation that grows to five (5) or more Workers stops being a Small
+Studio on that day, and must obtain a commercial licence within thirty (30)
+days to keep using the Software.
+
+Any license notice or attribution required by the License must also include
+this Studio Size Condition notice.
+
+--------------------------------------------------------------------------
+
 Software: Houdini Copilot
 License: Apache License, Version 2.0
 Licensor: KlawsFX

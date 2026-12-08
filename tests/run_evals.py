@@ -84,6 +84,9 @@ def turn(houdini, mode: str, prompt: str, model: str, notes: str, timeout: float
     out = {"tools": [[names.get(e["id"], "?").split("__")[-1], bool(e["is_error"])]
                      for e in events if e["kind"] == "tool_end"],
            "result": next((e for e in events if e["kind"] == "result"), None),
+           # How often the turn gate sent the model back to measure its model;
+           # the reply is the last one, the tools are all of them.
+           "gated": sum(e["kind"] == "gate" for e in events),
            # Which playbooks the model read: a failed look task usually
            # starts with one it skipped.
            "playbooks": [str(e["input"].get("topic") or "") for e in events
@@ -204,6 +207,8 @@ def run_task(houdini, task: dict, model: str, notes: str, scene_path: Path,
         "tools": [name for name, _ in out["tools"]],
         "playbooks": out.get("playbooks", []),
         "hinted": hinted,
+        # Times the turn gate sent the model back (0 in a self-check).
+        "gated": out.get("gated", 0),
         "reply": " ".join(reply.split())[:1500],
     }
 

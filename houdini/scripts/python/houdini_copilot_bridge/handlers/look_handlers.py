@@ -1005,7 +1005,8 @@ def _stage_polygons(caster, base, stage, at, boxes, weights, instanced, instance
             + (f" and {dropped:,} beyond those left out" if dropped else "") + ".")
 
 
-def _read_stage(base, subject: str, ignore: str = "", hold_path: bool = False) -> dict | None:
+def _read_stage(base, subject: str, ignore: str = "", hold_path: bool = False,
+                keep_rig: bool = False) -> dict | None:
     import numpy
     from pxr import Usd, UsdGeom, UsdLux, UsdRender
     stage = base.stage()
@@ -1013,8 +1014,9 @@ def _read_stage(base, subject: str, ignore: str = "", hold_path: bool = False) -
         return None
     unit = UsdGeom.GetStageMetersPerUnit(stage) or 1.0
     time_now = Usd.TimeCode(hou.frame())
-    # A rig further up the chain, under nodes added since: its prims are not the scene's.
-    old_rig = any(_is_rig(node) for node in base.parent().children())
+    # A rig further up the chain, under nodes added since: its prims are not
+    # the scene's. keep_rig: the stage is read as it renders, rig and all.
+    old_rig = not keep_rig and any(_is_rig(node) for node in base.parent().children())
 
     def from_rig(path: str) -> bool:
         return old_rig and (path + "/").startswith(RIG_PRIMS)
@@ -1221,6 +1223,311 @@ def _read_stage(base, subject: str, ignore: str = "", hold_path: bool = False) -
     }
 
 
+###### Reading cameras and lights
+
+# Millimetres in one of each unit a /obj camera's lens can be set in.
+LENS_UNITS = {"mm": 1.0, "m": 1000.0, "nm": 1e-6, "in": 25.4, "ft": 304.8}
+Y_UP, Z_UP = (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+# Stage light types that are not a point or a patch in space.
+SURROUNDING = ("DomeLight", "KarmaSkyDomeLight", "PortalLight", "GeometryLight")
+KINDS = {"DistantLight": "distant", "RectLight": "rect", "DiskLight": "disk",
+         "SphereLight": "sphere", "CylinderLight": "cylinder", "DomeLight": "dome",
+         "KarmaSkyDomeLight": "sky dome", "PortalLight": "portal",
+         "GeometryLight": "geometry"}
+
+
+def _normal(vector):
+    length = math.sqrt(sum(part * part for part in vector)) or 1.0
+    return tuple(part / length for part in vector)
+
+
+def _stage_camera(prim, at, metres: float) -> dict:
+    """A camera prim as it stands: where, which way it looks, its lens in
+    millimetres and its distances in metres."""
+    from pxr import Gf, UsdGeom
+    matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(at)
+
+    def way(x, y, z):
+        vector = matrix.TransformDir(Gf.Vec3d(x, y, z))
+        return _normal((vector[0], vector[1], vector[2]))
+
+    camera = UsdGeom.Camera(prim)
+
+    def read(attribute, fallback=0.0):
+        value = attribute.Get(at)
+        return fallback if value is None else value
+
+    # USD keeps a lens in tenths of a scene unit.
+    scale = 100.0 * metres
+    horizontal, vertical = (read(camera.GetHorizontalApertureAttr()),
+                            read(camera.GetVerticalApertureAttr()))
+    near, far = read(camera.GetClippingRangeAttr(), Gf.Vec2f(0.0, 0.0))
+    here = matrix.ExtractTranslation()
+    return {
+        "path": str(prim.GetPath()), "position": (here[0] * metres, here[1] * metres,
+                                                  here[2] * metres),
+        "forward": way(0.0, 0.0, -1.0), "right": way(1.0, 0.0, 0.0), "up": way(0.0, 1.0, 0.0),
+        "projection": str(read(camera.GetProjectionAttr(), "perspective")),
+        "focal_mm": read(camera.GetFocalLengthAttr()) * scale, "aperture_mm": horizontal * scale,
+        "aspect": horizontal / vertical if vertical else look_rig.ASPECT,
+        "fstop": float(read(camera.GetFStopAttr())),
+        "focus_m": float(read(camera.GetFocusDistanceAttr())) * metres,
+        "near_m": float(near) * metres, "far_m": float(far) * metres}
+
+
+def _obj_camera(node, unit: float) -> dict:
+    """The same for a /obj camera. `unit`: metres in one scene unit."""
+    matrix = node.worldTransform()
+
+    def way(x, y, z):
+        vector = hou.Vector3(x, y, z).multiplyAsDir(matrix)
+        return _normal((vector[0], vector[1], vector[2]))
+
+    units = node.parm("focalunits")
+    scale = LENS_UNITS.get(units.evalAsString() if units is not None else "mm", 1.0)
+    here = matrix.extractTranslates()
+    resolution = (node.evalParm("resx"), node.evalParm("resy"))
+    kinds = {0: "perspective", 1: "orthographic"}
+    return {
+        "path": node.path(), "position": (here[0] * unit, here[1] * unit, here[2] * unit),
+        "forward": way(0.0, 0.0, -1.0), "right": way(1.0, 0.0, 0.0), "up": way(0.0, 1.0, 0.0),
+        "projection": kinds.get(node.evalParm("projection"), "other"),
+        "focal_mm": node.evalParm("focal") * scale, "aperture_mm": node.evalParm("aperture") * scale,
+        "aspect": (resolution[0] * node.evalParm("aspect") / resolution[1]
+                   if resolution[1] else look_rig.ASPECT),
+        "fstop": float(node.evalParm("fstop")), "focus_m": float(node.evalParm("focus")) * unit,
+        "near_m": float(node.evalParm("near")) * unit, "far_m": float(node.evalParm("far")) * unit}
+
+
+def _stage_lights(stage, at, metres: float) -> tuple[list, list]:
+    """The lights of a stage that give light, each with where it is or the
+    way it points, its intensity and exposure, and the paths of those that
+    are hidden or give none."""
+    from pxr import Gf, UsdGeom, UsdLux
+    on, off = [], []
+    for prim in _walk(stage):
+        if not prim.HasAPI(UsdLux.LightAPI):
+            continue
+        api = UsdLux.LightAPI(prim)
+        path, kind = str(prim.GetPath()), prim.GetTypeName()
+        intensity, exposure = api.GetIntensityAttr().Get(at), api.GetExposureAttr().Get(at)
+        if (UsdGeom.Imageable(prim).ComputeVisibility(at) == UsdGeom.Tokens.invisible
+                or not intensity):
+            off.append(path)
+            continue
+        matrix = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(at)
+        here = matrix.ExtractTranslation()
+        word = KINDS.get(kind, kind)
+        if prim.HasAPI(UsdLux.ShapingAPI):
+            cone = UsdLux.ShapingAPI(prim).GetShapingConeAngleAttr().Get(at)
+            if cone is not None and cone < 90.0 and kind != "DistantLight":
+                word = "spot"
+        light = {"path": path, "kind": word, "intensity": float(intensity),
+                 "exposure": float(exposure or 0.0), "towards": None, "position": None}
+        if kind == "DistantLight":
+            vector = matrix.TransformDir(Gf.Vec3d(0.0, 0.0, -1.0))     # the way its light travels
+            light["towards"] = _normal((-vector[0], -vector[1], -vector[2]))
+        elif kind not in SURROUNDING:
+            light["position"] = (here[0] * metres, here[1] * metres, here[2] * metres)
+        colour = api.GetColorAttr().Get(at)
+        if colour is not None:
+            light["colour"] = [round(float(part), 3) for part in colour]
+        if api.GetEnableColorTemperatureAttr().Get(at):
+            light["temperature_k"] = round(float(api.GetColorTemperatureAttr().Get(at)))
+        if kind == "KarmaSkyDomeLight":
+            sky = {name: prim.GetAttribute("inputs:" + name).Get(at)
+                   for name in ("solar_azimuth", "solar_altitude")}
+            light["sky_parameters"] = {name: round(float(value), 2)
+                                       for name, value in sky.items() if value is not None}
+        on.append(light)
+    return on, off
+
+
+def _obj_lights(unit: float) -> tuple[list, list]:
+    """The same for the light objects of /obj."""
+    on, off = [], []
+    for node in headless_capture._objects():
+        kind = headless_capture._kind(node)
+        if kind not in headless_capture.LIGHT_TYPES:
+            continue
+        if not node.isObjectDisplayed() or not _lit(node):
+            off.append(node.path())
+            continue
+        matrix = node.worldTransform()
+        here = matrix.extractTranslates()
+        token = node.parm("light_type").evalAsString() if node.parm("light_type") else ""
+        light = {"path": node.path(), "kind": "environment" if kind == "envlight" else token or kind,
+                 "intensity": float(node.evalParm("light_intensity"))
+                 if node.parm("light_intensity") else 1.0,
+                 "exposure": float(node.evalParm("light_exposure"))
+                 if node.parm("light_exposure") else 0.0, "towards": None, "position": None}
+        if token in ("distant", "sun"):
+            vector = hou.Vector3(0.0, 0.0, -1.0).multiplyAsDir(matrix)
+            light["towards"] = _normal((-vector[0], -vector[1], -vector[2]))
+        elif kind != "envlight" and token != "geo":
+            light["position"] = (here[0] * unit, here[1] * unit, here[2] * unit)
+        if node.parm("light_colorr") is not None:
+            light["colour"] = [round(float(node.evalParm("light_color" + channel)), 3)
+                               for channel in "rgb"]
+        on.append(light)
+    return on, off
+
+
+def _render_camera(context: str, stage, cameras: list) -> str | None:
+    """The camera a render goes through, as the scene says it: on a stage the
+    camera of its render settings, in /obj the camera of the only render
+    node that names one."""
+    paths = {camera["path"] for camera in cameras}
+    if context == "solaris":
+        from pxr import UsdRender
+        prim = None
+        named = stage.GetMetadata("renderSettingsPrimPath")
+        if named:
+            prim = stage.GetPrimAtPath(str(named))
+        if not prim or not prim.IsA(UsdRender.Settings):
+            prim = next((one for one in _walk(stage) if one.IsA(UsdRender.Settings)), None)
+        targets = UsdRender.Settings(prim).GetCameraRel().GetTargets() if prim else []
+        return str(targets[0]) if targets else None
+    found = set()
+    for net in (hou.node("/out"), hou.node("/stage")):
+        for node in net.children() if net is not None else ():
+            parm = node.parm("camera")
+            if parm is not None and parm.evalAsString() in paths:
+                found.add(parm.evalAsString())
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _capture_camera(context: str, cameras: list) -> str | None:
+    """The camera a capture looks through: the viewport's when there is a
+    window, else the one set_viewport_camera named, else the only one."""
+    paths = [camera["path"] for camera in cameras]
+    named = ""
+    if hou.isUIAvailable():
+        try:
+            viewport = hou.ui.paneTabOfType(hou.paneTabType.SceneViewer).curViewport()
+            try:
+                named = viewport.cameraPath()
+            except Exception:
+                camera = viewport.camera()
+                named = camera.path() if camera is not None else ""
+        except Exception:
+            named = ""
+    elif headless_capture.chosen_camera:
+        named = (headless_capture._stage_camera(headless_capture.chosen_camera)
+                 if context == "solaris" else headless_capture.chosen_camera)
+    if named in paths:
+        return named
+    return paths[0] if len(paths) == 1 and not named else None
+
+
+def _ground_under(caster, position) -> tuple | None:
+    """What is straight under a point (metres): how far down, and its path.
+    The nearest surface that faces up, else the nearest."""
+    hits = sorted(caster.cast(position, (0.0, -1.0, 0.0), False)
+                  + caster.cast(position, (0.0, -1.0, 0.0), False, own=True))
+    for distance, up, path in hits:
+        if up:
+            return distance, path
+    return (hits[0][0], hits[0][2]) if hits else None
+
+
+def _elevation(towards, up) -> float:
+    return math.degrees(math.asin(max(-1.0, min(1.0, sum(a * b for a, b in zip(towards, up))))))
+
+
+def _towards(light: dict, reference):
+    """The unit vector from the scene to a light: for a sun the reverse of
+    its travel, for a lamp from `reference` (the subject's middle) to it."""
+    if light["towards"] is not None:
+        return light["towards"]
+    if light["position"] is None or reference is None:
+        return None
+    offset = tuple(light["position"][i] - reference[i] for i in range(3))
+    return _normal(offset) if sum(part * part for part in offset) > 1e-18 else None
+
+
+def _where(angle: float) -> str:
+    if angle == 90.0:
+        return "the side"
+    return "behind the camera" if angle < 90.0 else "in front of the camera"
+
+
+def _shot_cameras_and_lights(context: str, unit_obj: float, stage) -> dict | None:
+    if context == "solaris":
+        from pxr import Usd, UsdGeom
+        at = Usd.TimeCode(hou.frame())
+        metres = UsdGeom.GetStageMetersPerUnit(stage) or 1.0
+        cameras = [_stage_camera(prim, at, metres) for prim in _walk(stage)
+                   if prim.IsA(UsdGeom.Camera)]
+        on, off = _stage_lights(stage, at, metres)
+        up = Z_UP if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z else Y_UP
+        return {"context": context, "cameras": cameras, "lights": on, "off": off, "up": up,
+                "unit": metres}
+    cameras = [_obj_camera(node, unit_obj) for node in headless_capture._objects()
+               if headless_capture._kind(node) == "cam"]
+    on, off = _obj_lights(unit_obj)
+    return {"context": context, "cameras": cameras, "lights": on, "off": off, "up": Y_UP,
+            "unit": unit_obj}
+
+
+def _own_cameras(read: dict) -> list[dict]:
+    """The scene's own cameras (not the rig's) as _stage_camera and
+    _obj_camera read them."""
+    if read["context"] == "solaris":
+        from pxr import Usd
+        stage, at = read["base"].stage(), Usd.TimeCode(hou.frame())
+        return [_stage_camera(stage.GetPrimAtPath(path), at, read["unit"])
+                for path in read["cameras"]]
+    return [_obj_camera(hou.node(path), read["unit"]) for path in read["cameras"]]
+
+
+def _given_camera(read: dict, path: str) -> dict:
+    """The camera the caller named, read where it stands. It must be one of
+    the scene's own: not a rig's, and not something that is not a camera."""
+    own = {camera["path"]: camera for camera in _own_cameras(read)}
+    if path in own:
+        return own[path]
+    rigs = path.startswith(RIG_PRIMS[2]) or (
+        isinstance(hou.node(path), hou.ObjNode) and _is_rig(hou.node(path)))
+    raise ValueError(
+        f"{path} is " + ("a camera the look rig made, which a new call replaces: give the "
+                         "scene's own" if rigs else "not a camera of the scene")
+        + ". Cameras: " + (", ".join(sorted(own)) or "none") + ".")
+
+
+def _own_camera(given: dict, part: dict, caster) -> dict:
+    """The scene's camera in the form _plan works with: where it is and
+    what it sees measured, nothing about it chosen. `part`: the framed
+    part of the subject, as a shape."""
+    position, forward = given["position"], given["forward"]
+    target = (part["centre"][0], (part["low"] + part["high"]) / 2.0, part["centre"][1])
+    radius = max(math.hypot(part["radius"], (part["high"] - part["low"]) / 2.0), 1e-4)
+    distance = math.dist(position, target)
+    lens = given["projection"] == "perspective" and given["focal_mm"] > 0.0
+    fills, sharp = float("inf"), (0.0, float("inf"))
+    if lens:
+        fill = look_rig.frame_fill(position, forward, given["right"], given["up"],
+                                   look_rig._columns(part), given["focal_mm"],
+                                   given["aperture_mm"], given["aspect"])
+        fills = fill["extent"]
+        if given["fstop"] > 0.0 and given["focus_m"] > 0.0:
+            sharp = look_rig.depth_of_field(
+                given["focal_mm"], given["fstop"], given["focus_m"],
+                look_rig.CONFUSION * given["aperture_mm"] / look_rig.SENSOR)
+    under = _ground_under(caster, position)
+    return {
+        "position": position, "target": target, "forward": forward,
+        "rotate": look_rig.aim(forward),
+        "bearing": math.degrees(math.atan2(forward[0], -forward[2])) % 360.0,
+        "focal": given["focal_mm"], "sensor": given["aperture_mm"], "aspect": given["aspect"],
+        "fstop": given["fstop"], "focus": given["focus_m"], "distance": distance,
+        "view_from": None, "height_above_ground": None if under is None else under[0],
+        "ground_under_camera": None if under is None else position[1] - under[0],
+        "fills": fills, "framing": "the scene's own camera: not moved, its lens not changed",
+        "cut": False, "near": given["near_m"], "far": given["far_m"],
+        "sharp_from": sharp[0], "sharp_to": sharp[1], "radius": radius}
+
+
 ###### Making nodes
 
 def _set(node, values: dict) -> None:
@@ -1331,11 +1638,13 @@ def _obj_rig(plan: dict, made: list, lights: list) -> None:
                                              plan["ground_y"] * per_metre,
                                              camera["target"][2] * per_metre)})
         _set(ground.createNode("grid", "ground"), {"size": (size, size), "rows": 2, "cols": 2})
-    add("cam", "cam", {
-        "t": _times(camera["position"], per_metre), "r": camera["rotate"],
-        "focal": camera["focal"], "aperture": camera["sensor"], "res": RESOLUTION,
-        "fstop": camera["fstop"], "focus": camera["focus"] * per_metre,
-        "near": camera["near"] * per_metre, "far": camera["far"] * per_metre, "shutter": 0.5})
+    if plan["given"] is None:
+        add("cam", "cam", {
+            "t": _times(camera["position"], per_metre), "r": camera["rotate"],
+            "focal": camera["focal"], "aperture": camera["sensor"], "res": RESOLUTION,
+            "fstop": camera["fstop"], "focus": camera["focus"] * per_metre,
+            "near": camera["near"] * per_metre, "far": camera["far"] * per_metre,
+            "shutter": 0.5})
     if lighting is None:
         return
     recipe = look_rig.LIGHTING[lighting]
@@ -1399,14 +1708,16 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
             "primpath": "/look/ground", "size": 1.0, "s": (size, thick, size),
             "t": (camera["target"][0] * per_metre, plan["ground_y"] * per_metre - thick / 2.0,
                   camera["target"][2] * per_metre)})
-    add("camera", "cam", {
-        "primpath": "/cameras/look_cam", "t": _times(camera["position"], per_metre),
-        "r": camera["rotate"],
-        "focalLength": camera["focal"], "horizontalAperture": camera["sensor"],
-        "aspectratiox": 16.0, "aspectratioy": 9.0,
-        "fStop": camera["fstop"], "focusDistance": camera["focus"] * per_metre,
-        "clippingRange1": camera["near"] * per_metre, "clippingRange2": camera["far"] * per_metre,
-        "xn__shutteropen_0ta": -0.25, "xn__shutterclose_nva": 0.25})
+    if plan["given"] is None:
+        add("camera", "cam", {
+            "primpath": "/cameras/look_cam", "t": _times(camera["position"], per_metre),
+            "r": camera["rotate"],
+            "focalLength": camera["focal"], "horizontalAperture": camera["sensor"],
+            "aspectratiox": 16.0, "aspectratioy": 9.0,
+            "fStop": camera["fstop"], "focusDistance": camera["focus"] * per_metre,
+            "clippingRange1": camera["near"] * per_metre,
+            "clippingRange2": camera["far"] * per_metre,
+            "xn__shutteropen_0ta": -0.25, "xn__shutterclose_nva": 0.25})
     recipe = look_rig.LIGHTING[lighting] if lighting else None
     if lighting == "studio":
         for lamp in plan["studio"]:
@@ -1467,8 +1778,11 @@ def _stage_rig(plan: dict, made: list, lights: list) -> None:
             "t": tuple(value * per_metre for value in middle)})
     if not plan["settings"]:
         add("karmarendersettings", "render", {
-            "camera": "/cameras/look_cam", "resolutionx": RESOLUTION[0],
+            "camera": plan["given"]["path"] if plan["given"] else "/cameras/look_cam",
+            "resolutionx": RESOLUTION[0],
             "enabledof": 1, "enablemblur": 1})
+    if not made:                            # the scene's own camera, lights and settings are all there
+        return
     for reader, index in readers:
         reader.setInput(index, made[-1])
     plan["readers"] = [reader.path() for reader, _ in readers]
@@ -1482,7 +1796,7 @@ OTHER_SUNS = (50.0, 70.0, 12.0)  # sun heights tried when the asked one is shade
 
 
 def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
-          ground: str) -> dict:
+          ground: str, given: dict | None = None) -> dict:
     """Work the shot out from what was read. Touches nothing.
 
     The subject is met as its shape (look_rig.shape): its outline seen from
@@ -1500,6 +1814,11 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
     height = high - low
     middle = whole["centre"]
     land = ground == "subject"              # the caller says it is its own ground
+    if given is not None:
+        # The scene's own camera: the side it stands on, seen from the
+        # subject, is the view everything else is counted from.
+        view_from = math.degrees(math.atan2(given["position"][0] - middle[0],
+                                            given["position"][2] - middle[1]))
 
     def out(turn: float, share: float = 1.0, beyond: float = 0.0):
         return look_rig.spot(whole, view_from + turn, share, beyond)
@@ -1621,7 +1940,9 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
         return blocked[0] or sum(blocked) * 2 >= len(seen)
 
     inside = False
-    if land:
+    if given is not None:
+        camera = _own_camera(given, part, caster)
+    elif land:
         # On the land, looking across it: from the asked side if the view
         # is open there, else from the first side where it is, else from
         # where it is longest (a camera facing a slope sees only the slope).
@@ -1658,7 +1979,7 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                          f"stands at {camera['view_from']:g} instead.")
     else:
         camera = place(view_from)
-    if not land and hidden(camera):
+    if given is None and not land and hidden(camera):
         for turn in SIDES:
             other = place(view_from + turn)
             if not hidden(other):
@@ -1834,8 +2155,25 @@ def _plan(read: dict, shot: str, lighting: str, view_from: float, sun_side: str,
                          + ", ".join(cut) + " rectangle" + ("s lie" if len(cut) > 1 else " lies")
                          + " in or behind other geometry (a wall, the floor). Make them "
                          "smaller or move them by hand.")
+    # The key as the lighting playbooks count it from each camera the scene
+    # has, so the caller sees what the choice of camera does to it.
+    key_towards = None
+    if recipe and recipe["angle"] is not None:
+        key_towards = look_rig.towards_sun(camera["sun_azimuth"], altitude)
+    elif chosen_light == "studio" and studio:
+        key_towards = studio[0]["towards"]
+    scene_cameras = []
+    if key_towards is not None:
+        for other in _own_cameras(read):
+            measured = look_rig.light_off_axis(other["forward"], key_towards)
+            scene_cameras.append({
+                "path": other["path"], "chosen": given is not None and other["path"] == given["path"],
+                "key_angle_from_camera_deg": None if measured["angle_from_camera_deg"] is None
+                else round(measured["angle_from_camera_deg"], 1),
+                "side_of_picture": measured["side_of_picture"]})
     return {
         "context": read["context"], "unit": read["unit"], "base": read.get("base"),
+        "given": given, "scene_cameras": scene_cameras,
         "camera": camera, "shot": chosen_shot, "lighting": chosen_light,
         "ground_y": ground_y, "standing": standing, "held_by": held_by, "inside": inside,
         "below": below,
@@ -1861,6 +2199,7 @@ def _setup_look_rig(
     context: str = "auto",
     ignore: str = "",
     hold_path: Any = False,
+    camera: str = "",
     **_: Any,
 ) -> dict[str, Any]:
     """Build the camera, light and ground a realistic shot starts from.
@@ -1882,6 +2221,15 @@ def _setup_look_rig(
     Studio lamps are kept inside a room by their middles only: in a tight
     one their rectangles can reach into a wall or the floor, and the reply
     says which.
+
+    The scene's own camera is never taken for the shot's: with none named in
+    `camera` the rig adds its own, leaves the scene's alone, and the reply
+    names each of the scene's cameras with the key's angle off its axis
+    (counted as the lighting playbook counts it: 0 is light from behind the
+    camera, 180 facing it) so the caller sees the choice. With `camera` the
+    rig adds no camera: that one's position and lens are left as they are,
+    the side it stands on is the view side, and the key, ground and render
+    settings are made for it. The viewport and captures look through it.
 
     Args:
         subject: What the shot is about: object, subnet or SOP paths in /obj,
@@ -1906,6 +2254,9 @@ def _setup_look_rig(
         hold_path: True looks at the subject over the frame range and holds
             its whole path, cooking it at up to FRAMES frames (at least two,
             whatever they cost). For keyframes and cached simulations.
+        camera: The path of a camera the scene already has: an /obj `cam`
+            node or a camera prim on the stage. view_from is then taken from
+            where it stands and is not used.
     """
     if shot != "auto" and shot not in look_rig.SHOTS:
         raise ValueError(f"Unknown shot '{shot}'. One of: auto, {', '.join(look_rig.SHOTS)}.")
@@ -1931,10 +2282,14 @@ def _setup_look_rig(
 
     subject = " ".join(str(subject or "").replace(",", " ").split())
     ignore = " ".join(str(ignore or "").replace(",", " ").split())
+    own = " ".join(str(camera or "").split())
     # Read and work everything out first: a call that cannot work changes nothing.
     stage_net = hou.node("/stage")
     base = _stage_base(stage_net) if stage_net is not None else None
     named = subject.replace(",", " ").split()
+    if own and context == "auto":
+        # A camera object is in /obj; anything else is a prim on the stage.
+        context = "obj" if isinstance(hou.node(own), hou.ObjNode) else "solaris"
     if context == "auto" and named and all(
             path.startswith("/obj/") or isinstance(hou.node(path), (hou.ObjNode, hou.SopNode))
             for path in named):
@@ -1951,7 +2306,8 @@ def _setup_look_rig(
         if read is None:
             raise ValueError("Nothing is displayed in /stage or /obj to build a look rig for."
                              + broken)
-    plan = _plan(read, shot, lighting, view_from, sun_side, ground)
+    given = _given_camera(read, own) if own else None
+    plan = _plan(read, shot, lighting, view_from, sun_side, ground, given)
     solaris = plan["context"] == "solaris"
     camera = plan["camera"]
     if plan["standing"] == "air":
@@ -1974,7 +2330,7 @@ def _setup_look_rig(
                 os.remove(path)
             except OSError:
                 pass
-    camera_path = "/cameras/look_cam" if solaris else next(
+    camera_path = given["path"] if given else "/cameras/look_cam" if solaris else next(
         node.path() for node in made if node.type().name().split("::")[0] == "cam")
     # Captures look through the new camera from here on.
     if hou.isUIAvailable():
@@ -2015,7 +2371,9 @@ def _setup_look_rig(
         "camera": {
             "path": camera_path,
             "position": rounded(_times(camera["position"], per_metre)),
-            "looks_at": rounded(_times(camera["target"], per_metre)),
+            **({"looks_along": rounded(camera["forward"]),
+                "bearing_deg": round(camera["bearing"], 1)} if given else
+               {"looks_at": rounded(_times(camera["target"], per_metre))}),
             "frames": camera["framing"],
             "focal_mm": camera["focal"], "sensor_mm": camera["sensor"],
             "fstop": camera["fstop"],
@@ -2030,7 +2388,8 @@ def _setup_look_rig(
                                 "infinity" if math.isinf(camera["sharp_to"])
                                 else round(camera["sharp_to"], 3)],
             "clip_near_far_m": [round(camera["near"], 4), round(camera["far"], 1)],
-            "shutter": "180 degrees (half a frame)",
+            **({"scene_camera": True} if given else
+               {"shutter": "180 degrees (half a frame)"}),
         },
         "ground_added": plan["ground_y"] is not None,
         "lights": lights,
@@ -2077,8 +2436,11 @@ def _setup_look_rig(
                                "rim": "behind the subject, on the fill's side"}
     elif plan["lighting"] == "overcast":
         result["key_light"] = {"kind": "overcast sky, no sun"}
+    if plan["scene_cameras"]:
+        result["scene_cameras"] = plan["scene_cameras"]
     if solaris:
-        result["display_node"] = made[-1].path()
+        if made:
+            result["display_node"] = made[-1].path()
         result["haze_density_per_m"] = round(plan["haze_density"], 6)
         result["depth_of_field_and_motion_blur"] = (
             "left to the scene's own render settings" if read["settings"]
@@ -2095,7 +2457,8 @@ def _setup_look_rig(
     if read["kept_in"]:
         notes.append("Named in ignore but part of the subject, so not left out: "
                      + ", ".join(read["kept_in"][:8]) + ".")
-    if plan["shot"] in ("environment", "establishing") and plan["standing"] != "itself":
+    if (plan["shot"] in ("environment", "establishing") and plan["standing"] != "itself"
+            and given is None):
         notes.append(f"The subject is {read['shape_now']['length']:.3g} m long and is framed "
                      "whole, from outside it. If it is land or a set to stand on, call again "
                      "with ground=\"subject\": the camera then stands on it and looks across it.")
@@ -2104,7 +2467,11 @@ def _setup_look_rig(
                      + ", ".join(read["subject_names"][:8])
                      + (" and more" if len(read["subject_names"]) > 8 else "")
                      + ". Name the subject to be sure the shot is about the right thing.")
-    if read["moving"]:
+    if read["moving"] and given is not None:
+        notes.append(f"The subject moves over frames {read['moving'][0]:g} to "
+                     f"{read['moving'][1]:g}: the ground and the light were worked out from its "
+                     f"path, measured at {read['moving'][2]} frames of it.")
+    elif read["moving"]:
         notes.append(f"The subject moves over frames {read['moving'][0]:g} to "
                      f"{read['moving'][1]:g}: the camera is still and holds the path measured "
                      f"at {read['moving'][2]} frames of it, so the subject is small in frame. "
@@ -2115,13 +2482,36 @@ def _setup_look_rig(
              else "The scene already had lights and the rig's were ADDED to them, which lights "
                   "it twice; turn off the ones that are not wanted: ")
             + ", ".join(read["lights"][:8]) + ".")
-    if read["cameras"]:
-        notes.append("The scene's own cameras are untouched: " + ", ".join(read["cameras"][:8])
-                     + ".")
+    if given is not None:
+        chosen = next((one for one in plan["scene_cameras"] if one["chosen"]), None)
+        notes.append(
+            f"{given['path']} is the scene's own camera: it was not moved and its lens was not "
+            "changed; the rig's key, ground and render settings are made for it, and captures "
+            "look through it."
+            + (f" The key is {chosen['key_angle_from_camera_deg']:g} degrees off its axis"
+               + (f", on the {chosen['side_of_picture']} of the picture"
+                  if chosen["side_of_picture"] else "") + "." if chosen
+               and chosen["key_angle_from_camera_deg"] is not None else ""))
+    if [path for path in read["cameras"] if given is None or path != given["path"]]:
+        others = [path for path in read["cameras"] if given is None or path != given["path"]]
+        notes.append("The scene's own cameras are untouched: " + ", ".join(others[:8]) + ".")
+    if given is None and plan["scene_cameras"]:
+        notes.append(
+            "The key was placed for the rig's own camera. Each of the scene's cameras sees it "
+            "at: " + "; ".join(
+                f"{one['path']} {one['key_angle_from_camera_deg']:g} degrees off its axis"
+                + (f", on the {one['side_of_picture']}" if one["side_of_picture"] else "")
+                for one in plan["scene_cameras"][:8]
+                if one["key_angle_from_camera_deg"] is not None)
+            + " (0 is light from behind the camera, 180 facing it). If one of them is the "
+            "shot's camera, call again with camera=<its path>: the rig then adds no camera "
+            "and lights for that one.")
     if read["settings"]:
         notes.append("The stage has render settings (" + ", ".join(read["settings"][:4])
-                     + "), left as they are: set their camera to /cameras/look_cam to render "
-                     "through the rig's camera.")
+                     + "), left as they are: set their camera to "
+                     + (given["path"] if given else "/cameras/look_cam")
+                     + " to render through "
+                     + ("it." if given else "the rig's camera."))
     if plan["readers"]:
         notes.append("Nodes that read from " + plan["base"].path() + " now read from the rig's "
                      "last node, so they get its camera and lights (check them for lights "
@@ -2135,13 +2525,15 @@ def _setup_look_rig(
             f"{round(float(camera['position'][1] - read['shape_now']['low']), 2)} m "
             "above the subject's lowest point, and the subject is "
             f"{round(read['shape_now']['high'] - read['shape_now']['low'], 2)} m "
-            "high. Turn the surface's normals, change view_from, or, if it is land to stand on, "
-            "call again with ground=\"subject\".")
+            "high. Turn the surface's normals, "
+            + ("move the camera" if given else "change view_from")
+            + ", or, if it is land to stand on, call again with ground=\"subject\".")
     if plan["standing"] == "air" and plan["ground_y"] is None:
-        notes.append("The subject hangs above what is under it: no ground was added, and the "
-                     "camera is level with it rather than at eye height. If what is under it "
-                     "is a backdrop, pass that in ignore; if the subject should stand, pass "
-                     "ground=\"yes\".")
+        notes.append("The subject hangs above what is under it: no ground was added"
+                     + ("" if given else ", and the camera is level with it rather than at "
+                        "eye height")
+                     + ". If what is under it is a backdrop, pass that in ignore; if the "
+                     "subject should stand, pass ground=\"yes\".")
     if plan["standing"] == "nothing" and plan["ground_y"] is not None:
         notes.append("Nothing is under the subject, so a ground was laid at its base; pass "
                      "ground=\"no\" if it flies.")
@@ -2151,13 +2543,332 @@ def _setup_look_rig(
         notes.append("There is no ground under the camera.")
     notes.append(
         "A starting point measured from the subject, not a finished look: "
-        + ("the camera looks across the land at its middle" if plan["standing"] == "itself"
-           else "the subject is centred") + ", so reframe for composition. "
-        "Capture with look on, then change what the shot "
+        + ("the camera is the scene's own, so its framing is yours to judge"
+           if given else "the camera looks across the land at its middle"
+           if plan["standing"] == "itself" else "the subject is centred")
+        + (", so reframe for composition. " if not given else ". ")
+        + "Capture with look on, then change what the shot "
         "needs on these nodes (sun height and side, exposure in stops, lens, camera side); "
-        "calling this again replaces the rig.")
+        "calling this again replaces the rig. After a change to a light or the lens, "
+        "check_shot measures the angles and the lens again.")
     result["note"] = " ".join(notes)
     return result
 
 
 register_handler("workflow.setup_look_rig", _setup_look_rig)
+
+
+###### workflow.check_shot
+
+def _lens_sentence(camera: dict, lens: dict) -> str:
+    if lens["projection"] != "perspective":
+        return f"{camera['path']}: an {lens['projection']} camera, so a lens length does not apply."
+    stop = (f"f/{camera['fstop']:g}" if camera["fstop"] > 0
+            else "f-stop 0 (no depth of field)")
+    return (f"{camera['path']}: {lens['focal_mm']:g} mm lens on a {lens['aperture_mm']:g} mm "
+            f"sensor, {lens['full_frame_focal_mm']:.0f} mm on full frame, "
+            f"{lens['horizontal_fov_deg']:.0f} degrees across, {stop}, focused at "
+            f"{lens['focus_distance_m']:.3g} m.")
+
+
+def _stands_sentence(camera: dict, stands: dict) -> str:
+    parts = []
+    if stands.get("height_above_ground_m") is not None:
+        parts.append(f"stands {stands['height_above_ground_m']:.3g} m above "
+                     f"{stands['ground']}")
+    elif stands.get("ground_measured"):
+        parts.append("has no surface under it")
+    if stands.get("distance_to_subject_m") is not None:
+        text = f"is {stands['distance_to_subject_m']:.3g} m from the subject's middle"
+        if stands.get("subject_fills_frame") is None:
+            text += ", which is behind it or partly behind it"
+        else:
+            text += f", which fills {stands['subject_fills_frame']:.2f} of the frame (1 is an edge)"
+            text += " and goes past the frame edge" if stands["cut_by_frame"] else ""
+        if "focus_minus_distance_m" in stands:
+            gap = stands["focus_minus_distance_m"]
+            text += ("; the focus is on that" if gap == 0 else
+                     f"; the focus is {abs(gap):.3g} m " + ("beyond" if gap > 0 else "short of")
+                     + " that")
+        parts.append(text)
+    return f"{camera['path']}: " + ", ".join(parts) + "." if parts else ""
+
+
+def _check_shot(
+    *,
+    subject: str = "",
+    ignore: str = "",
+    context: str = "auto",
+    **_: Any,
+) -> dict[str, Any]:
+    """Measure the shot as it stands: every camera, every light that is on.
+
+    It measures and reports; it does not decide what is good. It changes
+    nothing in the scene (a probe object is made and removed while the
+    subject is read, with undo off, so the file shows no trace of it).
+
+    For each camera: the lens (focal length, horizontal aperture, the focal
+    length on a 36 mm sensor, the angle across, f-stop, focus), where it
+    stands (height above the surface under it, distance to the subject's
+    middle, the share of the frame the subject fills and whether the frame
+    edge cuts it, the focus against that distance, the depth of field) and,
+    for each light, the angle off the camera's axis counted as the lighting
+    playbooks count it: 0 is light from straight behind the camera, 90 from
+    the side, 180 facing the camera, measured round the up axis, with the
+    side of the picture it comes from and its height above the horizon. It
+    also says which camera captures look through and which a render does.
+
+    What holds, and what does not: a sun is measured by the way it travels;
+    a lamp (rect, disk, sphere, point) by where it stands against the
+    subject's middle, so with no subject it has no angle; a dome, sky or
+    environment light shines from every side and has none, and a Karma
+    physical sky is read through the sun prim it makes (its Solar Azimuth is
+    a compass bearing and is not this angle). A light's `stops` is its
+    intensity and exposure alone, from an intensity of 1: an area light's
+    size, any distance, and what a sky makes of its own sun are not in it, so
+    compare lights of one kind. The frame is the camera's aperture ratio,
+    not the render node's resolution. The viewport's camera is read only
+    where a window is open. Only the current frame, and a Y-up stage for the
+    subject (cameras and lights are measured on a Z-up one too).
+
+    Args:
+        subject: What the shot is about: object, subnet or SOP paths in /obj,
+            or prim paths on the stage, as for setup_look_rig. Empty reads
+            what stands on the ground, which is a guess and says so.
+        ignore: Paths left out of the subject's surroundings (a sky dome,
+            glass), as for setup_look_rig.
+        context: "auto", "solaris" or "obj".
+    """
+    if context not in ("auto", "solaris", "obj"):
+        raise ValueError("context is auto, solaris or obj.")
+    subject = " ".join(str(subject or "").replace(",", " ").split())
+    ignore = " ".join(str(ignore or "").replace(",", " ").split())
+    named = subject.split()
+    stage_net = hou.node("/stage")
+    display = stage_net.displayNode() if stage_net is not None else None
+    stage = None
+    if display is not None:
+        try:
+            stage = display.stage()
+        except Exception:
+            stage = None
+    if context == "auto" and named and all(
+            path.startswith("/obj/") or isinstance(hou.node(path), (hou.ObjNode, hou.SopNode))
+            for path in named):
+        context = "obj"                     # the subject says which scene is meant
+    unit_obj = 1.0 / (hou.scaleFromMKS("m1") or 1.0)
+    found = None
+    if context != "obj" and stage is not None:
+        found = _shot_cameras_and_lights("solaris", unit_obj, stage)
+        if context == "auto" and not (found["cameras"] or found["lights"]):
+            found = None                    # an empty stage: the scene is in /obj
+    if found is None:
+        if context == "solaris":
+            raise ValueError("The display node of /stage gives no stage to measure.")
+        found = _shot_cameras_and_lights("obj", unit_obj, None)
+    cameras, lights, up = found["cameras"], found["lights"], found["up"]
+    if not cameras and not lights:
+        raise ValueError("There is no camera and no light in /stage or /obj to measure.")
+    solaris = found["context"] == "solaris"
+
+    notes: list[str] = []
+    read = None
+    if solaris and up != Y_UP:
+        notes.append("The stage is Z-up: the subject was not read, so no distance, framing or "
+                     "ground is measured. Cameras and lights are.")
+    else:
+        read = (_read_stage(display, subject, ignore, False, keep_rig=True) if solaris
+                else _read_obj(subject, ignore, False))
+    middle = columns = caster = None
+    if read is not None:
+        middle = _eye(read["shape"])
+        columns = look_rig._columns(read["shape"])
+        caster = read["caster"]
+        # What it says of the time it was read at is said once, below.
+        notes += [one for one in read["notes"]
+                  if one != ANIMATED.format(frame=hou.frame(), frames=FRAMES)]
+        if ANIMATED.format(frame=hou.frame(), frames=FRAMES) in read["notes"]:
+            notes.append(f"The scene changes with time: all of this is measured at frame "
+                         f"{hou.frame():g}.")
+        if read["guessed"]:
+            notes.append("No subject was named, so it was read as: "
+                         + ", ".join(read["subject_names"][:8])
+                         + (" and more" if len(read["subject_names"]) > 8 else "")
+                         + ". Name the subject to measure the shot's own.")
+    elif not (solaris and up != Y_UP):
+        notes.append("Nothing in the scene shows geometry, so there is no subject to measure "
+                     "against: no distance, framing, ground, or angle for a lamp.")
+
+    captures = _capture_camera(found["context"], cameras)
+    renders = _render_camera(found["context"], stage, cameras)
+    result: dict[str, Any] = {
+        "context": found["context"], "capture_camera": captures, "render_camera": renders,
+        "cameras": [], "lights": [], "lights_off": found["off"],
+    }
+    if read is not None:
+        shape = read["shape_now"]
+        result["subject"] = {"paths": read["subject_names"][:8], "guessed": read["guessed"],
+                             "middle_m": [round(v, 3) for v in middle],
+                             "size_m": [round(float(v), 3) for v in (
+                                 shape["length"], shape["high"] - shape["low"], shape["width"])]}
+    if found["unit"] != 1.0:
+        result["scene_units"] = (f"1 unit is {found['unit']:g} m: every _m field is in metres")
+
+    # The lights, one entry each.
+    for light in lights:
+        towards = _towards(light, middle)
+        entry = {"path": light["path"], "kind": light["kind"],
+                 "intensity": round(light["intensity"], 4),
+                 "exposure": round(light["exposure"], 3),
+                 "stops": None if look_rig.light_stops(light["intensity"], light["exposure"])
+                 is None else round(look_rig.light_stops(light["intensity"], light["exposure"]), 2)}
+        for key in ("colour", "temperature_k", "sky_parameters"):
+            if key in light:
+                entry[key] = light[key]
+        if towards is not None:
+            entry["elevation_deg"] = round(_elevation(towards, up), 1)
+        elif light["towards"] is None and light["position"] is None:
+            entry["direction"] = "shines from every side: no angle"
+        else:
+            entry["direction"] = "a lamp: its angle needs a subject to measure from"
+        result["lights"].append(entry)
+
+    # The cameras.
+    for camera in cameras:
+        perspective = camera["projection"] == "perspective" and camera["focal_mm"] > 0
+        lens = {"projection": camera["projection"],
+                "clip_near_far_m": [round(camera["near_m"], 4), round(camera["far_m"], 1)]}
+        if perspective:
+            lens.update({
+                "focal_mm": round(camera["focal_mm"], 3),
+                "aperture_mm": round(camera["aperture_mm"], 3),
+                "full_frame_focal_mm": round(look_rig.full_frame_focal(
+                    camera["focal_mm"], camera["aperture_mm"]), 1),
+                "horizontal_fov_deg": round(look_rig.field_of_view(
+                    camera["focal_mm"], camera["aperture_mm"]), 1),
+                "fstop": round(camera["fstop"], 3),
+                "focus_distance_m": round(camera["focus_m"], 3)})
+        forward = camera["forward"]
+        entry = {"path": camera["path"], "captures_through": camera["path"] == captures,
+                 "renders_through": camera["path"] == renders, "lens": lens,
+                 "position_m": [round(v, 3) for v in camera["position"]],
+                 "pitch_deg": round(_elevation(forward, up), 1)}
+        if up == Y_UP:
+            # A compass bearing, north along -Z, as the physical sky counts.
+            entry["bearing_deg"] = round(math.degrees(math.atan2(forward[0], -forward[2])) % 360.0, 1)
+        stands: dict[str, Any] = {}
+        if caster is not None:
+            under = _ground_under(caster, camera["position"])
+            stands["ground_measured"] = True
+            stands["height_above_ground_m"] = None if under is None else round(under[0], 3)
+            stands["ground"] = None if under is None else under[1]
+            offset = tuple(middle[i] - camera["position"][i] for i in range(3))
+            stands["distance_to_subject_m"] = round(math.sqrt(sum(v * v for v in offset)), 3)
+            if perspective:
+                fill = look_rig.frame_fill(
+                    camera["position"], forward, camera["right"], camera["up"],
+                    columns, camera["focal_mm"], camera["aperture_mm"], camera["aspect"])
+                behind = math.isinf(fill["extent"])
+                stands["subject_fills_frame"] = None if behind else round(fill["extent"], 3)
+                stands["subject_spans_frame"] = None if behind else {
+                    "width": round(fill["width"], 3), "height": round(fill["height"], 3)}
+                stands["cut_by_frame"] = behind or fill["extent"] > 1.0
+                stands["subject_depth_m"] = [round(fill["near"], 3), round(fill["far"], 3)]
+                stands["focus_minus_distance_m"] = round(
+                    camera["focus_m"] - stands["distance_to_subject_m"], 3) + 0.0
+                if camera["fstop"] > 0 and camera["focus_m"] > 0:
+                    near, far = look_rig.depth_of_field(
+                        camera["focal_mm"], camera["fstop"], camera["focus_m"],
+                        look_rig.CONFUSION * camera["aperture_mm"] / look_rig.SENSOR)
+                    stands["sharp_from_to_m"] = [round(near, 3), "infinity" if math.isinf(far)
+                                                 else round(far, 3)]
+        entry["stands"] = stands
+        entry["lights"] = []
+        for light, told in zip(lights, result["lights"]):
+            towards = _towards(light, middle)
+            if towards is None:
+                continue
+            measured = look_rig.light_off_axis(forward, towards, up)
+            entry["lights"].append({
+                "light": light["path"],
+                "angle_from_camera_deg": None if measured["angle_from_camera_deg"] is None
+                else round(measured["angle_from_camera_deg"], 1),
+                "side_of_picture": measured["side_of_picture"],
+                "elevation_deg": round(measured["elevation_deg"], 1)})
+        result["cameras"].append(entry)
+        notes.append(_lens_sentence(camera, lens))
+        said = _stands_sentence(camera, stands)
+        if said:
+            notes.append(said)
+        for one in entry["lights"][:8]:
+            if one["angle_from_camera_deg"] is None:
+                notes.append(f"{camera['path']}: {one['light']} points along the vertical or "
+                             "the camera does, so it has no angle round the up axis.")
+                continue
+            angle = one["angle_from_camera_deg"]
+            side = ("" if one["side_of_picture"] == "centre"
+                    else f" on the {one['side_of_picture']}")
+            lift = one["elevation_deg"]
+            notes.append(
+                f"{camera['path']}: {one['light']} comes from {_where(angle)}{side}, "
+                f"{angle:.0f} degrees off the axis, {abs(lift):.0f} degrees "
+                f"{'up' if lift >= 0 else 'down'}.")
+        if len(entry["lights"]) > 8:
+            notes.append(f"{camera['path']}: {len(entry['lights']) - 8} more lights are in "
+                         "the reply.")
+
+    # Which camera captures and renders use, and how the lights stand against each other.
+    if len(cameras) > 1 or captures or renders:
+        notes.append(
+            "Captures look through " + (captures or "no camera that is named (set_viewport_camera "
+                                        "names one)")
+            + "; a render goes through " + (renders or "no camera the scene names") + ".")
+    sources = [(entry, light) for entry, light in zip(result["lights"], lights)
+               if entry["stops"] is not None and light["kind"] not in
+               ("dome", "sky dome", "environment", "portal")]
+    if len(sources) > 1:
+        sources.sort(key=lambda pair: -pair[0]["stops"])
+        top = sources[0][0]
+        notes.append(
+            f"{top['path']} has the highest intensity with exposure (stop {top['stops']:g}): "
+            + ", ".join(f"{entry['path']} is {top['stops'] - entry['stops']:.2f} stops under it"
+                        for entry, _ in sources[1:5])
+            + ". That is the two numbers on the light, not what falls on the subject.")
+    for entry in result["lights"]:
+        if entry["kind"] == "sky dome" and "sky_parameters" in entry:
+            notes.append(f"{entry['path']}: Solar Azimuth {entry['sky_parameters'].get('solar_azimuth')}"
+                         " is a compass bearing, not an angle off a camera's axis; the angles above "
+                         "are measured from its sun prim.")
+            break
+    if found["off"]:
+        notes.append("Lights that are hidden or give none, not measured: "
+                     + ", ".join(found["off"][:8]) + ".")
+    if not cameras:
+        notes.append("There is no camera in the scene.")
+    if not lights:
+        notes.append("There is no light on.")
+    result["notes"] = notes
+    return result
+
+
+register_handler("workflow.check_shot", _check_shot)
+
+
+###### workflow.capture_views: shading modes, a contact sheet of directions, a frame strip
+
+def _capture_views(
+    output_path: str,
+    views: str = "",
+    shading: str = "shaded",
+    frames: str = "",
+    frame_count: int = 0,
+    columns: int = 0,
+    pane_name: str | None = None,
+) -> dict:
+    """See look_views.capture_views. `pane_name` is accepted and ignored: these
+    pictures are renders of what is displayed, not of a pane."""
+    from houdini_copilot_bridge import look_views
+    return look_views.capture_views(output_path, views, shading, frames, frame_count, columns)
+
+
+register_handler("workflow.capture_views", _capture_views)

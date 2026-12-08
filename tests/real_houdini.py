@@ -853,6 +853,34 @@ true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
         self.assertIn("pieces", grid)
         self.assertFalse([key for key in box if key in ("P", "points_list")])
 
+    def test_check_model_reports_surface_detail(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "detail"}))
+        data(houdini.execute("graph.build_network", {
+            "parent_path": "/obj/detail", "nodes": [
+                {"type": "sphere", "name": "smooth",
+                 "parms": {"type": "polymesh", "rows": 60, "cols": 120}},
+                {"type": "mountain::2.0", "name": "lumpy", "inputs": ["smooth"],
+                 "parms": {"height": 0.2, "elementsize": 0.5}},
+                {"type": "mountain::2.0", "name": "grainy", "inputs": ["smooth"],
+                 "parms": {"height": 0.02, "elementsize": 0.05}},
+                {"type": "box", "name": "box"}]}))
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/detail/{name}"}))
+
+        smooth, lumpy, grainy = check("smooth"), check("lumpy"), check("grainy")
+        # A smooth sphere is about 1 whatever its polygon count; measured
+        # 0.99 here, and the saved hero rocks 3.35 and 1.58.
+        self.assertAlmostEqual(smooth["surface_detail"], 1.0, delta=0.1)
+        self.assertAlmostEqual(smooth["form_detail"], 1.0, delta=0.1)
+        self.assertGreater(lumpy["surface_detail"], 2.5)
+        self.assertGreater(lumpy["form_detail"], 1.6)
+        self.assertGreater(grainy["surface_detail"], 1.8)
+        self.assertLess(grainy["form_detail"], 0.7 * grainy["surface_detail"])
+        self.assertLess(check("box")["surface_detail"], 1.0)
+
     def test_check_model_says_what_a_fracture_needs_and_the_fracture_agrees(self):
         value("g = hou.node('/obj').createNode('geo', 'solids')\n"
               "def box(name, t=(0, 0, 0), s=(1, 1, 1)):\n"
@@ -990,16 +1018,135 @@ true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
         self.assertAlmostEqual(pair["depth"], 0.05, places=3)
         self.assertEqual(parts["unmeasured_prims"], {})
         self.assertFalse([i for i in parts["issues"] if "not polygons" in i or "not a polygon" in i])
-        # A true primitive sphere is not a polygon: named, counted, and said.
+        # A true primitive sphere is converted to polygons and measured, and
+        # that is said; the names of the other parts survive the conversion.
         mixed = check("mixed")
-        self.assertEqual(mixed["unmeasured_prims"], {"Sphere": 1})
-        self.assertEqual(mixed["polys"], 12)
-        self.assertTrue(any(i.startswith("1 primitive is not a polygon (1 Sphere)")
-                            for i in mixed["issues"]), mixed["issues"])
+        self.assertEqual(mixed["unmeasured_prims"], {})
+        self.assertEqual(mixed["converted_prims"], {"Sphere": 1})
+        self.assertGreater(mixed["polys"], 12)
+        self.assertTrue(any("1 Sphere primitive was measured" in n
+                            for n in mixed["notes"]), mixed["notes"])
         self.assertEqual(mixed["overlaps"][0]["depth"], pair["depth"])
         self.assertEqual(sorted(mixed["overlaps"][0]["names"]), ["base", "knob"])
         # Polygons only: nothing unmeasured.
         self.assertEqual(check("mesh_ball")["unmeasured_prims"] in ({}, {"Mesh": 1}), True)
+
+    def test_check_model_measures_surface_primitives_as_the_polygons_they_convert_to(self):
+        value("g = hou.node('/obj').createNode('geo', 'quadrics')\n"
+              "def tube(name, cap):\n"
+              "    t = g.createNode('tube', name)\n"
+              "    t.parm('type').set('prim')\n"
+              "    t.parm('cap').set(cap)\n"
+              "    n = g.createNode('name', name + '_named')\n"
+              "    n.setInput(0, t)\n"
+              "    n.parm('name1').set(name)\n"
+              "    return n\n"
+              "open_tube = tube('column', 0)\n"
+              "closed_tube = tube('base', 1)\n"
+              "m = g.createNode('merge', 'both')\n"
+              "m.setInput(0, open_tube)\n"
+              "m.setInput(1, closed_tube)\n"
+              "vol = g.createNode('volume', 'fog')\n"
+              "withvol = g.createNode('merge', 'with_volume')\n"
+              "withvol.setInput(0, closed_tube)\n"
+              "withvol.setInput(1, vol)\n"
+              "m.setDisplayFlag(True)", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/quadrics/{name}"}))
+
+        state = ("g = hou.node('/obj/quadrics')\n"
+                 "geo = g.node('both').geometry()\n"
+                 "seen = [len(hou.node('/').allSubChildren()),"
+                 " geo.intrinsicValue('primitivecount'), geo.countPrimType('Tube'),"
+                 " geo.intrinsicValue('pointcount')]")
+        before = value(state, "seen")
+        cap = check("base_named")
+        self.assertEqual((cap["converted_prims"], cap["closed"], cap["open_edges"]),
+                         ({"Tube": 1}, True, 0))
+        self.assertEqual(cap["unmeasured_prims"], {})
+        self.assertTrue(any("1 Tube primitive was measured" in n for n in cap["notes"]))
+        bare = check("column_named")
+        self.assertEqual(bare["converted_prims"], {"Tube": 1})
+        self.assertGreater(bare["open_edges"], 0)
+        self.assertEqual(bare["example_names"]["open_edges"], ["column"])
+        both = check("both")
+        self.assertEqual(both["converted_prims"], {"Tube": 2})
+        self.assertEqual(both["pieces"], 2)
+        self.assertEqual(both["example_names"]["open_edges"], ["column"])
+        # The scene and the node's own geometry are as they were.
+        self.assertEqual(value(state, "seen"), before)
+        # A volume cannot be measured, and says so.
+        fog = check("with_volume")
+        self.assertEqual(fog["unmeasured_prims"], {"Volume": 1})
+        self.assertEqual(fog["converted_prims"], {"Tube": 1})
+
+    def test_the_eval_prelude_welds_a_converted_tube_but_not_polygons_left_open(self):
+        # model_by_parts_fan-3: capped Tube primitives read 0.37 closed because
+        # `convert` leaves the caps unwelded. model_by_parts_fan-1: polygons
+        # a `convert` SOP left unwelded are really open and still read open.
+        source = (ROOT / "tests" / "evals" / "prelude.py").read_text(encoding="utf-8")
+        run = ("_ns = {}\n"
+               f"exec(compile({source!r}, 'prelude', 'exec'), _ns)\n"
+               "g = hou.node('/obj').createNode('geo', 'welded')\n"
+               "def tube(name, x):\n"
+               "    t = g.createNode('tube', name)\n"
+               "    t.parm('type').set('prim')\n"
+               "    t.parm('cap').set(1)\n"
+               "    t.parmTuple('t').set((x, 0, 0))\n"
+               "    return t\n"
+               "m = g.createNode('merge', 'tubes')\n"
+               "m.setInput(0, tube('a', 0))\n"
+               "m.setInput(1, tube('b', 0))\n"      # on top of the first
+               "m.setDisplayFlag(True)\n"
+               "m.cook(force=True)\n"
+               "prim = [_ns['closed_piece_share'](), len(_ns['topo']().labels)]\n"
+               "_ns['_CACHE'].clear()\n"
+               "c = g.createNode('convert', 'to_polys')\n"
+               "c.setInput(0, m)\n"
+               "c.setDisplayFlag(True)\n"
+               "c.cook(force=True)\n"
+               "poly = [_ns['closed_piece_share'](), len(_ns['topo']().labels)]\n"
+               "result = [prim, poly]")
+        prim, poly = value(run, "result")
+        # Two coincident capped tubes: each is one closed piece, and they are
+        # not welded to each other.
+        self.assertEqual((prim[0], prim[1]), (1.0, 2))
+        # The same tubes as polygons from a convert SOP: caps left unwelded.
+        self.assertLess(poly[0], 1.0)
+        self.assertGreater(poly[1], 2)
+
+    def test_check_model_says_when_it_measured_less_than_the_object_shows(self):
+        value("g = hou.node('/obj').createNode('geo', 'shown')\n"
+              "a = g.createNode('box', 'inner')\n"
+              "b = g.createNode('box', 'extra')\n"
+              "b.parmTuple('t').set((5, 0, 0))\n"
+              "m = g.createNode('merge', 'all')\n"
+              "m.setInput(0, a)\n"
+              "m.setInput(1, b)\n"
+              "out = g.createNode('null', 'OUT')\n"
+              "out.setInput(0, m)\n"
+              "out.setDisplayFlag(True)", "1")
+
+        def check(path):
+            return data(houdini.execute("geometry.check_model", {"node_path": path}))
+
+        inner = check("/obj/shown/inner")
+        self.assertEqual(inner["displayed"], {"path": "/obj/shown/OUT",
+                                              "points": 16, "prims": 12})
+        self.assertEqual(inner["prims"], 6)
+        self.assertIn("/obj/shown/inner is not what the object shows: "
+                      "/obj/shown/OUT has 12 primitives against 6 measured here",
+                      inner["notes"])
+        # The display node, and a null after it, are the same geometry.
+        self.assertNotIn("displayed", check("/obj/shown/OUT"))
+        self.assertEqual(check("/obj/shown/OUT")["notes"], [])
+        self.assertNotIn("displayed", check("/obj/shown/all"))
+        # The object itself measures what it shows.
+        whole = check("/obj/shown")
+        self.assertEqual((whole["node_path"], whole["prims"]), ("/obj/shown/OUT", 12))
+        self.assertTrue(any("is an object" in n for n in whole["notes"]))
 
     def test_check_model_changes_nothing_and_is_fast(self):
         value("g = hou.node('/obj').createNode('geo', 'dense')\n"

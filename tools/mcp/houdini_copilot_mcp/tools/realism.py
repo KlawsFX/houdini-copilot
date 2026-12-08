@@ -1,6 +1,7 @@
 """MCP tools that measure how real a result is: a scatter, a simulation,
-a move, a reference picture. Read-only reports; the playbooks set-dressing,
-layering-fx, animation and lighting say when to call them.
+a move, a reference picture, the light and lens of a shot. Read-only
+reports; the playbooks set-dressing, layering-fx, animation, lighting,
+lighting-scenes and cinematography say when to call them.
 """
 
 from __future__ import annotations
@@ -120,3 +121,31 @@ async def check_reference(
     return await bridge.execute("reference.check_reference", {
         "reference_path": reference_path, "other_path": other_path,
         "colorspace": colorspace, "other_colorspace": other_colorspace})
+
+
+@mcp.tool()
+async def check_shot(
+    ctx: Context,
+    subject: str = "",
+    ignore: str = "",
+    context: str = "auto",
+) -> dict:
+    """Measure the shot as it stands, in /obj or on the stage: for every
+    camera its lens (focal length, full-frame equivalent, f-stop, focus), its
+    height above the ground, distance to the subject, how much of the frame
+    the subject fills and whether the edge cuts it; for every light that is
+    on its kind, elevation, intensity in stops, and its angle off each
+    camera's axis (0 light from behind the camera, 180 facing it, with the
+    side of the picture). Says which camera captures and renders use.
+    `notes` state it. A report to judge, nothing is changed. Playbooks:
+    lighting-scenes, cinematography.
+
+    Args:
+        subject: Object, subnet or SOP paths (/obj) or prim paths (stage);
+            empty reads what stands on the ground, and says so.
+        ignore: Paths left out of the subject's surroundings (sky dome, glass).
+        context: auto, solaris or obj.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute("workflow.check_shot", {
+        "subject": subject, "ignore": ignore, "context": context})

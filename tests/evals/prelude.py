@@ -168,13 +168,51 @@ _SURFACES = ("Mesh", "NURBMesh", "BezierMesh", "Circle", "Sphere", "Tube", "Poly
 _TESSELLATE_VEX = (
     "string kinds[] = {%s};"
     "if (find(kinds, primintrinsic(0, \"typename\", @primnum)) >= 0)"
-    " setprimgroup(0, \"__cm_surface\", @primnum, 1);"
+    " { setprimgroup(0, \"__cm_surface\", @primnum, 1); i@__cm_src = @primnum; }"
+    " else i@__cm_src = -1;"
     % ", ".join('"%s"' % k for k in _SURFACES))
+
+# One point group per converted primitive ("__cm_w<number>"), holding its points.
+_WELD_VEX = (
+    "foreach (int pr; pointprims(0, @ptnum)) {"
+    " int s = prim(0, \"__cm_src\", pr);"
+    " if (s >= 0) { setpointgroup(0, sprintf(\"__cm_w%d\", s), @ptnum, 1); break; } }")
 
 
 def _present(geo):
     """Names of the primitive types this geometry actually holds."""
     return [n for n in geo.primTypeNames() if geo.countPrimType(n)]
+
+
+def _weld_converted(geo):
+    """`geo` (converted surfaces, tagged with __cm_src) with the coincident
+    points of each converted primitive welded, within that primitive only.
+    `convert` tessellates a capped Tube into the body and two cap disks that
+    do not share points, which would read as open edges; but a primitive is
+    one surface. Polygons that were polygons already carry __cm_src -1 and are
+    never welded, so a `convert` SOP's unwelded caps still read open."""
+    marked = hou.Geometry()
+    verb = hou.sopNodeTypeCategory().nodeVerb("attribvop")
+    verb.setParms({"vexsrc": 3, "bindclass": 2, "vexsnippet": _WELD_VEX})
+    verb.execute(marked, [geo])
+    box = marked.boundingBox()
+    tol = max((box.maxvec() - box.minvec()).length() * 1e-5, 1e-9)
+    names = [g.name() for g in marked.pointGroups() if g.name().startswith("__cm_w")]
+    for name in names:
+        out = hou.Geometry()
+        verb = hou.sopNodeTypeCategory().nodeVerb("fuse")
+        verb.setParms({"group": name, "usedist": 1, "dist": tol, "tol3d": tol,
+                       "deldegen": 0, "keepunusedpoints": 1})
+        verb.execute(out, [marked])
+        marked = out
+    for name in names:
+        group = marked.findPointGroup(name)
+        if group is not None:
+            group.destroy()
+    group = marked.findPrimGroup("__cm_surface")
+    if group is not None:
+        group.destroy()
+    return marked
 
 
 def flat():
@@ -199,10 +237,7 @@ def flat():
             verb = hou.sopNodeTypeCategory().nodeVerb("convert")
             verb.setParms({"group": "__cm_surface", "fromtype": 0, "totype": 0})
             verb.execute(out, [marked])
-            group = out.findPrimGroup("__cm_surface")
-            if group is not None:
-                group.destroy()
-            geo = out
+            geo = _weld_converted(out)
         _CACHE["flat"] = geo
     return _CACHE["flat"]
 
@@ -556,7 +591,19 @@ def ring_divisions():
 
 def revolve_error():
     """Largest spread of the radius within one ring, over the radius: 0 for a
-    perfect surface of revolution about the Y axis."""
+    perfect surface of revolution about the Y axis.
+
+    Rings are found by what a true ring is: points at one height whose radii
+    agree to float noise (1e-4 of the radius, far above float32 error and far
+    below any real step), at least 8 of them. A height can hold several such
+    rings (the inner and outer wall of a lip) and they stay apart however close
+    they are, down to 1e-4 of the radius. A squashed or off-centre ring has no
+    such clusters, its radii spreading smoothly; those loose points of a height
+    are taken as one ring and their spread is the error. Limits: rings closer
+    than 1e-4 of their radius read as one (harmless, both are round); two
+    irregular rings at one height read as one (the error is overstated, never
+    hidden); a ring of fewer than 8 divisions is loose, so it reads as an error
+    when it shares its height with another."""
     import numpy as np
     p = used_points()
     r = np.hypot(p[:, 0], p[:, 2])
@@ -564,13 +611,21 @@ def revolve_error():
     y = np.round(p[keep, 1], 4)
     rr = r[keep]
     worst = 0.0
+
+    def spread(group):
+        return float((group.max() - group.min()) / max(group.mean(), 1e-9))
+
     for v in np.unique(y)[:400]:
-        sel = rr[y == v]
-        # points on one ring differ little; inner and outer walls are two groups
-        sel = np.sort(sel)
-        gaps = np.flatnonzero(np.diff(sel) > 0.002)
+        sel = np.sort(rr[y == v])
+        gaps = np.flatnonzero(np.diff(sel) > 1e-4 * sel[1:])
+        loose = []
         for grp in np.split(sel, gaps + 1):
-            worst = max(worst, float((grp.max() - grp.min()) / max(grp.mean(), 1e-9)))
+            if len(grp) >= 8:
+                worst = max(worst, spread(grp))
+            else:
+                loose.extend(grp.tolist())
+        if len(loose) > 1:
+            worst = max(worst, spread(np.array(loose)))
     return worst
 
 

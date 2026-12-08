@@ -252,6 +252,18 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("mcp__library__", intro)
         self.assertNotIn("mcp__houdini__search_shared_recipes`;", intro)
 
+    def test_a_turn_gets_only_its_own_modes_section(self):
+        headings = runner.MODE_HEADINGS
+        for mode, own in headings.items():
+            prompt = runner.system_prompt(mode=mode)
+            self.assertIn(own, prompt)
+            for other in set(headings.values()) - {own}:
+                self.assertNotIn(other, prompt)
+            self.assertIn("## Realistic results", prompt)
+            self.assertIn("## Style", prompt)
+        everything = runner.system_prompt()
+        self.assertTrue(all(h in everything for h in headings.values()))
+
     def test_the_assistant_is_always_offered_the_playbooks(self):
         self.assertIn("mcp__library__houdini_playbook", runner.knowledge_tools())
         prompt = runner.system_prompt()
@@ -314,7 +326,7 @@ class RunnerTests(unittest.TestCase):
             self.assertNotIn("--system-prompt", args)
             path = Path(args[args.index("--system-prompt-file") + 1])
             self.assertEqual(path.read_text(encoding="utf-8"),
-                             runner.system_prompt("", extra, True))
+                             runner.system_prompt("", extra, True, policy.BUILD))
             self.assertLess(len(" ".join(args)), 30000)
             # Old prompt files do not pile up.
             for number in range(30):
@@ -362,6 +374,48 @@ class RunnerTests(unittest.TestCase):
             "type": "result", "subtype": "success", "is_error": True,
             "result": "Failed to authenticate: OAuth session expired"}).encode() + b"\n")
         self.assertTrue(events[0]["is_error"] and events[0]["auth_error"])
+
+    def test_parser_reports_the_gate_and_does_not_show_it_as_the_user(self):
+        # Seen with the real CLI 2.1.295: the Stop hook's reason arrives as a
+        # user event with a text block, then a system notification, then the
+        # model's second reply, then the result.
+        lines = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "I did not run check_model."}]}},
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "Stop hook feedback:\nRun check_model."}]}},
+            {"type": "system", "subtype": "notification", "key": "stop-hook-error",
+             "text": "Stop hook error occurred"},
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Measured."}]}},
+            {"type": "result", "subtype": "success", "is_error": False,
+             "result": "Measured.", "num_turns": 2},
+        ]
+        data = "\n".join(json.dumps(l) for l in lines).encode() + b"\n"
+        events = runner.StreamParser().feed(data)
+        self.assertEqual([e["kind"] for e in events],
+                         ["text", "gate", "text", "result"])
+        self.assertEqual(events[1]["text"], "Run check_model.")
+        self.assertFalse(events[3]["is_error"])
+        self.assertEqual(events[3]["text"], "Measured.")
+
+    def test_a_build_turn_has_the_turn_gate_and_no_other_turn_does(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(runner, "WORK_DIR", Path(folder)):
+            build = runner.build_args(policy.BUILD, Path("m.json"), "sid", False)
+            settings = Path(build[build.index("--settings") + 1])
+            hook = json.loads(settings.read_text(encoding="utf-8")
+                              )["hooks"]["Stop"][0]["hooks"][0]
+            self.assertEqual(hook["command"], runner.find_mcp_command()[0])
+            self.assertEqual(hook["args"], [str(runner.TURN_GATE)])
+            self.assertTrue(runner.TURN_GATE.exists())
+            self.assertEqual(build[build.index("--setting-sources") + 1], "project")
+            for mode in (policy.ASK, policy.TEACH):
+                self.assertNotIn("--settings", runner.build_args(
+                    mode, Path("m.json"), "sid", True, built=True))
+            with mock.patch.object(runner, "find_mcp_command", return_value=None):
+                self.assertNotIn("--settings", runner.build_args(
+                    policy.BUILD, Path("m.json"), "sid", False))
 
     def test_clean_error(self):
         self.assertEqual(
