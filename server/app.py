@@ -136,6 +136,12 @@ MAX_FEEDBACK = 20000        # stop taking feedback when this many are unread
 MAX_PENDING_LISTING = 50    # most recipes one pending listing returns
 FEEDBACK_BYTES = 64 * 1024  # largest feedback report
 FEEDBACK_STRING = 4000      # longest string kept in a report
+SECURITY_HEADERS = (        # sent on every response (JSON API, nothing to load or frame)
+    ("Strict-Transport-Security", "max-age=63072000; includeSubDomains"),
+    ("X-Frame-Options", "DENY"),
+    ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+)
 
 
 def clean_feedback(value, depth: int = 0):
@@ -950,6 +956,13 @@ def make_handler(store: Store, limiter: Limiter, token: str,
 
         def log_message(self, *_args):   # no access log, by design
             pass
+
+        def end_headers(self):
+            # On every response, send_error's included. The hub answers JSON
+            # only and is never framed, so the CSP allows nothing at all.
+            for key, value in SECURITY_HEADERS:
+                self.send_header(key, value)
+            super().end_headers()
 
         def _send(self, status: int, payload=None, headers=None, raw=None,
                   cacheable=False, content_type="application/json"):

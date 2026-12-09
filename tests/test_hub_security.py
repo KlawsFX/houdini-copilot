@@ -439,6 +439,22 @@ class ProtocolTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.hub.close()
 
+    def test_security_headers_on_every_response(self):
+        expected = dict(server_app.SECURITY_HEADERS)
+        for method, path in (("GET", "/"), ("GET", "/nope"), ("GET", "/v1/pack"),
+                             ("GET", "/v1/admin/stats"), ("PUT", "/")):
+            with self.subTest(method=method, path=path):
+                conn = http.client.HTTPConnection("127.0.0.1", self.hub.port, timeout=20)
+                try:
+                    conn.request(method, path)
+                    response = conn.getresponse()
+                    response.read()
+                    for key, value in expected.items():
+                        self.assertEqual(response.getheader(key), value)
+                finally:
+                    conn.close()
+        self.assertIn("frame-ancestors 'none'", expected["Content-Security-Policy"])
+
     def test_json_content_type_is_required(self):
         body = json.dumps(recipe("content types")).encode()
         for path in ("/v1/contributions", "/v1/feedback"):
