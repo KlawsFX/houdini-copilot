@@ -7,6 +7,7 @@ and middle, and the network the handler builds against a stand-in `hou`.
 from __future__ import annotations
 
 import enum
+import os
 import struct
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 sys.path.insert(0, str(ROOT / "tools" / "mcp"))
 

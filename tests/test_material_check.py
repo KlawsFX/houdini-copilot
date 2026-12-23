@@ -6,11 +6,14 @@ figures. No Houdini: it reads what the handler found on the stage.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 
 from houdini_copilot import playbooks  # noqa: E402

@@ -1,5 +1,6 @@
 """Tests for packaging/build.py and packaging/setup.iss. No Inno Setup needed."""
 import importlib.util
+import os
 import re
 import shutil
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 _spec = importlib.util.spec_from_file_location("hc_build", ROOT / "packaging" / "build.py")
 build = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(build)

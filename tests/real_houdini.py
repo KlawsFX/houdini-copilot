@@ -25,6 +25,14 @@ import headless  # noqa: E402
 from houdini_copilot import _tools, policy  # noqa: E402
 
 SERVER_SIDE_ONLY = {"get_houdini_connection_status"} | policy.PROXIES
+# Tools whose bridge command has another name.
+COMMANDS = {
+    "search_polyhaven": "polyhaven.search",
+    "import_polyhaven": "polyhaven.import_asset",
+    "generate_3d": "model3d.generate",
+    "generate_3d_status": "model3d.status",
+    "collect_generation": "fal.collect",
+}
 houdini: headless.Houdini | None = None
 
 
@@ -57,8 +65,11 @@ class RealHoudini(unittest.TestCase):
               "    hou.hipFile.clear(suppress_save_prompt=True)", "1")
 
     def test_every_offered_tool_exists_in_the_bridge(self):
-        commands = {c.split(".")[-1] for c in houdini.commands()["commands"]}
-        offered = set(_tools.ALL_TOOLS) - SERVER_SIDE_ONLY
+        full = set(houdini.commands()["commands"])
+        self.assertEqual(sorted(set(COMMANDS.values()) - full), [])
+        self.assertEqual(sorted(set(COMMANDS) - set(_tools.ALL_TOOLS)), [])
+        commands = {c.split(".")[-1] for c in full - set(COMMANDS.values())}
+        offered = set(_tools.ALL_TOOLS) - SERVER_SIDE_ONLY - set(COMMANDS)
         self.assertEqual(sorted(offered - commands), [])
         self.assertEqual(sorted(commands - set(_tools.ALL_TOOLS)), [],
                          "the bridge has commands the panel does not know; run tools/gen_tools.py")

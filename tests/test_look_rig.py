@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 _spec = importlib.util.spec_from_file_location(
     "look_rig", ROOT / "houdini" / "scripts" / "python" / "houdini_copilot_bridge" / "look_rig.py")
 look_rig = importlib.util.module_from_spec(_spec)

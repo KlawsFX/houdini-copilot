@@ -49,6 +49,15 @@ def recipe(request="Scatter 50 points on a grid and copy small boxes onto them",
         ], **extra}
 
 
+class OwnFolder(unittest.TestCase):
+    def test_every_suite_sets_its_own_copilot_folder(self):
+        """Whichever suite is imported first fixes the folder for all of them."""
+        for path in sorted((ROOT / "tests").glob("test_*.py")):
+            text = path.read_text(encoding="utf-8")
+            if "houdini_copilot" in text:
+                self.assertRegex(text, "HOUDINI_COPILOT_HOME|import run_evals", path.name)
+
+
 class ScrubTests(unittest.TestCase):
     def test_paths_people_and_places_are_removed(self):
         # One thing per line: a path swallows the rest of its line by design.
@@ -229,6 +238,9 @@ class SharedLibraryTests(unittest.TestCase):
         os.environ.pop("HOUDINI_COPILOT_SHARE_URL", None)
 
     def setUp(self):
+        # What follows deletes files: never in the user's own Copilot folder.
+        self.assertNotEqual(runner.WORK_DIR.resolve(),
+                            (Path.home() / ".houdini_copilot").resolve())
         patch = unittest.mock.patch.object(sharing, "READ_SHARED", True)
         patch.start()
         self.addCleanup(patch.stop)

@@ -6,11 +6,14 @@ Run:  python -m unittest tests.test_routing
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 
 from houdini_copilot import playbooks, policy, routing, runner  # noqa: E402

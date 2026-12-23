@@ -37,10 +37,19 @@ HOU.playbar.playbackRange.return_value = (1, 120)
 HOU.fps.return_value = 24.0
 HOU.frame.return_value = 1.0
 HOU.text.expandString.side_effect = lambda s: "C:/hfs"
-sys.modules["hou"] = HOU
 
-from houdini_copilot_bridge import fal_client  # noqa: E402
-from houdini_copilot_bridge.handlers import fal_handlers  # noqa: E402
+# The fake is only there while the bridge is imported: left in sys.modules, it
+# makes every module imported later believe it runs inside Houdini.
+_real_hou = sys.modules.get("hou")
+sys.modules["hou"] = HOU
+try:
+    from houdini_copilot_bridge import fal_client  # noqa: E402
+    from houdini_copilot_bridge.handlers import fal_handlers  # noqa: E402
+finally:
+    if _real_hou is None:
+        del sys.modules["hou"]
+    else:
+        sys.modules["hou"] = _real_hou
 
 
 def png(path: str) -> str:
