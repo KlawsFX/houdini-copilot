@@ -1,7 +1,7 @@
 ---
 title: Finishing a model (the quality gate)
 when: The last pass on every model: clean-up, topology, normals, UVs, pivot, then check_model.
-nodes: Sop/fuse, Sop/clean, Sop/polydoctor, Sop/groupcreate, Sop/groupexpression, Sop/polyfill, Sop/reverse, Sop/divide, Sop/normal, Sop/edgecusp, Sop/uvautoseam, Sop/uvflatten, Sop/uvlayout, Sop/uvquickshade, Sop/measure, Sop/labs::calculate_uv_distortion, Sop/name, Sop/attribcreate, Sop/matchsize, Sop/xform, Sop/polyreduce, Sop/convexdecomposition, Sop/null
+nodes: Sop/fuse, Sop/clean, Sop/polydoctor, Sop/groupcreate, Sop/groupexpression, Sop/polyfill, Sop/reverse, Sop/divide, Sop/normal, Sop/edgecusp, Sop/uvautoseam, Sop/uvflatten, Sop/uvrelax, Sop/uvlayout, Sop/uvquickshade, Sop/measure, Sop/labs::calculate_uv_distortion, Sop/name, Sop/attribcreate, Sop/matchsize, Sop/xform, Sop/polyreduce, Sop/convexdecomposition, Sop/null
 ---
 ## Workflow
 
@@ -39,7 +39,7 @@ Read this last on any modeling job. Forms come from `modeling-hard-surface`, `mo
 ## UVs
 
 - Curve-made parts often arrive with usable UVs: keep them.
-- `uvautoseam` writes a `seams` group; `uvflatten` with Seams (`seamgroup`) `seams` unfolds with low stretch. Move seams where the eye does not go.
+- `uvautoseam` writes a `seams` group; `uvflatten` with Seams (`seamgroup`) `seams` unfolds with low stretch; `uvrelax` after it lowers what stretch is left. Move seams where the eye does not go.
 - `uvlayout`: Island Padding (`padding`) 4 to 8 at Search Resolution (`resolution`) 1024, Apply Padding Between Islands and Target Boundary (`paddingboundary`) on. Scale Islands to Match Their Surface Areas (`correctareas`) evens texel density across parts from different sources. Pack Into (`targettype`) UDIM Tiles for hero assets.
 - Measure: `measure` Area twice, once with Position Attribute (`posattrib`) `uv`. The ratio is texel density; keep it near constant. `labs::calculate_uv_distortion` writes `uv_distortion`, near 0 when clean. Look with `uvquickshade`: even, square checkers.
 
@@ -59,8 +59,14 @@ Read this last on any modeling job. Forms come from `modeling-hard-surface`, `mo
 Run `check_model(node_path)` on the output null.
 
 - Zero on every model: `degenerate_prims`, `duplicate_points`, `unused_points`, `nonmanifold_edges`, `inconsistent_winding`, `uv_flipped`, `uv_outside`, `inside_out`.
-- Depends on the model: `open_edges` and `closed` (fine on leaf cards, ground planes, cloth), `ngons` (fine on flat caps of static props), `hard_edges` (expected on a faceted crystal, a bug on a machined part), UVs (a proxy may skip them).
+- UVs for a texture: `uv_density_spread` near 1 (3 shows as sharp beside blurred), `uv_stretched` near 0, `uv_overlap` 0 unless the texture tiles.
+- Depends on the model: `open_edges` and `closed` (fine on leaf cards, ground planes, cloth), `ngons` (fine on flat caps of static props), `hard_edges` (expected on a faceted crystal, a bug on a machined part), UVs (not on a proxy).
+- `surface_detail`: bumpiness at polygon scale, about 1 for a smooth blob, 3 for a rock with pores and broken faces (`modeling-organic`).
 - Always: real size, ground contact, origin at the base centre.
+- Joints: `overlapping_pieces` counts pairs of closed pieces that share space. `overlaps` lists up to 12, deepest first, each with a primitive number from both pieces, their `name` values when a `name` attribute exists, and `depth` in metres (null when not measured). Say for each pair which joint it is, at the depth you meant (`modeling`, How parts meet). A pair that is not a joint you intended gets fixed: move the part, or union it. For fracture or a simulation every pair is a fault.
+- `converted_prims`: Tube, Sphere, Mesh, NURBS, measured as the polygons they convert to. `unmeasured_prims`: volumes, VDBs: not measured.
+- `displayed`: the node you measured is not what the object shows; check that too.
+- `enclosed_pieces`: closed pieces wholly inside another. Hidden geometry: delete it or fold it into the outer part.
 
 Loop: run it, fix the worst issue, run it again, until `issues` is empty or each remaining one is explained to the user. Then `look` from three-quarter view and from the side.
 

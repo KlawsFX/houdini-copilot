@@ -16,6 +16,13 @@ Build a chain of small nodes, one job each, with the display flag on the last on
 7. UVs last, after topology is final: `uvautoseam`, `uvflatten`, then `uvlayout` to pack islands into the 0 to 1 square.
 8. Loops use `block_begin` and `block_end`. For repetition set `block_begin` Method (method) to Fetch Feedback and set Max Iterations (maxiter). For per-piece work set Method to Extract Piece or Point, and on `block_end` set Iteration Method (itermethod) to By Pieces or Points and Gather Method (method) to Merge Each Iteration. When scripting, set Block Path (blockpath) on both.
 
+## How parts meet
+
+- For render (the default): joined parts are seated into each other by a stated depth, never flush and coplanar. Flush faces flicker and leak light, and real parts sit in sockets. Depth: 2 to 5 mm on a small prop, 1 to 5 cm on a building.
+- Parts that are not joined never cross. Nothing sits wholly hidden inside another part.
+- For fracture or simulation: parts meet flush or are one `boolean` union, never overlapping. See `modeling-fracture-ready`.
+- `check_model` lists the pairs that pass into each other: see `modeling-finish`.
+
 ## Settings that matter
 
 - Distance (dist), Inset (inset) and Distance (offset): small values first, relative to object size.

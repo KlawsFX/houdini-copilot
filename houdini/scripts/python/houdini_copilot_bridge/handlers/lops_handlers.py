@@ -542,43 +542,233 @@ register_handler("lops.set_usd_attribute", _set_usd_attribute)
 
 ###### lops.get_usd_materials
 
+# What each kind of surface shader calls the four numbers a material is
+# judged by (material_check). Other shaders are listed without values.
+_SURFACE_INPUTS = {
+    "standard_surface": {"base_color": "base_color", "metalness": "metalness",
+                         "roughness": "specular_roughness", "ior": "specular_IOR",
+                         "transmission": "transmission"},
+    "UsdPreviewSurface": {"base_color": "diffuseColor", "metalness": "metallic",
+                          "roughness": "roughness", "ior": "ior"},
+}
+_PREVIEW_DEFAULTS = {"base_color": (0.18, 0.18, 0.18), "metalness": 0.0, "roughness": 0.5,
+                     "ior": 1.5}
+_RELIEF_INPUTS = ("normal", "coat_normal", "tangent")
+_GEOMETRY_CAP = 20000      # geometry prims asked which material they render with
+_TEXTURE_CAP = 12
+
+
+def _material_source(mat, kind: str):
+    """The shader a material renders with in Karma: its own (`kma`), else
+    MaterialX, else the one every renderer falls back to."""
+    for context in ("kma", "mtlx", UsdShade.Tokens.universalRenderContext):
+        output = (mat.GetSurfaceOutput(context) if kind == "surface"
+                  else mat.GetDisplacementOutput(context))
+        if not output or not output.HasConnectedSource():
+            continue
+        for link in output.GetConnectedSources()[0]:
+            if link.source.GetPrim().IsA(UsdShade.Shader):
+                return UsdShade.Shader(link.source.GetPrim())
+    return None
+
+
+def _upstream(shader, limit: int = 400) -> list:
+    """Every shader that feeds this one, nearest first."""
+    seen, queue, found = {shader.GetPath()}, [shader], []
+    while queue and len(found) < limit:
+        for socket in queue.pop(0).GetInputs():
+            if not socket.HasConnectedSource():
+                continue
+            for link in socket.GetConnectedSources()[0]:
+                prim = link.source.GetPrim()
+                if prim.GetPath() in seen or not prim.IsA(UsdShade.Shader):
+                    continue
+                seen.add(prim.GetPath())
+                found.append(UsdShade.Shader(prim))
+                queue.append(found[-1])
+    return found
+
+
+def _on_disk(asset) -> bool | None:
+    """Is a texture file there? None when it cannot be told (an `op:` path,
+    a file inside a package)."""
+    import glob
+    import os
+    import re
+    path = getattr(asset, "resolvedPath", "") or getattr(asset, "path", "") or str(asset or "")
+    if not path or path.startswith("op:") or "[" in path:
+        return None
+    pattern = re.sub(r"<[^>]+>|%\(\w+\)\w+|\$F\d*", "*", path)
+    if pattern != path:
+        return bool(glob.glob(pattern))
+    return os.path.exists(path)
+
+
+def _textures(shader, input_name: str) -> list[dict[str, Any]]:
+    """The image files read by one shader, as {input, file, colorspace,
+    colour, found, uv}. `uv`: it is read through the st primvar."""
+    found = []
+    for socket in shader.GetInputs():
+        value = socket.Get()
+        if not isinstance(value, Sdf.AssetPath) or not value.path:
+            continue
+        attr = socket.GetAttr()
+        kind = str(shader.GetIdAttr().Get() or "")
+        placed = any(shader.GetInput(name) and shader.GetInput(name).HasConnectedSource()
+                     for name in ("texcoord", "position"))
+        found.append({
+            "input": input_name, "file": value.path,
+            "colorspace": attr.GetColorSpace() if attr.HasColorSpace() else None,
+            "colour": "color" in kind or socket.GetTypeName() == Sdf.ValueTypeNames.Color3f,
+            "found": _on_disk(value),
+            "uv": "triplanar" not in kind and not placed,
+        })
+    return found
+
+
+def _read_material(mat, style, sizes) -> dict[str, Any]:
+    """One material as material_check reads it."""
+    from houdini_copilot_bridge import material_check
+    info: dict[str, Any] = {"path": str(mat.GetPath()), "name": mat.GetPrim().GetName()}
+    found: dict[str, Any] = {"textures": []}
+    surface = _material_source(mat, "surface")
+    if surface is not None:
+        info["surface_shader"] = str(surface.GetPath())
+        kind = str(surface.GetIdAttr().Get() or "")
+        names = next((v for k, v in _SURFACE_INPUTS.items() if k in kind), None)
+        standard = dict(material_check.DEFAULTS, transmission=0.0)
+        fallback = _PREVIEW_DEFAULTS if "UsdPreviewSurface" in kind else standard
+        if names:
+            values, untouched = {}, []
+            for key, name in names.items():
+                socket = surface.GetInput(name)
+                if socket and socket.HasConnectedSource():
+                    values[key] = "driven"
+                elif socket and socket.GetAttr().HasAuthoredValue():
+                    values[key] = _usd_value_to_python(socket.Get())
+                else:
+                    values[key] = fallback.get(key)
+                    untouched.append(key)
+                if isinstance(values[key], (tuple, list)):
+                    values[key] = [round(float(c), 4) for c in values[key]]
+                elif isinstance(values[key], float):
+                    values[key] = round(values[key], 4)
+            found.update(values=values, defaults=untouched)
+        for socket in surface.GetInputs():
+            if not socket.HasConnectedSource():
+                continue
+            if socket.GetBaseName() in _RELIEF_INPUTS:
+                found["varies"] = True
+            for link in socket.GetConnectedSources()[0]:
+                prim = link.source.GetPrim()
+                if not prim.IsA(UsdShade.Shader):
+                    continue
+                near = UsdShade.Shader(prim)
+                for shader in [near] + _upstream(near):
+                    found["textures"] += _textures(shader, socket.GetBaseName())
+    relief = _material_source(mat, "displacement")
+    height = relief.GetInput("displacement") if relief is not None else None
+    if height and (height.HasConnectedSource() or height.GetAttr().HasAuthoredValue()):
+        info["displacement_shader"] = str(relief.GetPath())
+        scale = relief.GetInput("scale")
+        scale = scale.Get() if scale and scale.GetAttr().HasAuthoredValue() else 1.0
+        found["varies"] = True
+        found["displacement"] = {"scale": round(float(scale), 5) if isinstance(scale, (int, float)) else None,
+                                 "style": style, "smallest": sizes.get(info["path"], {}).get("smallest")}
+        for shader in _upstream(relief):
+            found["textures"] += _textures(shader, "displacement")
+    geometry = sizes.get(info["path"], {})
+    if any(texture["uv"] for texture in found["textures"]) and geometry.get("without_uvs"):
+        found["without_uvs"] = geometry["without_uvs"][:5]
+        found["without_uvs_count"] = len(geometry["without_uvs"])
+    if "values" in found:
+        info["values"] = found["values"]
+        info["defaults"] = found["defaults"]
+    if found["textures"]:
+        info["textures"] = [{k: v for k, v in texture.items() if k not in ("colour", "uv")}
+                            for texture in found["textures"][:_TEXTURE_CAP]]
+        if len(found["textures"]) > _TEXTURE_CAP:
+            info["textures_total"] = len(found["textures"])
+    if "displacement" in found:
+        info["displacement"] = found["displacement"]
+    if surface is not None:
+        info["notes"] = material_check.notes(found)
+    return info
+
+
+def _displacement_style(stage) -> str | None:
+    """How Karma treats displacement shaders, from the render settings:
+    "true", "bump", "off", or None when no settings say."""
+    for prim in stage.Traverse():
+        if prim.GetTypeName() != "RenderSettings":
+            continue
+        attr = prim.GetAttribute("karma:object:truedisplace")
+        said = str(attr.Get()).lower() if attr and attr.Get() is not None else ""
+        if said:
+            return "bump" if "bump" in said else "off" if "disable" in said else "true"
+    return None
+
+
 def _get_usd_materials(*, node_path: str) -> dict[str, Any]:
-    """List all materials with their bindings."""
+    """List the stage's materials with their values, textures, bindings and
+    what stands out in each (material_check.notes): a report for the caller
+    to judge, nothing is changed. Limits: the first 20,000 geometry prims
+    are asked which material they render with; textures are looked for on
+    this machine's disk; values come from Standard Surface and USD Preview
+    Surface shaders only."""
     stage = _get_lop_stage(node_path)
 
+    # Which geometry renders with which material (bindings on parents and
+    # through collections count), how big it is and whether it has UVs.
+    geometry, skipped = [], 0
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Gprim):
+            continue
+        if UsdGeom.Imageable(prim).ComputePurpose() in (UsdGeom.Tokens.guide, UsdGeom.Tokens.proxy):
+            continue
+        if len(geometry) >= _GEOMETRY_CAP:
+            skipped += 1
+            continue
+        geometry.append(prim)
+    bound = (UsdShade.MaterialBindingAPI.ComputeBoundMaterials(geometry)[0]
+             if geometry else [])
+    boxes = UsdGeom.BBoxCache(Usd.TimeCode(hou.frame()),
+                              [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+    sizes: dict[str, dict[str, Any]] = {}
+    bare = []
+    for prim, material in zip(geometry, bound):
+        if not material or not material.GetPrim().IsValid():
+            bare.append(str(prim.GetPath()))
+            continue
+        entry = sizes.setdefault(str(material.GetPath()), {"count": 0, "without_uvs": []})
+        entry["count"] += 1
+        if entry["count"] <= 200:
+            try:
+                box = boxes.ComputeWorldBound(prim).ComputeAlignedRange()
+                across = max(box.GetSize()) if not box.IsEmpty() else 0.0
+            except Exception:
+                across = 0.0
+            if across > 0.0:
+                entry["smallest"] = round(min(across, entry.get("smallest", across)), 5)
+            if not UsdGeom.PrimvarsAPI(prim).FindPrimvarWithInheritance("st"):
+                entry["without_uvs"].append(str(prim.GetPath()))
+
+    style = _displacement_style(stage)
     materials: list[dict[str, Any]] = []
     bindings_map: dict[str, list[str]] = {}
-
-    # Find all materials
     for prim in stage.Traverse():
         if prim.IsA(UsdShade.Material):
-            mat_path = str(prim.GetPath())
-            mat = UsdShade.Material(prim)
-            mat_info: dict[str, Any] = {
-                "path": mat_path,
-                "name": prim.GetName(),
-            }
-            # Surface and displacement outputs
-            surface = mat.GetSurfaceOutput()
-            if surface:
-                connected = surface.GetConnectedSource()
-                if connected and connected[0]:
-                    mat_info["surface_shader"] = str(connected[0].GetPath())
-            displacement = mat.GetDisplacementOutput()
-            if displacement:
-                connected = displacement.GetConnectedSource()
-                if connected and connected[0]:
-                    mat_info["displacement_shader"] = str(connected[0].GetPath())
-
+            mat_info = _read_material(UsdShade.Material(prim), style, sizes)
+            mat_info["geometry"] = sizes.get(mat_info["path"], {}).get("count", 0)
             materials.append(mat_info)
-            bindings_map[mat_path] = []
+            bindings_map[mat_info["path"]] = []
 
     # Find bindings
     for prim in stage.Traverse():
         binding = UsdShade.MaterialBindingAPI(prim)
         try:
-            bound = binding.GetDirectBinding()
-            mat_path = str(bound.GetMaterialPath())
+            direct = binding.GetDirectBinding()
+            mat_path = str(direct.GetMaterialPath())
             if mat_path and mat_path in bindings_map:
                 bindings_map[mat_path].append(str(prim.GetPath()))
         except Exception:
@@ -588,11 +778,16 @@ def _get_usd_materials(*, node_path: str) -> dict[str, Any]:
     for mat in materials:
         mat["bound_to"] = bindings_map.get(mat["path"], [])
 
-    return {
+    reply: dict[str, Any] = {
         "node_path": node_path,
         "count": len(materials),
         "materials": materials,
+        "displacement_style": style,
+        "without_material": {"count": len(bare), "examples": bare[:10]},
     }
+    if skipped:
+        reply["geometry_not_asked"] = skipped
+    return reply
 
 register_handler("lops.get_usd_materials", _get_usd_materials)
 
@@ -1026,133 +1221,3 @@ def _set_light_properties(
     }
 
 register_handler("lops.set_light_properties", _set_light_properties)
-
-
-###### lops.create_light_rig
-
-def _create_light_rig(
-    *,
-    parent_path: str = "/stage",
-    preset: str = "three_point",
-    intensity_mult: float = 1.0,
-    **_: Any,
-) -> dict[str, Any]:
-    """Create a preset lighting rig in a LOP network.
-
-    Available presets:
-    - "three_point": Key light + fill light + rim light
-    - "studio": Softbox-style setup with rect lights
-    - "outdoor": Dome light + distant light (sun)
-    - "hdri": Single dome light
-
-    Args:
-        parent_path: Parent LOP network path (default: "/stage").
-        preset: Lighting preset name.
-        intensity_mult: Multiplier applied to all light intensities.
-    """
-    parent = hou.node(parent_path)
-    if parent is None:
-        raise hou.OperationFailed(f"Parent node not found: {parent_path}")
-
-    presets = {
-        "three_point": [
-            {"type": "distantlight", "name": "key_light",
-             "intensity": 1.0, "color": [1.0, 0.95, 0.9],
-             "rx": -45, "ry": -30},
-            {"type": "distantlight", "name": "fill_light",
-             "intensity": 0.4, "color": [0.85, 0.9, 1.0],
-             "rx": -30, "ry": 45},
-            {"type": "distantlight", "name": "rim_light",
-             "intensity": 0.6, "color": [1.0, 1.0, 1.0],
-             "rx": -15, "ry": 160},
-        ],
-        "studio": [
-            {"type": "rectlight", "name": "softbox_key",
-             "intensity": 2.0, "color": [1.0, 0.98, 0.95],
-             "tx": -2, "ty": 3, "tz": 2, "rx": -40, "ry": -30},
-            {"type": "rectlight", "name": "softbox_fill",
-             "intensity": 1.0, "color": [0.9, 0.95, 1.0],
-             "tx": 2, "ty": 2.5, "tz": 2, "rx": -35, "ry": 30},
-            {"type": "rectlight", "name": "softbox_back",
-             "intensity": 1.5, "color": [1.0, 1.0, 1.0],
-             "tx": 0, "ty": 3, "tz": -3, "rx": -20, "ry": 180},
-        ],
-        "outdoor": [
-            {"type": "domelight", "name": "sky_dome",
-             "intensity": 0.3, "color": [0.7, 0.85, 1.0]},
-            {"type": "distantlight", "name": "sun",
-             "intensity": 1.5, "color": [1.0, 0.95, 0.85],
-             "rx": -50, "ry": -30},
-        ],
-        "hdri": [
-            {"type": "domelight", "name": "hdri_dome",
-             "intensity": 1.0, "color": [1.0, 1.0, 1.0]},
-        ],
-    }
-
-    preset_config = presets.get(preset)
-    if preset_config is None:
-        available = sorted(presets.keys())
-        raise hou.OperationFailed(
-            f"Unknown lighting preset: '{preset}'. "
-            f"Available presets: {available}"
-        )
-
-    created_nodes: list[str] = []
-    previous: hou.Node | None = None
-
-    for light_def in preset_config:
-        lop_type = light_def["type"]
-        light_name = light_def.get("name")
-        node = parent.createNode(lop_type, node_name=light_name)
-
-        # Chain the lights so the last node's stage contains the whole rig.
-        if previous is not None:
-            node.setInput(0, previous)
-        previous = node
-
-        # Set intensity with multiplier. USD light parms are punycoded
-        # ("inputs:intensity" -> xn__inputsintensity_i0a).
-        base_intensity = light_def.get("intensity", 1.0)
-        final_intensity = base_intensity * intensity_mult
-        intensity_parm = node.parm("xn__inputsintensity_i0a")
-        if intensity_parm is None:
-            intensity_parm = node.parm("intensity")
-        if intensity_parm is not None:
-            intensity_parm.set(final_intensity)
-
-        # Set color ("inputs:color" components -> xn__inputscolor_zta{r,g,b})
-        light_color = light_def.get("color")
-        if light_color:
-            for i, suffix in enumerate(["r", "g", "b"]):
-                parm = node.parm(f"xn__inputscolor_zta{suffix}")
-                if parm is None:
-                    parm = node.parm(f"color{suffix}")
-                if parm is not None:
-                    parm.set(light_color[i])
-
-        # Set transform parameters
-        for axis in ["x", "y", "z"]:
-            for prefix in ["t", "r"]:
-                key = f"{prefix}{axis}"
-                if key in light_def:
-                    parm = node.parm(key)
-                    if parm is not None:
-                        parm.set(light_def[key])
-
-        node.moveToGoodPosition()
-        created_nodes.append(node.path())
-
-    # Focus on the last created light to keep the editor alive
-    if created_nodes:
-        last_node = hou.node(created_nodes[-1])
-        if last_node is not None:
-            _focus_network_editor(last_node)
-
-    return {
-        "nodes": created_nodes,
-        "preset": preset,
-        "lights_created": len(created_nodes),
-    }
-
-register_handler("lops.create_light_rig", _create_light_rig)

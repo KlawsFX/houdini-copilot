@@ -107,6 +107,21 @@ def _hits(text: str, words) -> int:
     return sum(1 for word in words if word in text)
 
 
+def _plain(text: str) -> str:
+    return " " + " ".join((text or "").lower().split()) + " "
+
+
+def small_edit(text: str) -> bool:
+    """The request opens as one small change to something that exists
+    ("rename ...", "set ...", "make it ...")."""
+    return bool(_SMALL_EDIT.search(_plain(text).strip()))
+
+
+def judged_by_eye(text: str) -> bool:
+    """The request asks for a look (realistic, cinematic, a shot, ...)."""
+    return bool(_hits(_plain(text), _LOOK))
+
+
 def classify(mode: str, text: str, images: int = 0, files: int = 0) -> tuple[int, str]:
     """The tier a request needs, judged on its own, and why.
 

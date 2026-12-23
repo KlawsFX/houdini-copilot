@@ -33,7 +33,7 @@ Geometry is never built in VEX:
 ## Tool priority
 
 1. `build_network`: the whole graph in one checked, atomic call.
-2. A workflow tool when one fits: `setup_pyro_sim`, `setup_rbd_sim`, `setup_flip_sim`, `setup_vellum_sim`, `create_light_rig`, `setup_render`, `create_material`, `assign_material`, `build_sop_chain`.
+2. A workflow tool when one fits: `setup_pyro_sim`, `setup_rbd_sim`, `setup_flip_sim`, `setup_vellum_sim`, `setup_look_rig`, `setup_render`, `create_material`, `assign_material`, `build_sop_chain`.
 3. `create_node` and its LOP, COP and CHOP forms with `connect_nodes_batch`, for one or two nodes added to a network that exists. `set_parameters` sets many parameters in one call.
 4. `create_wrangle`, only when no node expresses the logic. After every `create_wrangle` or `set_wrangle_code`, call `validate_vex` and fix what it reports.
 5. `execute_python`, last. Never to create nodes, set parameters or wire.

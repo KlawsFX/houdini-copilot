@@ -8,7 +8,7 @@ For the best results use Claude; that is what it is developed and tested on.
 
 Using it: [user guide](docs/user-guide.md) and [Teach mode](docs/teach-mode.md).
 
-**Status: free beta, version 0.3.2.** Install the Windows Setup from the
+**Status: free beta, version 0.4.0.** Install the Windows Setup from the
 [latest release](https://github.com/KlawsFX/houdini-copilot/releases/latest).
 Developed and tested on Houdini 22; older versions load it but are
 untested.
@@ -19,7 +19,9 @@ the panel opens it explains what would be sent and asks, and nothing is
 sent until you have answered. You can opt out at any time in Settings >
 Shared library: untick **Share anonymised recipes** to stop sharing, or tick
 **Never contact the Copilot server** to stop every contact (no upload, no
-download, no update check). Scenes, files and chats are never sent.
+download, no update check). Scenes, files and chats are never sent to the
+Copilot team. The optional AI generators below send your prompt and pictures
+to the service you chose, with your own key.
 Recipes a person has reviewed come back to every copy, so your assistant
 also learns from what other users kept; once it has read one, Houdini shows
 you any Python or HScript before it runs.
@@ -120,10 +122,81 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   with it, and six learning paths teach the same craft. The `model_*`
   golden tasks score the result (closed, bevelled, real size, wall
   thickness, clean topology).
+- **Materials that hold up close.** The `materials-realism` playbook holds
+  measured base colours and IORs with their sources, wear and dirt from
+  Karma's curvature and occlusion nodes and Copernicus grunge masks,
+  displacement, and the UV chain with `uvrelax`. `get_usd_materials` reports
+  each material's values, textures and `notes`
+  (`houdini_copilot_bridge/material_check.py`: defaults never set, values
+  outside the measured ranges, sRGB on data maps, missing files, displacement
+  as bump, geometry without UVs), and `check_model` measures how evenly UVs
+  spread a texture (`uv_density_spread`, `uv_stretched`, `uv_overlap`). Both
+  report; neither decides.
+- **Realism per area, measured.** Three read-only reports, found through
+  `more_tools` and announced by their playbooks, state numbers and `notes`
+  and decide nothing. `check_scatter` (`set-dressing`, `terrain`): density,
+  evenness of spacing, size bands, variants in blocks, facing, lean, overlap,
+  and copies that float or are buried. `check_sim` (`layering-fx`): size in
+  metres, the time a thing that tall takes to fall its own height, how fast
+  falling points fall against 9.81 m/s2, speed in voxels a frame, what each
+  volume holds. `check_motion` (`animation`): eases, constant velocity, fall
+  against gravity, landings, and how far a foot slides while it is down.
+  The playbooks add erosion at more than one scale, real-scale FX and
+  upres, and weight, contact and secondary motion
+  (`houdini_copilot_bridge/scatter_stats.py`, `motion_stats.py`).
+- **A shot's light and lens, measured.** `check_shot` (`lighting-scenes`,
+  `cinematography`) reads every camera and every light that is on, in /obj or
+  on the stage: the lens (with its full-frame equivalent), height above the
+  ground, distance to the subject, how much of the frame it fills and whether
+  the edge cuts it, and each light's angle off each camera's axis counted as
+  the playbooks count it (0 from behind the camera, 180 facing it; a physical
+  sky is read through its sun). `setup_look_rig` takes a `camera` the scene
+  already has and lights for it; without one it says what the key is to each.
+- **A reference photo, measured.** `check_reference` (`lighting`) reads an
+  image file and, given a capture or render, a second one. It states
+  luminance percentiles, the key in stops from 18% grey, contrast, clipped
+  black and white, dominant colours, saturation, warmth, and where the light
+  sits in thirds; then the differences in stops ("the capture is 1.4 stops
+  darker"). 8-bit files are taken as sRGB and EXR as linear, and an
+  argument overrides that. It reads files only and decides nothing. Depth
+  and subject masks are left out: the neural COPs for them
+  (`neural_layertodepth_moge2`, `neural_layertomask_sam2`) have no weights in
+  the 22.0.368 install, so they were not used
+  (`houdini_copilot_bridge/image_stats.py`).
+- **Several views at once.** `capture_views` puts named directions, a
+  turntable or a strip of frames on one labelled sheet, shaded, wireframe or
+  see-through, rendered by a separate hython so the viewport is not touched.
+- **Poly Haven.** `search_polyhaven` and `import_polyhaven` bring in free CC0
+  HDRIs, textures and models as nodes: a dome light, a MaterialX material, or
+  a model at its real size in metres. No key. Files are cached under
+  `$HIP/polyhaven`; only the Poly Haven site is contacted.
+- **AI 3D models.** `generate_3d` makes a textured mesh from text or a
+  picture with Meshy, Tripo, Hyper3D Rodin or Tencent Hunyuan3D, and
+  `generate_3d_status` imports it into `/obj` in metres, on the ground. It
+  states the price and sends nothing until the user agrees.
+- **AI images and video.** `generate_image` (Nano Banana) and
+  `generate_video` (MiniMax H3) run on fal.ai and can follow a Houdini
+  camera. Files go to the scene's `generated` folder; nothing is added to the
+  scene. Video asks before it spends; an image does not (about $0.04 at 1K,
+  $0.30 at 4K).
+- **Generator keys** are environment variables, set before Houdini starts:
+  `FAL_KEY`, `MESHY_API_KEY`, `TRIPO_API_KEY`, `RODIN_API_KEY`, or
+  `HUNYUAN_SECRET_ID` with `HUNYUAN_SECRET_KEY`. The provider bills you. The
+  generators are tested against stand-ins of these services
+  (`tests/real_fal_media.py`, `tests/real_model3d.py`).
+- **Gaussian splats.** `import_gaussian_splat` loads a trained `.ply` as an
+  editable network, upright and with the ground at y = 0, with an optional
+  collision mesh and an import to the stage for Karma XPU. A splat has no
+  true size, so check it and set `scale`.
+- **Retopology and rigging.** The `retopology` playbook covers Remesh, Quad
+  Remesh and topology transfer; `rigging-kinefx` covers skeletons, skin
+  weights, deformation, APEX autorigs and retargeting.
+  `tests/real_playbooks_new.py` checks both under hython.
 - **Fracture-ready models.** A model made to be destroyed is built as closed
-  solids that meet flush or are joined, named per part, with thin parts
+  solids that meet flush or are one union, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,
-  `overlapping_pieces`, `thin`, and `fracture_ready` with its
+  `overlapping_pieces` (with `overlaps`, `overlap_depth_max` and
+  `enclosed_pieces`: a render seats joined parts, a fracture does not), `thin`, and `fracture_ready` with its
   `fracture_blockers`; the rules were calibrated against real
   `rbdmaterialfracture` runs (`tests/real_houdini.py` fractures the test
   shapes and compares). The `model_fracture_ready` golden task fractures
@@ -186,6 +259,18 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
 - **AI Workspace desktop.** `extras/AI_Workspace.desk` docks Copilot on the
   left of the viewer. Copy it to `Documents/houdini22.0/desktop/` and pick
   **AI_Workspace** from the desktop menu.
+
+## Gallery
+
+Before and after, made by the plugin's own tools called from a script. No model was run.
+
+| Before | After |
+|---|---|
+| ![Cup, before](docs/gallery/cup_before.jpg) | ![Cup, after](docs/gallery/cup_after.jpg) |
+| ![Pig head, before](docs/gallery/pighead_before.jpg) | ![Pig head, after](docs/gallery/pighead_after.jpg) |
+| ![Shader ball, before](docs/gallery/shaderball_before.jpg) | ![Shader ball, after](docs/gallery/shaderball_after.jpg) |
+
+These are OpenGL renders from the plugin's windowless capture, not Karma. They show framing, light and colour, not a final render. On the pig head and shader ball the before shows Houdini's own materials, and the after replaces them. How each was made: [docs/gallery/README.md](docs/gallery/README.md).
 
 ## Your library
 
@@ -567,9 +652,18 @@ is Linux-only).
 ## Licence
 
 Houdini Copilot is source-available under the Apache License 2.0 with the
-Commons Clause ([LICENSE](LICENSE)). In short: you may use it, including
-for paid work in Houdini, change it and fork it; you may not sell it, or a
-product or service whose value comes mainly from it. The bundled Houdini
+Commons Clause and a Studio Size Condition ([LICENSE](LICENSE)). In short:
+
+- **Individuals and studios with fewer than 5 people** (employees and
+  contractors, affiliates included) may use it free, including for paid
+  work in Houdini, and may change it and fork it.
+- **Studios with 5 or more people** need a separate paid commercial
+  licence. Ask through the
+  [repository](https://github.com/KlawsFX/houdini-copilot).
+- Nobody may sell it, or a product or service whose value comes mainly
+  from it.
+
+The bundled Houdini
 bridge and MCP server are derived from an MIT-licensed project and keep
 that notice ([LICENSES](LICENSES/README.md)). The Setup is free.
 

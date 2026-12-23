@@ -200,6 +200,30 @@ def write_mcp_config(port: int, command: list[str]) -> Path:
     return path
 
 
+TURN_GATE = Path(__file__).with_name("turn_gate.py")
+
+
+def write_gate_settings() -> Path | None:
+    """The settings file that makes the CLI run turn_gate.py when the model
+    is about to stop, or None when there is no Python to run it. The Python
+    is the one that runs the tool server."""
+    command = find_mcp_command()
+    if not command or not TURN_GATE.exists():
+        return None
+    settings = {"hooks": {"Stop": [{"hooks": [{
+        "type": "command", "command": command[0],
+        "args": [str(TURN_GATE)], "timeout": 30}]}]}}
+    path = WORK_DIR / "turn-gate.json"
+    text = json.dumps(settings, indent=2)
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            path.write_text(text, encoding="utf-8")
+    except OSError:
+        return None
+    return path
+
+
 NOTES_PATH = WORK_DIR / "notes.md"
 NOTES_LIMIT = 12000
 NOTES_TEMPLATE = """\
@@ -223,11 +247,32 @@ def read_notes() -> str:
     return text
 
 
-def system_prompt(notes: str = "", extra: str = "", lean: bool = False) -> str:
+MODE_HEADINGS = {policy.ASK: "## ASK mode", policy.TEACH: "## TEACH mode",
+                 policy.BUILD: "## BUILD mode"}
+
+
+def for_mode(prompt: str, mode: str) -> str:
+    """The prompt with the sections of the other chat modes left out. Each
+    turn passes its own prompt, so a turn needs only its own mode's rules,
+    and the whole prompt must fit on a Windows command line."""
+    if mode not in MODE_HEADINGS:
+        return prompt
+    for other, heading in MODE_HEADINGS.items():
+        if other == mode or heading not in prompt:
+            continue
+        start = prompt.index(heading)
+        end = prompt.find("\n## ", start + len(heading))
+        prompt = prompt[:start] + (prompt[end + 1:] if end != -1 else "")
+    return prompt
+
+
+def system_prompt(notes: str = "", extra: str = "", lean: bool = False,
+                  mode: str = "") -> str:
     """`extra` is appended as is: sections the panel builds per user, such
     as their own tools (mytools.prompt_section). `lean`: the conversation
-    has the rare tools unlisted (policy.HIDDEN), so say how to reach them."""
-    prompt = policy.SYSTEM_PROMPT
+    has the rare tools unlisted (policy.HIDDEN), so say how to reach them.
+    `mode`: keep only that chat mode's section (all of them if empty)."""
+    prompt = for_mode(policy.SYSTEM_PROMPT, mode)
     if lean:
         prompt += policy.HIDDEN_PROMPT
     if find_library_command():
@@ -324,7 +369,12 @@ def build_args(
         "--disallowedTools", ",".join(
             policy.disallowed_tools(mode, built, lean)),
     ]
-    prompt = system_prompt(notes, extra, lean)
+    if mode == policy.BUILD:
+        # Only a turn that can change the scene is held to measuring it.
+        gate = write_gate_settings()
+        if gate:
+            args += ["--settings", str(gate)]
+    prompt = system_prompt(notes, extra, lean, mode)
     inline = args + ["--system-prompt", prompt]
     if len(subprocess.list2cmdline(inline)) < COMMAND_LIMIT:
         args = inline
@@ -366,7 +416,7 @@ def agent_job(mode: str, mcp_config: Path, session_id: str, resume: bool,
         "session_id": session_id,
         "session": str(SESSIONS_DIR / f"{session_id}.json"),
         "resume": resume, "model": model, "base_url": base_url,
-        "system": system_prompt(notes, extra),
+        "system": system_prompt(notes, extra, mode=mode),
         "allowed": everyday + library + specialist,
         "blocks": blocks, "images": images,
     }).encode("utf-8")
@@ -390,6 +440,9 @@ def _result_text(content) -> str:
     return "\n".join(parts)
 
 
+HOOK_FEEDBACK = "Stop hook feedback:"
+
+
 class StreamParser:
     """Turns the CLI's stream-json bytes into small UI events.
 
@@ -399,7 +452,8 @@ class StreamParser:
       text        text                      (a finished text block)
       tool_start  id, name, input
       tool_end    id, is_error, text
-      result      text, is_error, duration_ms, cost_usd, turns, auth_error,
+      gate        text                      (a Stop hook sent the model back to work)
+      result     text, is_error, duration_ms, cost_usd, turns, auth_error,
                   tokens_in, tokens_out     (0 when the engine reports no usage)
       raw         text                      (a line that was not JSON)
     """
@@ -498,6 +552,12 @@ class StreamParser:
             return []
         events = []
         for block in content:
+            if (isinstance(block, dict) and block.get("type") == "text"
+                    and str(block.get("text", "")).startswith(HOOK_FEEDBACK)):
+                # The turn gate sent the model back to work: not the user's
+                # words. The reply that follows is the turn's last one.
+                events.append({"kind": "gate",
+                               "text": block["text"][len(HOOK_FEEDBACK):].strip()})
             if isinstance(block, dict) and block.get("type") == "tool_result":
                 events.append({
                     "kind": "tool_end",

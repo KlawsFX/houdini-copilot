@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import base64
 import html
+import itertools
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -72,6 +74,29 @@ def kind_of(path: Path) -> str:
         if suffix in group:
             return kind
     return ""
+
+
+def file_caption(name: str, path: str = "") -> str:
+    """The line that names an attached image. It carries the file's full
+    path, so the model can pass it to check_reference; a picture with no
+    file says so."""
+    return f"Reference image: {name}, " + (f"file {path}" if path else "no file path")
+
+
+_pasted = itertools.count(1)
+
+
+def pasted_file(image) -> str:
+    """Write a pasted image into Copilot's own captures folder under a plain
+    generated name and return its path, or "" when it could not be written."""
+    from houdini_copilot import guard
+    folder = guard.captures_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"pasted_{time.strftime('%H%M%S')}_{next(_pasted)}.png"
+        return path.as_posix() if image.save(str(path), "PNG") else ""
+    except OSError:
+        return ""
 
 
 def _text(text: str) -> dict:
@@ -287,7 +312,7 @@ class Attachment:
 
     def _prepare_image(self):
         self.blocks, self.detail = image_blocks(
-            self.path.read_bytes(), f"Reference image: {self.name}")
+            self.path.read_bytes(), file_caption(self.name, self.path.resolve().as_posix()))
 
     def _prepare_video(self):
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
@@ -478,7 +503,7 @@ def from_image(image: QtGui.QImage, name: str = "pasted image") -> Attachment:
     """An attachment for an image that is already in memory (clipboard)."""
     item = Attachment(Path(name), "image")
     item.detail = f"{image.width()}×{image.height()}"
-    item.blocks = [_text(f"Reference image: {name}"), image_block(image)]
+    item.blocks = [_text(file_caption(name, pasted_file(image))), image_block(image)]
     item.state = "ready"
     return item
 

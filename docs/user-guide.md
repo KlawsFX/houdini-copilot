@@ -31,11 +31,11 @@ All of Houdini, in every mode:
 
 | Area | Examples |
 |---|---|
-| Modeling | procedural models, booleans, copies and instancing, UVs, loops |
+| Modeling | procedural models, booleans, copies and instancing, UVs, loops, retopology |
 | Scripting | VEX wrangles, Python, digital assets with their own interface |
 | Simulation | Pyro, FLIP, RBD and destruction, Vellum, particles |
 | Terrain | heightfields, erosion, masks, scattering |
-| Animation | keyframes and channels, constraints, KineFX rigs and motion |
+| Animation | keyframes and channels, constraints, KineFX and APEX rigs, skinning, retargeting |
 | Look | USD and Solaris layout, lights, MaterialX and Karma materials, textures in Copernicus |
 | Rendering | Karma CPU and XPU, faster and cleaner renders, AOVs and render passes |
 | The finished model | hard-surface, organic, curve-based and architectural modeling to a clean, bevelled, closed, UV-ready standard, measured by a model check |
@@ -349,6 +349,52 @@ What you can rely on:
 
 The list is stored on your computer, in `~/.houdini_copilot/assets.json`
 and `~/.houdini_copilot/assets/`.
+
+## Free assets from Poly Haven
+
+Ask for a sky, a surface or a prop in Build: *"light it with a cloudy sunset
+HDRI from Poly Haven"*, *"put a mossy rock texture on the ground"*. Copilot
+searches [Poly Haven](https://polyhaven.com), downloads the asset next to your
+scene (`polyhaven` folder) and builds the light, material or model as nodes,
+at its real size. The assets are free (CC0) and need no key. Only your search
+goes out, nothing from the scene. Houdini waits while a file downloads, so
+start with 1k or 2k.
+
+## AI generators
+
+These are optional, work in Build, and use your own account with each service,
+which bills you.
+
+| Ask for | Service | Environment variable |
+|---|---|---|
+| A 3D model from text or a picture | Meshy | `MESHY_API_KEY` |
+| | Tripo | `TRIPO_API_KEY` |
+| | Hyper3D Rodin | `RODIN_API_KEY` |
+| | Tencent Hunyuan3D | `HUNYUAN_SECRET_ID` and `HUNYUAN_SECRET_KEY` |
+| An image or a video clip | fal.ai | `FAL_KEY` |
+
+Set the variable in Windows (search for *Edit environment variables for your
+account*) and restart Houdini. These keys are not entered in Copilot's
+Settings.
+
+- **3D models** arrive in `/obj`, scaled to metres and standing on the ground.
+  They suit props and background pieces; expect to check and clean the mesh.
+- **Images** can follow one of your cameras: the shot is captured and used as
+  the layout. **Video** follows a camera move of 2 to 15 seconds. Both are
+  saved in the `generated` folder next to your scene and add no nodes.
+- **Cost.** 3D models and video state the price and wait for your yes. An
+  image is made straight away, at about $0.04 (1K) to $0.30 (4K). Prices
+  change; the provider's page is the real figure.
+- **What is sent:** your prompt, the pictures you give, and for a camera shot
+  the captured frames. They go to the service you use, not to the Copilot
+  team. Do not use them for confidential work the service may not see.
+
+## Gaussian splats
+
+Give Build the path of a trained splat (`.ply`) and it becomes a network you
+can edit, upright and on the ground, optionally with a collision mesh, and on
+the stage for Karma XPU. A splat has no true size: say how large something in
+it is if the scale looks wrong.
 
 ## The Tools menu
 

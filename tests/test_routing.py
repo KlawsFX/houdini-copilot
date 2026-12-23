@@ -6,14 +6,17 @@ Run:  python -m unittest tests.test_routing
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 
-from houdini_copilot import policy, routing, runner  # noqa: E402
+from houdini_copilot import playbooks, policy, routing, runner  # noqa: E402
 
 ASK, TEACH, BUILD = policy.ASK, policy.TEACH, policy.BUILD
 LIGHT, STANDARD, HEAVY, TOP = routing.LIGHT, routing.STANDARD, routing.HEAVY, routing.TOP
@@ -208,6 +211,175 @@ class Wiring(unittest.TestCase):
         self.assertEqual(picks["teach_lookup_direct"], LIGHT)
         share = sum(1 for level in picks.values() if level <= STANDARD) / len(picks)
         self.assertGreater(share, 0.6)     # most requests never reach a big model
+
+
+def golden(task_id: str) -> dict:
+    for path in sorted((ROOT / "tests" / "evals").glob("tasks*.json")):
+        for task in json.loads(path.read_text(encoding="utf-8")):
+            if task["id"] == task_id:
+                return task
+    raise KeyError(task_id)
+
+
+class PublicHelpers(unittest.TestCase):
+    def test_small_edit_and_judged_by_eye(self):
+        self.assertTrue(routing.small_edit("Rename the node to OUT"))
+        self.assertTrue(routing.small_edit("  make it red"))
+        self.assertFalse(routing.small_edit("Build a pyro explosion"))
+        self.assertTrue(routing.judged_by_eye("a photoreal forest road"))
+        self.assertTrue(routing.judged_by_eye("A cinematic shot of a valley"))
+        self.assertFalse(routing.judged_by_eye("Scatter 50 points on a grid"))
+
+
+class PlaybookHints(unittest.TestCase):
+    """The [playbooks] line a Build message gets (playbooks.hint_block)."""
+
+    def topics(self, text, mode=BUILD, already=()):
+        return playbooks.hint_block(mode, text, already)[1]
+
+    def test_the_golden_tasks_that_skipped_their_playbook_get_it(self):
+        # Both failed on a rule their playbook states, with playbooks: [].
+        for task_id, slug in (("shot_set_dressing", "set-dressing"),
+                              ("shot_camera_lens", "cinematography"),
+                              ("model_fracture_ready", "modeling-fracture-ready")):
+            task = golden(task_id)
+            self.assertIn(slug, self.topics(task["prompt"], task["mode"]), task_id)
+
+    def test_realistic_build_requests(self):
+        cases = {
+            "Create a pyro explosion with debris flying out of a crater": {"pyro", "rbd"},
+            "Light the scene as a golden hour exterior with long shadows": {"lighting-scenes"},
+            "Model a hero rock about 2 m across for a close-up": {"modeling-organic"},
+            "Set up a vellum cloth sheet that drapes over a sphere": {"vellum"},
+            "Export the animated character as an alembic cache to disk": {"export-import"},
+        }
+        for text, wanted in cases.items():
+            self.assertTrue(wanted <= set(self.topics(text)), (text, self.topics(text)))
+
+    def test_a_big_many_section_model_gets_the_parts_playbook(self):
+        for text in ("Model a robot arm section by section, about 1.2 m long, with a base, "
+                     "two links and a gripper",
+                     "Model a locomotive in /obj, about 6 m long, with a boiler, a cab "
+                     "and six wheels"):
+            self.assertIn("modeling-by-parts", self.topics(text), text)
+
+    def test_a_many_piece_prop_gets_the_base_modeling_playbook_not_the_parts_one(self):
+        topics = self.topics("Build a desk lamp as a model with a base, an arm and a "
+                             "shade, about 0.5 m tall")
+        self.assertIn("modeling", topics)
+        self.assertNotIn("modeling-by-parts", topics)
+
+    def test_the_old_eval_words_alone_do_not_send_a_prop_to_the_parts_file(self):
+        topics = self.topics("Build a desk fan in /obj as one model: a round base, a "
+                             "column and a motor housing, about 0.35 m wide")
+        self.assertNotIn("modeling-by-parts", topics)
+        self.assertIn("modeling", topics)
+
+    def test_a_request_with_a_modeling_kind_does_not_also_get_the_base_one(self):
+        topics = self.topics("Model a steel bracket with two bolt holes, about 0.1 m wide")
+        self.assertEqual(topics[0], "modeling-hard-surface")
+        self.assertNotIn("modeling", topics)
+
+    def test_a_build_that_is_not_a_model_does_not_get_the_base_modeling_playbook(self):
+        self.assertNotIn("modeling", self.topics(
+            "Create a pyro explosion with debris flying out of a crater"))
+
+    def test_plain_misses_from_review(self):
+        cases = {
+            "Set up a waterfall hitting rocks with mist": ["flip"],
+            "Simulate a flag waving in strong wind on a pole": ["vellum"],
+            "Give the rock a mossy wet material and render a turntable":
+                ["materials", "rendering-karma"],
+        }
+        for text, wanted in cases.items():
+            self.assertEqual(self.topics(text), wanted, text)
+        # There is no crowd playbook: nothing is better than a wrong one.
+        self.assertEqual(self.topics("Build a crowd of people walking through a city street"),
+                         [])
+
+    def test_a_polite_request_is_not_a_question(self):
+        self.assertEqual(
+            self.topics("Can you create a realistic explosion with fire and smoke in the forest"),
+            ["pyro", "layering-fx", "set-dressing"])
+        self.assertEqual(self.topics("Could you please build me a forest floor with "
+                                     "scattered rocks, ferns and fallen trees"),
+                         ["set-dressing"])
+        self.assertEqual(self.topics("Would you set up a realistic rain storm over a city "
+                                     "at night?"), ["set-dressing", "lighting-scenes"])
+        for question in ("Can a pyro sim run on the GPU?", "Why is my pyro sim slow?",
+                         "Can you tell me why my pyro sim is slow?"):
+            self.assertEqual(self.topics(question), [], question)
+
+    def test_a_shot_gets_the_shot_playbooks(self):
+        # Most specific first: the request's own topics, then cinematography
+        # (it asks for a shot or camera), its subject, then lighting-scenes.
+        cases = {
+            "Create a muddy road through a pine forest after rain, photoreal":
+                ["set-dressing", "lighting-scenes"],
+            "I want a cinematic shot of a mountain valley at golden hour with fog":
+                ["terrain", "lighting-scenes", "cinematography"],
+            "Make a photoreal campfire at night with embers and smoke drifting up":
+                ["layering-fx", "pyro", "lighting-scenes"],
+            "Create a cinematic slow-motion car crash with flying glass and debris":
+                ["rbd", "cinematography", "layering-fx"],
+            "Animate a realistic walk cycle for a character crossing a street, "
+            "with a cinematic camera": ["animation", "cinematography", "set-dressing"],
+            "Render a photoreal product shot of a perfume bottle with soft studio lighting":
+                ["lighting-scenes", "cinematography"],
+            "Build a realistic ocean shoreline with waves crashing on rocks at sunset":
+                ["lighting-scenes", "flip", "layering-fx"],
+            "Make an abandoned city street look real after an earthquake, with rubble "
+            "and dust": ["layering-fx", "set-dressing", "lighting-scenes"],
+        }
+        for text, wanted in cases.items():
+            self.assertEqual(self.topics(text), wanted, text)
+        # A model is not a shot: "hero" and "close-up" do not add shot playbooks.
+        self.assertEqual(self.topics("Can you model a hero rock about 2 m across for a "
+                                     "close-up?"), ["modeling-organic"])
+
+    def test_no_hint_for_small_requests_questions_or_other_modes(self):
+        for text in ("make a box", "Make a box", "Rename the pyro solver to OUT_smoke please",
+                     "Set the voxel size of the smoke to 0.05 on pyrosolver1",
+                     "Why does my wrangle give a VEX error about an undeclared variable?",
+                     "How do I scatter rocks on the terrain with a mask",
+                     "Flip the normals on this mesh and fuse the points please"):
+            self.assertEqual(self.topics(text), [], text)
+        question = "How do I write a VEX wrangle that finds the nearest points?"
+        self.assertEqual(self.topics(question, ASK), [])
+        self.assertEqual(self.topics(question, TEACH), [])
+        self.assertEqual(self.topics(golden("ask_explains_error")["prompt"], ASK), [])
+        self.assertEqual(playbooks.hint_block(ASK, golden("shot_set_dressing")["prompt"]),
+                         ("", []))
+
+    def test_words_that_only_look_like_a_topic_do_not_count(self):
+        # A node path is a name; "flipped" is not FLIP; "do not fracture"
+        # is not a fracture; a rock to scatter is not a rock to model.
+        self.assertNotIn("terrain", self.topics(golden("color_by_height")["prompt"]))
+        self.assertNotIn("flip", self.topics(golden("texture_crate")["prompt"]))
+        self.assertNotIn("rbd", self.topics(golden("model_fracture_ready")["prompt"]))
+        self.assertNotIn("modeling-organic", self.topics(golden("shot_set_dressing")["prompt"]))
+        # "water" and "flip" count only in their fluid sense; a display flag is
+        # not a cloth flag.
+        self.assertEqual(self.topics("Model a water bottle with a screw cap, ready to texture"),
+                         ["modeling-curves", "modeling-finish"])
+        self.assertNotIn("vellum", self.topics(golden("solaris_lights")["prompt"]))
+        self.assertIn("flip", self.topics("Build a FLIP tank where a cube drops into the pool"))
+
+    def test_at_most_three_and_none_twice_in_a_conversation(self):
+        text = ("Build a FLIP water splash, a pyro fire, a vellum cloth, an rbd shatter "
+                "and a particle emitter")
+        self.assertEqual(len(self.topics(text)), playbooks.HINT_LIMIT)
+        first = self.topics(golden("shot_set_dressing")["prompt"])
+        self.assertEqual(self.topics(golden("shot_set_dressing")["prompt"], already=first), [])
+
+    def test_the_line_and_its_meaning(self):
+        line, topics = playbooks.hint_block(BUILD, golden("shot_camera_lens")["prompt"])
+        self.assertTrue(line.startswith("[playbooks] cinematography"))
+        self.assertEqual(line.count("\n"), 0)
+        self.assertLess(len(line), 200)
+        self.assertIn("[playbooks]", policy.PLAYBOOK_PROMPT)
+        installed = {book["slug"] for book in playbooks.all_playbooks()}
+        self.assertLessEqual(set(playbooks._TRIGGERS), installed)
 
 
 if __name__ == "__main__":

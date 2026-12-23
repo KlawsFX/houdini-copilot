@@ -287,3 +287,59 @@ async def setup_render(
     if resolution is not None:
         params["resolution"] = resolution
     return await bridge.execute("workflow.setup_render", params)
+
+
+@mcp.tool()
+async def setup_look_rig(
+    ctx: Context,
+    subject: str = "",
+    shot: str = "auto",
+    lighting: str = "auto",
+    view_from: float = 25.0,
+    sun_side: str = "auto",
+    ground: str = "auto",
+    context: str = "auto",
+    ignore: str = "",
+    hold_path: bool = False,
+    camera: str = "",
+) -> dict:
+    """Build the camera, light and ground a realistic shot starts from.
+
+    Measures the subject; makes a camera, a sun and sky or studio lights, a
+    ground when nothing is under it, and on a stage Karma depth of field and
+    motion blur. Keeps the scene's own lights, cameras and settings. It does
+    not decide what things are: say so in the arguments. The reply gives
+    facts (light_on_subject, view_of_subject, over_camera, subject_stands_on,
+    scene_cameras). Nodes are look_*; a second call replaces only those.
+    A Z-up stage is refused.
+
+    Args:
+        subject: Object, subnet or SOP paths (/obj) or prim paths (stage). Name it,
+            with what it wears: empty guesses. Indoors name a thing in the room.
+        shot: auto, establishing, environment, medium, portrait, product, huge, macro or action.
+        lighting: auto (by shot, studio for small things; none if the scene has
+            lights), midday, afternoon, golden_hour, overcast, night or studio (indoors).
+        view_from: Camera side, degrees around the subject from world +Z, positive to +X.
+        sun_side: Key from the picture's left or right; auto: left unless shaded there.
+        ground: auto, yes, no, or subject (it is land or a set: stood on, looked across).
+        context: auto, solaris or obj.
+        ignore: Paths the checks leave out (sky dome, glass); they still render.
+        hold_path: True holds an animated subject's path (not an uncached sim).
+        camera: The scene's own camera (/obj cam or stage prim): lit for, none added.
+    """
+    bridge = _get_bridge(ctx)
+    return await bridge.execute(
+        "workflow.setup_look_rig",
+        {
+            "subject": subject,
+            "shot": shot,
+            "lighting": lighting,
+            "view_from": view_from,
+            "sun_side": sun_side,
+            "ground": ground,
+            "context": context,
+            "ignore": ignore,
+            "hold_path": hold_path,
+            "camera": camera,
+        },
+    )

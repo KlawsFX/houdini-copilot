@@ -631,26 +631,185 @@ def _attrib_class(geo: hou.Geometry, name: str) -> str | None:
     return None
 
 
+def _name_overlaps(geo: hou.Geometry, overlaps) -> None:
+    """Add the `name` of both primitives to each listed overlap, when the
+    geometry has a string primitive attribute `name`."""
+    attrib = geo.findPrimAttrib("name")
+    if not overlaps or attrib is None or attrib.dataType() != hou.attribData.String:
+        return
+    for entry in overlaps:
+        entry["names"] = [geo.prim(n).attribValue("name") for n in entry["prims"]]
+
+
+# Surface primitives a renderer tessellates; check_model measures the
+# polygons they convert to. The same list as the eval prelude's _SURFACES.
+_SURFACES = ("Mesh", "NURBMesh", "BezierMesh", "Circle", "Sphere", "Tube",
+             "PolySoup", "TriFan", "TriStrip", "TriBezier")
+
+_SURFACE_VEX = (
+    "string kinds[] = {%s};"
+    "if (find(kinds, primintrinsic(0, \"typename\", @primnum)) >= 0)"
+    " { setprimgroup(0, \"__cm_surface\", @primnum, 1); i@__cm_src = @primnum; }"
+    " else i@__cm_src = -1;"
+    % ", ".join('"%s"' % k for k in _SURFACES))
+
+
+def _tessellated(geo: hou.Geometry) -> tuple[hou.Geometry, dict[str, int]]:
+    """(geometry, {type: count}): a copy of `geo` whose surface primitives
+    (_SURFACES) are polygons, made with the `convert` verb; the counts are of
+    what was converted. `geo` itself when it holds none. Primitive numbers of
+    the copy are not those of the node's own geometry; attributes (`name`)
+    are carried over by the verb, and the integer attribute `__cm_src` holds
+    the number of the surface each polygon came from (-1 for the others), so
+    that _weld_surfaces can join what one primitive left apart."""
+    found = {name: geo.countPrimType(name) for name in _SURFACES
+             if name in geo.primTypeNames() and geo.countPrimType(name)}
+    if not found:
+        return geo, {}
+    category = hou.sopNodeTypeCategory()
+    marked = hou.Geometry()
+    verb = category.nodeVerb("attribvop")
+    verb.setParms({"vexsrc": 3, "bindclass": 1, "vexsnippet": _SURFACE_VEX})
+    verb.execute(marked, [hou.Geometry(geo)])
+    out = hou.Geometry()
+    verb = category.nodeVerb("convert")
+    verb.setParms({"group": "__cm_surface", "fromtype": 0, "totype": 0})
+    verb.execute(out, [marked])
+    group = out.findPrimGroup("__cm_surface")
+    if group is not None:
+        group.destroy()
+    return out, found
+
+
+def _weld_surfaces(np, geo, P, vpt, vpr, diag):
+    """(P, vpt) with the points that one converted primitive left on top of
+    each other joined: a primitive is one surface, but its polygons come out
+    in separate pieces (a capped Tube: the body and two cap disks), which would
+    read as open edges. Only points of the same source primitive within 1e-5 of
+    the box diagonal join; two primitives touching point to point stay apart.
+    Points no longer used are dropped, so the unused-point count is unchanged."""
+    if geo.findPrimAttrib("__cm_src") is None or not len(vpt):
+        return P, vpt
+    nprims = geo.intrinsicValue("primitivecount")
+    src = _as_array(np, geo.primIntAttribValuesAsString("__cm_src"),
+                    nprims, 1, "i").ravel()[vpr]
+    pick = np.flatnonzero(src >= 0)
+    if not len(pick):
+        return P, vpt
+    tol = max(diag * 1e-5, 1e-12)
+    cells = np.round(P[vpt[pick]] / tol).astype(np.int64)
+    key = np.concatenate([src[pick, None], cells], axis=1)
+    _u, first, group = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    group = np.asarray(group).ravel()
+    target = np.arange(len(P))
+    target[vpt[pick]] = vpt[pick][first[group]]
+    merged = target != np.arange(len(P))
+    if not merged.any():
+        return P, vpt
+    # A point used by several primitives is merged only where the cell says so;
+    # a merged-away point still used by another primitive stays (not dropped).
+    vpt = vpt.copy()
+    vpt[pick] = target[vpt[pick]]
+    still = np.zeros(len(P), dtype=bool)
+    still[vpt] = True
+    drop = merged & ~still
+    renumber = np.cumsum(~drop) - 1
+    return P[~drop], renumber[vpt]
+
+
+def _geo_summary(geo: hou.Geometry) -> dict[str, Any]:
+    box = geo.boundingBox()
+    return {"points": geo.intrinsicValue("pointcount"),
+            "prims": geo.intrinsicValue("primitivecount"),
+            "bmin": list(box.minvec()), "bmax": list(box.maxvec())}
+
+
+def _object_of(node: hou.Node) -> hou.Node | None:
+    """The object node (geo) a SOP lives in, however deep."""
+    while node is not None and node.type().category() != hou.objNodeTypeCategory():
+        node = node.parent()
+    return node
+
+
+def _name_examples(geo: hou.Geometry, report: dict) -> None:
+    """`example_names`: the `name` of the primitives listed in `examples`
+    (not the point lists), when the geometry has a string primitive attribute
+    `name`, so a fault is attributed to a part."""
+    attrib = geo.findPrimAttrib("name")
+    if attrib is None or attrib.dataType() != hou.attribData.String:
+        return
+    found = {}
+    for key, numbers in (report.get("examples") or {}).items():
+        if key in ("unused_points", "duplicate_points"):
+            continue
+        names = []
+        for n in numbers:
+            name = geo.prim(n).attribValue("name")
+            if name and name not in names:
+                names.append(name)
+        if names:
+            found[key] = names
+    if found:
+        report["example_names"] = found
+
+
 def _check_model(*, node_path: str) -> dict[str, Any]:
     """Measure the quality of a SOP node's polygon model. Read-only: the
-    analysis runs on a copy of the cooked geometry, through a verb."""
+    analysis runs on a copy of the cooked geometry, through a verb.
+
+    Surface primitives (Tube, Sphere, Mesh, NURBS...) are converted to
+    polygons on that copy and measured with the rest; `converted_prims` names
+    them, and primitive numbers in `examples` and `overlaps` then refer to the
+    converted copy, not the node's own geometry (the `name` attribute is
+    carried over). Curves, volumes and the like stay in `unmeasured_prims`.
+
+    `node_path` may be the geo object, which means its display node. When the
+    node is not the display node of its object and the display node's
+    geometry differs (counts or bounding box), the report says so
+    (`displayed`, and a line in `notes`): it measured less than the object
+    shows."""
     import numpy as np
     from houdini_copilot_bridge import model_check
 
+    node = hou.node(node_path)
+    notes: list[str] = []
+    shown_info = None
+    if node is not None and node.type().category() == hou.objNodeTypeCategory():
+        shown = node.displayNode() if hasattr(node, "displayNode") else None
+        if shown is None:
+            raise hou.OperationFailed(f"{node_path} has no display node to measure")
+        notes.append(f"{node_path} is an object: its display node {shown.path()} "
+                     "was measured")
+        node_path = shown.path()
+    elif node is not None and node.geometry() is not None:
+        obj = _object_of(node)
+        shown = obj.displayNode() if obj is not None and hasattr(obj, "displayNode") else None
+        if shown is not None and shown.path() != node_path and shown.geometry() is not None:
+            here, there = _geo_summary(node.geometry()), _geo_summary(shown.geometry())
+            if not model_check.same_geometry(here, there):
+                shown_info = {"path": shown.path(), "points": there["points"],
+                              "prims": there["prims"]}
+                notes.append(model_check.displayed_sentence(
+                    node_path, shown.path(), here, there))
+
     geo = _get_sop_geo(node_path)
+    geo, converted = _tessellated(geo)
     npts = geo.intrinsicValue("pointcount")
     nprims = geo.intrinsicValue("primitivecount")
     nverts = geo.intrinsicValue("vertexcount")
 
     other: dict[str, int] = {}
+    unmeasured: dict[str, int] = {}      # not polygons and not packed, by type name
     for name in geo.primTypeNames():
         if name == "Poly":
             continue
         found = geo.countPrimType(name)
         if found:
-            kind = ("packed" if name.startswith("Packed") or name == "AlembicRef"
-                    else _PRIM_KINDS.get(name, name.lower()))
+            packed = name.startswith("Packed") or name == "AlembicRef"
+            kind = "packed" if packed else _PRIM_KINDS.get(name, name.lower())
             other[kind] = other.get(kind, 0) + found
+            if not packed:
+                unmeasured[name] = found
 
     if nverts:
         copy = hou.Geometry(geo)
@@ -687,6 +846,11 @@ def _check_model(*, node_path: str) -> dict[str, Any]:
                 uv = _as_array(np, geo.pointFloatAttribValuesAsString("uv"),
                                npts, width, "f")[vpt, :2]
 
+    if converted and len(P):
+        P, vpt = _weld_surfaces(np, geo, P, vpt, vpr,
+                                float(np.linalg.norm(P.max(axis=0) - P.min(axis=0))))
+        npts = len(P)
+
     hits = hit_map = hit_points = None
     poly_verts = int(np.count_nonzero(vpoly))
     poly_count = int(np.count_nonzero(vpoly.astype(bool) & (vvi == 0)))
@@ -708,9 +872,18 @@ def _check_model(*, node_path: str) -> dict[str, Any]:
     if curves:
         other["curve"] = other.get("curve", 0) + curves
     report["other"] = other
+    report["unmeasured_prims"] = unmeasured
+    report["converted_prims"] = converted
+    if converted:
+        notes.append(model_check.converted_sentence(converted))
+    if shown_info:
+        report["displayed"] = shown_info
+    report["notes"] = notes
     if other:
         kinds = ", ".join(f"{v} {k}" for k, v in sorted(other.items()))
         report["skipped"].append(f"only polygons were checked, not {kinds}")
+    _name_overlaps(geo, report.get("overlaps"))
+    _name_examples(geo, report)
     report["N"] = _attrib_class(geo, "N")
     report["uv"] = uv_class
     report.update(model_check.placement(bbox.minvec(), bbox.maxvec())

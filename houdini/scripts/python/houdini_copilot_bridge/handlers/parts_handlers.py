@@ -286,6 +286,60 @@ class _Surfaces:
         return best
 
 
+def _depth(ga: hou.Geometry, gb: hou.Geometry) -> tuple[float | None, str | None]:
+    """How deep the two sections' pieces pass into each other, in metres, with
+    the reason when it could not be measured. Both are merged into one
+    geometry (a's primitives first) and run through the same analysis as
+    geometry.check_model; the deepest overlap between a piece of a and a piece
+    of b counts, overlaps inside one section do not. None for the depth when
+    nothing is inside."""
+    import numpy as np
+    from houdini_copilot_bridge import model_check
+    from houdini_copilot_bridge.handlers import geometry_handlers as gh
+
+    merged = hou.Geometry(ga)
+    merged.merge(gb)
+    na = ga.intrinsicValue("primitivecount")
+    npts = merged.intrinsicValue("pointcount")
+    nverts = merged.intrinsicValue("vertexcount")
+    if not nverts:
+        return None, None
+    topo = hou.Geometry()
+    verb = hou.sopNodeTypeCategory().nodeVerb("attribvop")
+    verb.setParms({"vexsrc": 3, "bindclass": 3, "vexsnippet": gh._TOPOLOGY_VEX})
+    verb.execute(topo, [hou.Geometry(merged)])
+
+    def ints(name):
+        return gh._as_array(np, topo.vertexIntAttribValuesAsString(name),
+                            nverts, 1, "i").ravel()
+
+    vpt, vpr, vvi, vpoly = (ints("__cm_pt"), ints("__cm_pr"),
+                            ints("__cm_vi"), ints("__cm_pl"))
+    P = gh._as_array(np, topo.pointFloatAttribValuesAsString("P"), npts, 3, "f")
+    hits = hit_map = hit_points = None
+    poly_verts = int(np.count_nonzero(vpoly))
+    poly_count = int(np.count_nonzero(vpoly.astype(bool) & (vvi == 0)))
+    if poly_count and poly_verts - 2 * poly_count <= model_check.INTERSECT_CAP:
+        hits, hit_map, hit_points = gh._self_hits(np, merged)
+    bb = merged.boundingBox()
+    rep = model_check.analyze(
+        P, vpt, vpr, vvi, vpoly,
+        bbox=(list(bb.minvec()), list(bb.maxvec())),
+        hits=hits, hit_map=hit_map, hit_points=hit_points, listed=None)
+
+    overlaps = rep.get("overlaps")
+    if overlaps is None:
+        why = [s for s in rep.get("skipped", []) if s.startswith("overlap")]
+        return None, "; ".join(why) or "overlaps not measured"
+    across = [o for o in overlaps if (o["prims"][0] < na) != (o["prims"][1] < na)]
+    if not across:
+        return None, None
+    depths = [o["depth"] for o in across if o["depth"] is not None]
+    if not depths:
+        return None, "overlap depth not measured (too much work)"
+    return float(max(depths)), None
+
+
 def _measure(subnet: hou.Node | None) -> tuple[dict | None, hou.Geometry | None]:
     if subnet is None:
         return None, None
@@ -341,6 +395,15 @@ def _check_assembly(*, geo_path: str) -> dict[str, Any]:
         result = {"hits": surfaces.hits(a, b)}
         if pair in attached and not result["hits"]:
             result["distance"] = surfaces.distance(a, b)
+        if pair in attached:
+            try:
+                depth, why = _depth(geos[a], geos[b])
+            except Exception as e:  # a failed measure must not fail the check
+                depth, why = None, f"{type(e).__name__}: {e}"
+            if depth:
+                result["depth"] = depth
+            elif why:
+                result["depth_skipped"] = why
         contacts[pair] = result
 
     report = parts_spec.assembly(spec, measured, contacts)

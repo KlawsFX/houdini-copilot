@@ -316,6 +316,19 @@ assert "[hardware]" in call["prompt"] and "never above" in call["prompt"], call[
 system = call["argv"][call["argv"].index("--system-prompt") + 1]
 assert "## The user's own tools" in system and "Acme Erode" in system
 assert "Stay inside this computer" in system
+assert "[playbooks]" not in call["prompt"]           # too short to need a reading list
+# A request that clearly needs a playbook names it, once per conversation.
+panel.input.setPlainText("Set up a pyro smoke simulation rising from a sphere at the origin.")
+panel.send()
+wait_idle()
+call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+assert "[playbooks] pyro:" in call["prompt"], call["prompt"][-400:]
+assert call["prompt"].index("[hardware]") < call["prompt"].index("[playbooks]")
+panel.input.setPlainText("Now make the pyro smoke simulation rise twice as fast as before.")
+panel.send()
+wait_idle()
+call = json.loads(LOG.read_text("utf-8").splitlines()[-1])
+assert "[playbooks]" not in call["prompt"], call["prompt"][-400:]
 panel.set_mode(policy.ASK)
 panel.new_chat()
 os.environ["FAKE_CLAUDE_SCRIPT"] = "ask"

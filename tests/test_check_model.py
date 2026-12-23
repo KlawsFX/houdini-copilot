@@ -10,6 +10,7 @@ called through a fake bridge.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 import tempfile
@@ -138,6 +139,49 @@ class Measurements(unittest.TestCase):
         self.assertAlmostEqual(r["uv_outside"], 0.8)
         r = check(points, faces, uv=[(0, 0)] * 8)
         self.assertEqual(r["uv_zero"], 2)
+        self.assertEqual((r["uv_density_spread"], r["uv_stretched"], r["uv_overlap"]),
+                         (None, None, None))
+
+    def test_how_evenly_uvs_spread_a_texture(self):
+        # A strip of ten unit squares, each drawn as it is: even, unstretched, apart.
+        points = [(x, 0, z) for x in range(11) for z in (0, 1)]
+        faces = [[2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2] for i in range(10)]
+        true = [[(i * 0.1, 0.0), (i * 0.1, 0.1), (i * 0.1 + 0.1, 0.1), (i * 0.1 + 0.1, 0.0)]
+                for i in range(10)]
+
+        def measured(squares):
+            r = check(points, faces, uv=[corner for square in squares for corner in square])
+            return r["uv_density_spread"], r["uv_stretched"], r["uv_overlap"], r["issues"]
+
+        self.assertEqual(measured(true)[:3], (1.0, 0.0, 0.0))
+        self.assertFalse([said for said in measured(true)[3] if "UV" in said or "texture" in said])
+        # Half of them get a quarter of the texture each way.
+        some = [[(u / 4.0, v / 4.0 + 0.5) for u, v in square] if i < 5 else square
+                for i, square in enumerate(true)]
+        spread, stretched, overlap, issues = measured(some)
+        self.assertEqual((spread, stretched), (4.0, 0.0))
+        self.assertIn("texture detail varies 4 times", " ".join(issues))
+        # Three of them drawn four times longer one way.
+        some = [[(u, v * 4.0) for u, v in square] if i < 3 else square
+                for i, square in enumerate(true)]
+        spread, stretched, overlap, issues = measured(some)
+        self.assertEqual(stretched, 0.3)
+        self.assertIn("30% of the surface has UVs stretched", " ".join(issues))
+        # Turning or mirroring the drawing stretches nothing.
+        some = [[(0.5 - v, u) for u, v in square] for square in true]
+        self.assertEqual(measured(some)[1], 0.0)
+        # All of them drawn on the same square of the map.
+        spread, stretched, overlap, issues = measured([true[0]] * 10)
+        self.assertEqual((spread, stretched), (1.0, 0.0))
+        self.assertAlmostEqual(overlap, 0.9, delta=0.01)
+        # Two of them on one square, the rest apart.
+        self.assertAlmostEqual(measured([true[1]] + true[1:])[2], 0.1, delta=0.01)
+        self.assertIn("lies on top of other UVs", " ".join(issues))
+        # Two halves of a cut square, drawn side by side in one box: apart.
+        r = check([(0, 0, 0), (0, 0, 1), (1, 0, 1), (1, 0, 0)], [[0, 1, 2], [0, 2, 3]],
+                  uv=[(0, 0), (0, 1), (1, 1), (0, 0), (1, 1), (1, 0)])
+        self.assertEqual((r["uv_overlap"], r["uv_stretched"], r["uv_density_spread"]),
+                         (0.0, 0.0, 1.0))
 
     def test_above_the_cap_only_counts_are_made(self):
         r = check(BOX_P, BOX_F, cap=5)
@@ -182,6 +226,94 @@ class Measurements(unittest.TestCase):
         points, faces = boxes((0, 0, 0), (3, 0, 0))
         self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 0)
 
+    def test_a_box_seated_into_another_reports_how_deep(self):
+        # A half-size box centred 0.74 up: its foot sinks 0.01 into the first.
+        points, faces = boxes((0, 0, 0), (0, .74, 0), size=0.5)
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"]), (1, 0))
+        self.assertEqual(len(r["overlaps"]), 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.01, places=4)
+        self.assertEqual(r["overlap_depth_max"], r["overlaps"][0]["depth"])
+        prims = r["overlaps"][0]["prims"]
+        self.assertTrue(prims[0] < 6 <= prims[1])
+        self.assertIn("up to 0.01 m deep", r["issues"][0])
+
+    def test_flush_boxes_have_no_overlap_and_no_depth(self):
+        points, faces = boxes((0, 0, 0), (0, 1, 0))
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"], r["overlaps"],
+                          r["overlap_depth_max"]), (0, 0, [], None))
+        self.assertEqual([i for i in r["issues"] if "piece" in i], [])
+
+    def test_a_box_wholly_inside_another_is_enclosed(self):
+        points, faces = boxes((0, 0, 0), (0, 0, 0), size=0.3)
+        r = check(points, faces, hits=[])
+        self.assertEqual((r["overlapping_pieces"], r["enclosed_pieces"]), (1, 1))
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.35, places=3)
+        self.assertTrue(any(i.startswith("1 closed piece wholly inside another")
+                            for i in r["issues"]))
+        # Unmeasured: nothing is claimed.
+        r = check(BOX_P, BOX_F)
+        self.assertIsNone(r["enclosed_pieces"])
+        self.assertIsNone(r["overlaps"])
+
+    def test_faces_crossing_with_no_vertex_inside_still_have_a_depth(self):
+        # A long thin box (x and y -0.05..0.05, z -1.5..1.5) through the
+        # middle of a unit box: faces cross (hits given), but no vertex of
+        # either lies inside the other. The bar's side faces lie 0.45 from
+        # the box's x and y faces.
+        bar = [(x * 0.1, y * 0.1, z * 3.0) for x, y, z in BOX_P]
+        points = BOX_P + bar
+        faces = BOX_F + [[i + 8 for i in f] for f in BOX_F]
+        r = check(points, faces, hits=[(2, 7)])
+        self.assertEqual(r["overlapping_pieces"], 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.45, places=3)
+        self.assertAlmostEqual(r["overlap_depth_max"], 0.45, places=3)
+
+    def test_bars_crossing_like_a_plus_with_no_vertex_inside_have_a_depth(self):
+        # Bar A: x -2..2, y and z -0.1..0.1. Bar B: x -0.2..0.2, y -2..2,
+        # z -0.3..0.3. They cross in the middle and no corner of either lies
+        # inside the other. The deepest part of A below B's surface is on A's
+        # side faces at x = 0: 0.2 from B's x faces and from its z faces.
+        a = [(x * 4.0, y * 0.2, z * 0.2) for x, y, z in BOX_P]
+        b = [(x * 0.4, y * 4.0, z * 0.6) for x, y, z in BOX_P]
+        faces = BOX_F + [[i + 8 for i in f] for f in BOX_F]
+        r = None
+        for face_a in range(6):
+            for face_b in range(6, 12):
+                r = check(a + b, faces, hits=[(face_a, face_b)])
+                if r["overlapping_pieces"]:
+                    break
+            if r["overlapping_pieces"]:
+                break
+        self.assertEqual(r["overlapping_pieces"], 1)
+        self.assertAlmostEqual(r["overlaps"][0]["depth"], 0.2, places=3)
+        self.assertTrue(any("up to 0.2 m deep" in i for i in r["issues"]))
+
+    def test_depth_is_a_lower_bound_never_more_than_the_truth(self):
+        # Two unit boxes, the second pushed 0.25 into the first along x with
+        # the faces crossing: the true depth is 0.25.
+        points, faces = boxes((0, 0, 0), (0.75, 0.2, 0.1))
+        r = check(points, faces, hits=[])
+        for entry in r["overlaps"]:
+            self.assertLessEqual(entry["depth"], 0.25 + 1e-9)
+        self.assertGreater(r["overlaps"][0]["depth"], 0.2)
+
+    def test_closest_distance_to_triangles(self):
+        import numpy as np
+        T = np.array([[[0., 0, 0], [1, 0, 0], [0, 1, 0]]])
+        Q = np.array([[.25, .25, 2], [-1, -1, 0], [2, 0, 0], [.7, .7, 0],
+                      [0, 2, 1], [.5, -1, 0]])
+        got = model_check._closest_distance(np, Q, T)
+        want = [2, 2 ** .5, 1, 0.5 ** .5 * 0.0 + abs(.7 + .7 - 1) / 2 ** .5,
+                2 ** .5, 1]
+        for g, w in zip(got, want):
+            self.assertAlmostEqual(float(g), w, places=9)
+        # The nearest of several triangles.
+        T2 = np.concatenate([T, T + np.array([0, 0, 5.])])
+        self.assertAlmostEqual(float(model_check._closest_distance(
+            np, np.array([[.2, .2, 4.]]), T2)[0]), 1.0)
+
     def test_coplanar_shifted_boxes_overlap(self):
         points, faces = boxes((0, 0, 0), (.5, 0, 0))
         self.assertEqual(check(points, faces, hits=[])["overlapping_pieces"], 1)
@@ -207,8 +339,83 @@ class Measurements(unittest.TestCase):
         self.assertEqual((r["pieces"], r["inside_out"]), (2, 1))
 
 
+def sphere(rows=24, cols=48, bumps=0.0, grain=40.0):
+    """A UV sphere of radius 1 as points and faces (triangles at the poles),
+    its radius multiplied by 1 + bumps * a product of sines of `grain` waves
+    per unit, so it is rough at one scale."""
+    import numpy as np
+    points = [(0.0, 1.0, 0.0)]
+    for i in range(1, rows):
+        theta = math.pi * i / rows
+        for j in range(cols):
+            phi = 2 * math.pi * j / cols
+            points.append((math.sin(theta) * math.cos(phi), math.cos(theta),
+                           math.sin(theta) * math.sin(phi)))
+    points.append((0.0, -1.0, 0.0))
+    p = np.array(points)
+    if bumps:
+        wobble = (np.sin(grain * p[:, 0]) * np.sin(0.93 * grain * p[:, 1] + 1.0)
+                  * np.sin(1.07 * grain * p[:, 2] + 2.0))
+        p = p * (1.0 + bumps * wobble)[:, None]
+    ring = lambda i, j: 1 + (i - 1) * cols + j % cols
+    south = len(points) - 1
+    faces = [[0, ring(1, j + 1), ring(1, j)] for j in range(cols)]
+    for i in range(1, rows - 1):
+        faces += [[ring(i, j), ring(i, j + 1), ring(i + 1, j + 1), ring(i + 1, j)]
+                  for j in range(cols)]
+    faces += [[south, ring(rows - 1, j), ring(rows - 1, j + 1)] for j in range(cols)]
+    return [tuple(x) for x in p.tolist()], faces
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy is not installed (Houdini has it)")
+class SurfaceDetail(unittest.TestCase):
+    """surface_detail and form_detail: the mean angle between neighbouring
+    faces over the angle of a smooth sphere of the same size and polygon size.
+    Measured in hython on Houdini's own spheres: 0.98 to 0.99 from 1,700 to
+    28,000 polygons."""
+
+    def detail(self, points, faces):
+        r = check(points, faces)
+        return r["surface_detail"], r["form_detail"]
+
+    def test_a_smooth_sphere_reads_about_one_at_any_polygon_count(self):
+        for rows, cols in ((12, 24), (24, 48), (48, 96)):
+            fine, form = self.detail(*sphere(rows, cols))
+            self.assertAlmostEqual(fine, 1.0, delta=0.12, msg=(rows, cols))
+            self.assertAlmostEqual(form, 1.0, delta=0.12, msg=(rows, cols))
+
+    def test_a_noised_sphere_reads_higher_and_rises_with_the_amplitude(self):
+        reads = [self.detail(*sphere(48, 96, bumps=amp))[0] for amp in (0.0, 0.01, 0.03, 0.08)]
+        self.assertEqual(reads, sorted(reads))
+        self.assertGreater(reads[-1], 2 * reads[0])
+
+    def test_fine_grain_reads_above_the_form_and_broad_lumps_read_high_in_both(self):
+        grain_fine, grain_form = self.detail(*sphere(48, 96, bumps=0.02, grain=250.0))
+        lump_fine, lump_form = self.detail(*sphere(48, 96, bumps=0.08, grain=5.0))
+        self.assertGreater(grain_fine, 1.5)
+        self.assertLess(grain_form, 0.7 * grain_fine)
+        self.assertGreater(lump_form, 1.15)
+        self.assertGreater(lump_form, 0.8 * lump_fine)
+
+    def test_a_box_reads_below_a_sphere(self):
+        fine, _form = self.detail(BOX_P, BOX_F)
+        self.assertLess(fine, 1.0)
+
+    def test_nothing_to_measure_is_none_not_a_crash(self):
+        empty = check([], [])
+        self.assertEqual((empty["surface_detail"], empty["form_detail"]), (None, None))
+        triangle = check([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [[0, 1, 2]])
+        self.assertEqual((triangle["surface_detail"], triangle["form_detail"]), (None, None))
+        single_point = check([(0, 0, 0)], [])
+        self.assertIsNone(single_point["surface_detail"])
+
+    def test_a_model_over_the_cap_reports_none(self):
+        r = check(BOX_P, BOX_F, cap=2)
+        self.assertIsNone(r["surface_detail"])
+
+
 class Issues(unittest.TestCase):
-    CLEAN = {"points": 24, "prims": 26, "polys": 26, "tris": 8, "quads": 18,
+    CLEAN ={"points": 24, "prims": 26, "polys": 26, "tris": 8, "quads": 18,
              "ngons": 0, "open_edges": 0, "nonmanifold_edges": 0,
              "degenerate_prims": 0, "duplicate_points": 0, "unused_points": 0,
              "inconsistent_winding": 0, "inside_out": 0, "hard_edges": 0,
@@ -239,6 +446,22 @@ class Issues(unittest.TestCase):
         self.assertIn("boolean union", found[2])
         self.assertIn("thinner than 0.5%", found[4])
 
+    def test_overlap_wording_reports_and_leaves_the_call_to_the_reader(self):
+        found = model_check.issues(dict(
+            self.CLEAN, overlapping_pieces=12, overlap_depth_max=0.02))
+        self.assertEqual(found, [
+            "12 pairs of closed pieces pass into each other, up to 0.02 m deep: "
+            "right where joined parts are seated for a render, a fault where the "
+            "parts are not joined; for fracture or a simulation make them meet "
+            "flush or boolean union"])
+        found = model_check.issues(dict(
+            self.CLEAN, overlapping_pieces=1, overlap_depth_max=None,
+            enclosed_pieces=2))
+        self.assertTrue(found[0].startswith("1 pair of closed pieces passes into each other: "))
+        self.assertNotIn("deep", found[0])
+        self.assertEqual(found[1], "2 closed pieces wholly inside another: "
+                                   "hidden geometry (delete it, or boolean union)")
+
     def test_what_blocks_a_fracture(self):
         ready = dict(self.CLEAN, self_intersections=0, overlapping_pieces=0)
         self.assertEqual(model_check.fracture(ready), (True, []))
@@ -259,6 +482,42 @@ class Issues(unittest.TestCase):
         self.assertEqual(model_check.issues(dict(self.CLEAN, uv_outside=0.004)), [])
         self.assertIn("uvlayout",
                       model_check.issues(dict(self.CLEAN, uv_outside=0.2))[0])
+
+    def test_primitives_that_are_not_polygons_are_named_by_type(self):
+        found = model_check.issues(dict(
+            self.CLEAN, unmeasured_prims={"Volume": 2, "MetaBall": 1}))
+        self.assertEqual(found, [
+            "3 primitives are not polygons (2 Volume, 1 MetaBall) and were not "
+            "measured: convert to polygons first (convertvolume, convertvdb)"])
+        self.assertEqual(model_check.unmeasured_sentence({"VDB": 1}),
+                         "1 primitive is not a polygon (1 VDB) and was not measured: "
+                         "convert to polygons first (convertvolume, convertvdb)")
+        self.assertEqual(model_check.issues(dict(self.CLEAN, unmeasured_prims={})), [])
+        self.assertIsNone(model_check.unmeasured_sentence(None))
+
+    def test_converted_surfaces_are_said_as_a_fact(self):
+        self.assertEqual(
+            model_check.converted_sentence({"Tube": 4}),
+            "4 Tube primitives were measured as the polygons they convert to "
+            "(primitive numbers in examples refer to that converted copy)")
+        self.assertTrue(model_check.converted_sentence({"Sphere": 1}).startswith(
+            "1 Sphere primitive was measured"))
+
+    def test_a_node_that_is_not_what_the_object_shows_is_told_from_one_that_is(self):
+        walls = {"points": 700, "prims": 812, "bmin": [0, 0, 0], "bmax": [10, 6, 8]}
+        shown = {"points": 900, "prims": 1240, "bmin": [0, 0, 0], "bmax": [10, 9, 8]}
+        self.assertFalse(model_check.same_geometry(walls, shown))
+        self.assertEqual(
+            model_check.displayed_sentence("/obj/h/walls_cut", "/obj/h/OUT", walls, shown),
+            "/obj/h/walls_cut is not what the object shows: /obj/h/OUT has 1,240 "
+            "primitives against 812 measured here")
+        # A null after the node: the same geometry, to float noise.
+        same = dict(walls, bmax=[10.0000001, 6, 8])
+        self.assertTrue(model_check.same_geometry(walls, same))
+        # Same counts, moved: still a different geometry.
+        moved = dict(walls, bmin=[1, 0, 0], bmax=[11, 6, 8])
+        self.assertFalse(model_check.same_geometry(walls, moved))
+        self.assertIn("same counts", model_check.displayed_sentence("a", "b", walls, moved))
 
     def test_nothing_to_check(self):
         self.assertIn("1 packed", model_check.issues(

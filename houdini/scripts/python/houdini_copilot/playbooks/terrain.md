@@ -1,7 +1,7 @@
 ---
 title: Terrain (heightfields)
 when: Landscapes, mountains, erosion, masks, scattering over terrain, converting terrain to geometry.
-nodes: Sop/heightfield, Sop/heightfield_noise, Sop/heightfield_distort, Sop/heightfield_resample, Sop/heightfield_remap, Sop/heightfield_erode, Sop/heightfield_maskbyfeature, Sop/heightfield_copylayer, Sop/heightfield_scatter, Sop/convertheightfield, Sop/heightfield_output, Sop/labs::tree_trunk_generator::1.1, Sop/labs::tree_branch_generator::1.2, Sop/labs::tree_leaf_generator::1.0, Sop/copytopoints, Sop/attribrandomize
+nodes: Sop/heightfield, Sop/heightfield_noise, Sop/heightfield_distort, Sop/heightfield_resample, Sop/heightfield_remap, Sop/heightfield_erode, Sop/heightfield_terrace, Sop/heightfield_maskbyfeature, Sop/heightfield_copylayer, Sop/heightfield_scatter, Sop/convertheightfield, Sop/heightfield_output, Sop/labs::tree_trunk_generator::1.1, Sop/labs::tree_branch_generator::1.2, Sop/labs::tree_leaf_generator::1.0, Sop/copytopoints, Sop/attribrandomize
 ---
 ## Workflow
 
@@ -32,6 +32,17 @@ A heightfield is a 2D grid stored as volume layers, not polygons. The base layer
 - Placement: masks from slope, height and flow (`heightfield_maskbyfeature`), then `heightfield_scatter` per mask. Thin trees out above a treeline and on steep slopes. Cluster them with a noise-driven density. Randomize `pscale` (0.7 to 1.3), rotation about up and a slight lean with `attribrandomize`.
 - Ground: colour the terrain from its layers before converting: rock on slopes, grass on flats, darker dirt in `flow` and `sediment`. Add boulders (noise-displaced spheres) on slopes and clumps of curved grass blades near the camera only.
 - Light it with a sun and a sky, then capture with `look` on from eye level. Repetition, flat colour and wrong scale are what make it read as computer-made.
+
+## Erosion that reads as real
+
+- Erode at more than one scale: chain `heightfield_erode` nodes, each with Do Freeze (`dofreeze`) on. Erosion Feature Size (`erosionscale`) is the width of channels in metres: one pass at 20 to 50 for valleys on a 1 km terrain, then one at 5 to 10 for gullies. It is clamped at 3 times the grid spacing, so fine gullies need a fine grid.
+- Freeze at Frame (`freezeframe`) is how long it rains: 5 is a sketch, 20 to 40 cuts valleys, and a pass costs seconds at 250 by 250. Read the height range and the `sediment` maximum after each change.
+- Rock or soil: a higher Removal Rate (`removal`) and Bank Angle (`bankangle`) cut deep and jagged; lower ones leave soft, filled valleys.
+- Scree: Weathering Force (`weathering`) only breaks slopes steeper than Cut Angle (`cutangle`, 35), so `debris` stays at 0 on gentle hills. The debris rests at Repose Angle (`reposeangle`); real scree lies at 30 to 38 degrees.
+- Use the layers erosion made; they are what reads as geology. `flow` marks stream beds: darker, wetter ground and no trees. `sediment` marks fans and flat valley floors: soil and grass. `debris` marks scree: boulders and bare rock.
+- Layered rock: `heightfield_terrace` masked to steep slopes. Min Height and Max Height (`minheight`, `maxheight`) are absolute metres, 10 and 100 by default, and Max Step Size (`terrace_max_step_size`, 20) is the height of a step: fit all three to the terrain's own range.
+- Air: distance fades toward the sky colour. See Wide landscape in `lighting-scenes`.
+- Measure a scatter with `check_scatter` and the terrain as `ground_path` (see `set-dressing`).
 
 ## Check the result
 

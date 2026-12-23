@@ -31,7 +31,7 @@ Base, body, cornice or eaves, roof; steady rhythm, rare breaks. Frames 0.1 m bac
 
 ## Settings that matter
 
-- Parts overlap 1 to 5 cm, never flush: frames 2 cm wider than the opening, slabs 5 cm into walls, glass 5 mm into frames. Stagger hidden ends: base top 0.15, plinth bottom 0.10, wall bottom 0.12, frame bottom 0.14.
+- Joined parts overlap 1 to 5 cm, never flush (`modeling`, How parts meet): frames 2 cm wider than the opening, slabs 5 cm into walls, glass 5 mm into frames. Parts that are not joined never cross. Stagger hidden ends: base top 0.15, plinth bottom 0.10, wall bottom 0.12, frame bottom 0.14.
 - Only a 0.15 m base touches y = 0; the rest starts inside it.
 - Window cutters start at the sill; only door cutters reach through the plinth.
 - Cutting wall and plinth separately with one cutter leaves coplanar reveals. Union first.
@@ -45,5 +45,5 @@ Base, body, cornice or eaves, roof; steady rhythm, rare breaks. Frames 0.1 m bac
 
 - A solid block with windows sunk into its faces. A building is hollow: the walls are a ring, every opening goes right through, and you can see in.
 - Zero-thickness walls, floors and windows.
-- Flush, coplanar joints. They flicker.
+- Flush, coplanar joints. They flicker. Overlap that joins nothing.
 - Identical modules in perfect alignment.

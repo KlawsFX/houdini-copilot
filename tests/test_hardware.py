@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -10,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(ROOT / "houdini" / "scripts" / "python"))
 
 from houdini_copilot import hardware as hw  # noqa: E402

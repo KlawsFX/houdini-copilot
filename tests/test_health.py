@@ -6,10 +6,13 @@ use hand-made data and run anywhere.
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
+os.environ.setdefault("HOUDINI_COPILOT_HOME", tempfile.mkdtemp())  # never the real one
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "houdini" / "scripts" / "python"))
 
 from houdini_copilot import health  # noqa: E402

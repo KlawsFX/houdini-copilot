@@ -185,5 +185,82 @@ class Realism(unittest.TestCase):
         self.assertIn("Pack and Instance", text)
 
 
+class CheckShot(unittest.TestCase):
+    """check_shot measures the light and lens as they stand; setup_look_rig
+    can be told which camera is the shot's."""
+
+    HANDLERS = (ROOT / "houdini" / "scripts" / "python" / "houdini_copilot_bridge"
+                / "handlers" / "look_handlers.py")
+
+    def test_it_is_hidden_and_read_only_like_the_other_measured_checks(self):
+        for name in ("check_scatter", "check_sim", "check_motion", "check_reference"):
+            self.assertIn(name, policy.HIDDEN)
+        self.assertIn("check_shot", policy.ALL_TOOLS)
+        self.assertIn("check_shot", policy.READ_ONLY)
+        self.assertIn("check_shot", policy.HIDDEN)
+        for mode in (policy.ASK, policy.TEACH, policy.BUILD):
+            self.assertNotIn("mcp__houdini__check_shot", policy.allowed_tools(mode))
+            self.assertIn("mcp__houdini__use_read_tool", policy.allowed_tools(mode))
+        # Ask and Teach may run it: only READ_ONLY tools are allowed there.
+        self.assertIn("mcp__houdini__check_shot", policy.allowed_tools(policy.ASK, lean=False))
+
+    def test_the_bridge_command_the_tool_and_more_tools_agree(self):
+        import asyncio
+        sys.path.insert(0, str(ROOT / "tools" / "mcp"))
+        try:
+            from houdini_copilot_mcp import tools as _registered  # noqa: F401
+        except ModuleNotFoundError as missing:    # hython has no `mcp` package
+            self.skipTest(str(missing))
+        from houdini_copilot_mcp import server
+        from houdini_copilot_mcp.tools import more
+        self.assertIn('register_handler("workflow.check_shot"',
+                      self.HANDLERS.read_text(encoding="utf8"))
+        tool = (ROOT / "tools" / "mcp" / "houdini_copilot_mcp" / "tools" / "realism.py"
+                ).read_text(encoding="utf8")
+        self.assertIn('bridge.execute("workflow.check_shot"', tool)
+        self.assertIn("check_shot [read]", asyncio.run(more.describe()))
+        listed = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+        self.assertEqual(sorted(listed["check_shot"].inputSchema["properties"]),
+                         ["context", "ignore", "subject"])
+        self.assertIn("camera", listed["setup_look_rig"].inputSchema["properties"])
+        self.assertNotIn("camera", listed["setup_look_rig"].inputSchema.get("required", []))
+
+    def test_the_prompt_says_to_pass_the_camera_and_to_run_it_before_the_shot_is_done(self):
+        prompt = policy.SYSTEM_PROMPT
+        section = prompt[prompt.index("## A finished shot"):
+                         prompt.index("## A finished model")]
+        self.assertIn("as `camera`", section)
+        self.assertIn("`check_shot`", section)
+        self.assertIn("before the shot is done", section)
+
+    def test_the_playbooks_say_where_it_fits_and_that_solar_azimuth_is_not_the_angle(self):
+        books = {b["slug"]: b["body"] for b in playbooks.all_playbooks()}
+        for slug in ("lighting-scenes", "cinematography", "lighting"):
+            self.assertIn("`check_shot`", books[slug], slug)
+            self.assertIn("use_read_tool", books[slug], slug)
+        self.assertIn("angle_from_camera_deg", books["lighting-scenes"])
+        self.assertIn("It is not the recipe angle", books["lighting-scenes"])
+        # Rules a shorter text must not lose: what a flat picture looks like,
+        # and that fog does not show in a GL capture.
+        for words in ("a fill as strong as the key", "One shadow direction",
+                      "Karma only, not GL"):
+            self.assertIn(words, books["lighting-scenes"])
+        for words in ("full_frame_focal_mm", "subject_fills_frame", "focus_minus_distance_m",
+                      "capture_camera"):
+            self.assertIn(words, books["cinematography"])
+        # The rig's own playbook lines say how to light for the shot's camera.
+        self.assertIn("`camera`", books["lighting-scenes"])
+        self.assertIn("`camera`", books["cinematography"])
+
+    def test_the_rig_takes_a_camera_and_never_picks_one_itself(self):
+        source = self.HANDLERS.read_text(encoding="utf8")
+        self.assertIn('camera: str = "",', source)
+        # The scene's own camera is read where it stands; the plan gets it as `given`.
+        self.assertIn("given = _given_camera(read, own) if own else None", source)
+        # Without one, the reply names each camera with the key's angle for it.
+        self.assertIn('result["scene_cameras"]', source)
+        self.assertIn("if plan[\"given\"] is None:", source)
+
+
 if __name__ == "__main__":
     unittest.main()

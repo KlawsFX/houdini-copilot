@@ -6,5 +6,7 @@
 modified for Houdini Copilot. Its licence is in `fxhoudinimcp-MIT.txt`.
 
 Everything else in this repository is under the licence in `../LICENSE`:
-Apache 2.0 with the Commons Clause (use it, change it and fork it freely;
-you may not sell it).
+Apache 2.0 with the Commons Clause and a Studio Size Condition (free for
+individuals and studios with fewer than 5 people to use, change and fork;
+studios with 5 or more people need a paid commercial licence; nobody may
+sell it).

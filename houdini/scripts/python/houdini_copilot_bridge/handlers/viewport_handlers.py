@@ -254,6 +254,12 @@ def set_viewport_camera(
         camera_path: Path to the camera node (e.g. '/obj/cam1').
         pane_name: Optional pane tab name.
     """
+    if not hou.isUIAvailable():
+        # No viewer to set: the headless captures look through it instead.
+        # A stage camera may be named by its prim path, which is no node.
+        from houdini_copilot_bridge import headless_capture
+        return headless_capture.choose_camera(camera_path)
+
     cam_node = hou.node(camera_path)
     if cam_node is None:
         raise ValueError(f"Camera node not found: {camera_path}")
@@ -589,6 +595,9 @@ def capture_screenshot(
     if out_dir and not os.path.isdir(out_dir):
         os.makedirs(out_dir, exist_ok=True)
 
+    if not hou.isUIAvailable():
+        return _capture_headless(output_path, look)
+
     if pane_name is not None:
         pane_tab = _find_pane_by_name(pane_name)
     else:
@@ -631,7 +640,53 @@ def capture_screenshot(
     }
     if look:
         result["look"] = applied
+        stats = _image_stats(actual_path if os.path.isfile(actual_path) else output_path)
+        if stats:
+            result["stats"] = stats
     return result
+
+
+def _capture_headless(output_path: str, look: bool) -> dict:
+    """No window, so no viewer to flipbook (hython, the evals): render what
+    is displayed in a child hython instead (see headless_capture)."""
+    from houdini_copilot_bridge import headless_capture
+    shows, stats = headless_capture.capture(output_path, look)
+    image_base64, mime_type = _downscale_and_encode(output_path)
+    result = {
+        "success": True,
+        "pane_name": None,
+        "output_path": output_path,
+        "file_exists": os.path.isfile(output_path),
+        "image_base64": image_base64,
+        "mime_type": mime_type,
+        "note": ("Houdini has no window here, so this is an OpenGL render, "
+                 "not the viewport and not Karma. It shows: "
+                 + "; ".join(shows) + ". "
+                 "Unlike Karma it has no bounced light (shadows are pure black, with "
+                 "hard edges), "
+                 "no reflections of other objects (metals reflect only an "
+                 "environment light's map), no depth of field or motion blur, and "
+                 "its brightness is not Karma's: judge framing, light direction, "
+                 "shadow shape and colour from it, not final exposure. The grey "
+                 "backdrop is not in the scene."),
+    }
+    if stats:
+        result["stats"] = stats
+        result["stats_cover"] = ("only the pixels the scene covers ('covered' is "
+                                 "their share of the frame); the backdrop is left out")
+        if not stats.get("covered"):
+            result["note"] = ("NOTHING IS IN FRAME: this camera sees none of the "
+                              "scene (it may be inside an object or point away). "
+                              + result["note"])
+    if look:
+        result["look"] = [label for label in shows if label == "ambient occlusion"]
+    return result
+
+
+def _image_stats(file_path: str) -> dict | None:
+    """Measured numbers for a capture (see headless_capture.image_stats)."""
+    from houdini_copilot_bridge import headless_capture
+    return headless_capture.image_stats(file_path)
 
 
 ###### viewport.capture_network_editor

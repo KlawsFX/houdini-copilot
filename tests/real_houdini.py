@@ -25,6 +25,14 @@ import headless  # noqa: E402
 from houdini_copilot import _tools, policy  # noqa: E402
 
 SERVER_SIDE_ONLY = {"get_houdini_connection_status"} | policy.PROXIES
+# Tools whose bridge command has another name.
+COMMANDS = {
+    "search_polyhaven": "polyhaven.search",
+    "import_polyhaven": "polyhaven.import_asset",
+    "generate_3d": "model3d.generate",
+    "generate_3d_status": "model3d.status",
+    "collect_generation": "fal.collect",
+}
 houdini: headless.Houdini | None = None
 
 
@@ -57,8 +65,11 @@ class RealHoudini(unittest.TestCase):
               "    hou.hipFile.clear(suppress_save_prompt=True)", "1")
 
     def test_every_offered_tool_exists_in_the_bridge(self):
-        commands = {c.split(".")[-1] for c in houdini.commands()["commands"]}
-        offered = set(_tools.ALL_TOOLS) - SERVER_SIDE_ONLY
+        full = set(houdini.commands()["commands"])
+        self.assertEqual(sorted(set(COMMANDS.values()) - full), [])
+        self.assertEqual(sorted(set(COMMANDS) - set(_tools.ALL_TOOLS)), [])
+        commands = {c.split(".")[-1] for c in full - set(COMMANDS.values())}
+        offered = set(_tools.ALL_TOOLS) - SERVER_SIDE_ONLY - set(COMMANDS)
         self.assertEqual(sorted(offered - commands), [])
         self.assertEqual(sorted(commands - set(_tools.ALL_TOOLS)), [],
                          "the bridge has commands the panel does not know; run tools/gen_tools.py")
@@ -312,8 +323,130 @@ class RealHoudini(unittest.TestCase):
             self.assertTrue(book["nodes"], book["slug"] + " lists no nodes")
             words = len(book["body"].split())
             # A workflow fits in 700 words; the playbooks that are a table of
-            # recipes per scene or shot (lighting-scenes, cinematography) get 1000.
-            self.assertTrue(120 <= words <= 1000, f"{book['slug']}: {words} words")
+            # recipes per scene or shot get 1000, and the two that also carry
+            # the look rig's arguments and limits 1100. The character budget
+            # (tests.test_look) is the one that counts tokens.
+            most = 1100 if book["slug"] in ("lighting-scenes", "cinematography") else 1000
+            self.assertTrue(120 <= words <= most, f"{book['slug']}: {words} words")
+
+    def test_the_material_report_reads_values_textures_and_what_stands_out(self):
+        folder = Path(tempfile.mkdtemp()).as_posix()
+        for name in ("wood_color.jpg", "wood_rough.exr", "wood_n.1001.exr", "grit.exr"):
+            Path(folder, name).write_bytes(b"")
+        value('''
+import voptoolutils
+stage = hou.node("/stage")
+ball = stage.createNode("sphere", "ball"); ball.parm("primpath").set("/world/ball")
+floor = stage.createNode("sopcreate", "floor"); floor.parm("pathprefix").set("/world/floor")
+inner = floor.node("sopnet/create")
+grid = inner.createNode("grid"); uv = inner.createNode("uvproject"); uv.setInput(0, grid)
+out = inner.createNode("output"); out.setInput(0, uv)
+crate = stage.createNode("cube", "crate"); crate.parm("primpath").set("/world/crate")
+merge = stage.createNode("merge")
+for i, node in enumerate((ball, floor, crate)):
+    merge.setInput(i, node)
+lib = stage.createNode("materiallibrary", "mats"); lib.setInput(0, merge)
+
+def builder(name):
+    sub = lib.createNode("subnet", name)
+    voptoolutils._setupMtlXBuilderSubnet(
+        subnet_node=sub, name=name, mask=voptoolutils.KARMAMTLX_TAB_MASK,
+        folder_label="Karma Material Builder", render_context="kma")
+    kinds = {c.type().name(): c for c in sub.children()}
+    return sub, kinds["mtlxstandard_surface"], kinds["mtlxdisplacement"]
+
+def image(sub, name, file, signature="color3", space=""):
+    node = sub.createNode("mtlximage", name)
+    node.parm("signature").set(signature); node.parm("file").set(FOLDER + "/" + file)
+    if space:
+        node.parm("filecolorspace").set(space)
+    return node
+
+sub, surface, displace = builder("wood")
+surface.setNamedInput("base_color", image(sub, "col", "wood_color.jpg", space="Raw"), 0)
+surface.setNamedInput("specular_roughness",
+                      image(sub, "rough", "wood_rough.exr", space="srgb_texture"), 0)
+bump = sub.createNode("mtlxnormalmap", "bump")
+bump.setNamedInput("in", image(sub, "nrm", "wood_n.<UDIM>.exr", "vector3"), 0)
+surface.setNamedInput("normal", bump, 0)
+displace.setNamedInput("displacement", image(sub, "hgt", "gone_h.exr", "float"), 0)
+grit = sub.createNode("kma_hextiled_triplanar", "grit"); grit.parm("file").set(FOLDER + "/grit.exr")
+surface.setNamedInput("coat_color", grit, 0)
+builder("plain")
+sub, surface, displace = builder("pebbles")
+displace.setNamedInput("displacement", sub.createNode("mtlxfractal3d", "bumps"), 0)
+surface.parmTuple("base_color").set((0.3, 0.3, 0.3)); surface.parm("specular_roughness").set(0.7)
+steel = lib.createNode("mtlxstandard_surface", "steel")
+steel.parmTuple("base_color").set((0.2, 0.2, 0.2)); steel.parm("metalness").set(0.5)
+glass = lib.createNode("mtlxstandard_surface", "glass")
+glass.parmTuple("base_color").set((1, 1, 1)); glass.parm("transmission").set(1)
+rows = (("wood", "/world/floor"), ("plain", ""), ("pebbles", "/world/ball"), ("steel", ""),
+        ("glass", ""))
+lib.parm("materials").set(len(rows))
+for i, (name, geo) in enumerate(rows, 1):
+    lib.parm("matnode%d" % i).set(name); lib.parm("matpath%d" % i).set(name)
+    if geo:
+        lib.parm("assign%d" % i).set(1); lib.parm("geopath%d" % i).set(geo)
+bumped = stage.createNode("karmarendersettings", "as_bump"); bumped.setInput(0, lib)
+bumped.parm("truedisplace").set(0)
+true = stage.createNode("karmarendersettings", "as_true"); true.setInput(0, lib)
+'''.replace("FOLDER", repr(folder)), "1")
+
+        def report(node):
+            reply = data(houdini.execute("lops.get_usd_materials", {"node_path": node}))
+            return reply, {m["name"]: m for m in reply["materials"]}
+
+        reply, mats = report("/stage/as_bump")
+        self.assertEqual((reply["count"], reply["displacement_style"]), (5, "bump"))
+        self.assertEqual(reply["without_material"], {"count": 1, "examples": ["/world/crate"]})
+        wood = mats["wood"]
+        # The shader Karma renders with, not the preview every renderer falls back to.
+        self.assertEqual(wood["surface_shader"], "/materials/wood/mtlxstandard_surface")
+        self.assertEqual(wood["displacement_shader"], "/materials/wood/mtlxdisplacement")
+        self.assertEqual((wood["values"]["base_color"], wood["values"]["roughness"],
+                          wood["values"]["metalness"]), ("driven", "driven", 0.0))
+        self.assertEqual((wood["bound_to"], wood["geometry"]), (["/world/floor"], 1))
+        seen = {t["input"]: (t["file"].rsplit("/", 1)[-1], t["colorspace"], t["found"])
+                for t in wood["textures"]}
+        self.assertEqual(seen, {
+            "base_color": ("wood_color.jpg", "Raw", True),
+            "specular_roughness": ("wood_rough.exr", "srgb_texture", True),
+            "normal": ("wood_n.<UDIM>.exr", None, True),
+            "coat_color": ("grit.exr", None, True),
+            "displacement": ("gone_h.exr", None, False)})
+        said = " | ".join(wood["notes"])
+        for words in ("wood_color.jpg is an 8-bit colour file read as Raw",
+                      "wood_rough.exr is read as sRGB colour and feeds specular_roughness",
+                      "texture not found on disk", "gone_h.exr", "renders as bump"):
+            self.assertIn(words, said)
+        self.assertEqual(len(wood["notes"]), 4, wood["notes"])      # the floor has UVs
+        # A builder nobody touched: no displacement, though the builder wires the node.
+        plain = mats["plain"]
+        self.assertNotIn("displacement_shader", plain)
+        self.assertEqual(plain["values"], {"base_color": [0.8, 0.8, 0.8], "metalness": 0.0,
+                                           "roughness": 0.2, "ior": 1.5, "transmission": 0.0})
+        self.assertEqual(len(plain["notes"]), 1)
+        self.assertIn("never set", plain["notes"][0])
+        # Scale 1 on a ball 2 across; a noise needs no UVs, so none are missed.
+        pebbles = " | ".join(mats["pebbles"]["notes"])
+        self.assertIn("displacement scale 1 on geometry 2 across", pebbles)
+        self.assertNotIn("st primvar", pebbles)
+        self.assertEqual(mats["steel"]["surface_shader"], "/materials/steel/steel")
+        self.assertIn("metalness 0.5", " | ".join(mats["steel"]["notes"]))
+        self.assertEqual(mats["glass"]["notes"], [])
+
+        reply, mats = report("/stage/as_true")
+        self.assertEqual(reply["displacement_style"], "true")
+        self.assertNotIn("bump", " | ".join(mats["wood"]["notes"]))
+        reply, mats = report("/stage/mats")
+        self.assertIsNone(reply["displacement_style"])
+        # A file texture on geometry without UVs.
+        value('hou.node("/stage/mats").parm("geopath3").set("/world/floor")\n'
+              'hou.node("/stage/mats").parm("geopath1").set("/world/ball /world/crate")', "1")
+        reply, mats = report("/stage/mats")
+        self.assertIn("2 bound prim(s) have no st primvar (UVs), such as /world/ball",
+                      " | ".join(mats["wood"]["notes"]))
+        self.assertEqual(reply["without_material"]["count"], 0)
 
     def test_a_pyro_preset_builds_a_setup_that_burns(self):
         built = data(houdini.execute("workflow.setup_pyro_sim", {
@@ -731,6 +864,34 @@ class RealHoudini(unittest.TestCase):
         self.assertIn("pieces", grid)
         self.assertFalse([key for key in box if key in ("P", "points_list")])
 
+    def test_check_model_reports_surface_detail(self):
+        data(houdini.execute("nodes.create_node", {
+            "parent_path": "/obj", "node_type": "geo", "name": "detail"}))
+        data(houdini.execute("graph.build_network", {
+            "parent_path": "/obj/detail", "nodes": [
+                {"type": "sphere", "name": "smooth",
+                 "parms": {"type": "polymesh", "rows": 60, "cols": 120}},
+                {"type": "mountain::2.0", "name": "lumpy", "inputs": ["smooth"],
+                 "parms": {"height": 0.2, "elementsize": 0.5}},
+                {"type": "mountain::2.0", "name": "grainy", "inputs": ["smooth"],
+                 "parms": {"height": 0.02, "elementsize": 0.05}},
+                {"type": "box", "name": "box"}]}))
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/detail/{name}"}))
+
+        smooth, lumpy, grainy = check("smooth"), check("lumpy"), check("grainy")
+        # A smooth sphere is about 1 whatever its polygon count; measured
+        # 0.99 here, and the saved hero rocks 3.35 and 1.58.
+        self.assertAlmostEqual(smooth["surface_detail"], 1.0, delta=0.1)
+        self.assertAlmostEqual(smooth["form_detail"], 1.0, delta=0.1)
+        self.assertGreater(lumpy["surface_detail"], 2.5)
+        self.assertGreater(lumpy["form_detail"], 1.6)
+        self.assertGreater(grainy["surface_detail"], 1.8)
+        self.assertLess(grainy["form_detail"], 0.7 * grainy["surface_detail"])
+        self.assertLess(check("box")["surface_detail"], 1.0)
+
     def test_check_model_says_what_a_fracture_needs_and_the_fracture_agrees(self):
         value("g = hou.node('/obj').createNode('geo', 'solids')\n"
               "def box(name, t=(0, 0, 0), s=(1, 1, 1)):\n"
@@ -789,6 +950,11 @@ class RealHoudini(unittest.TestCase):
         self.assertTrue(overlap["issues"][0].startswith("6 polygons cutting"))
         self.assertFalse(overlap["clean"])
         self.assertEqual(row(check("nested")), (0, 1, False, ["overlapping_pieces"]))
+        self.assertEqual(overlap["enclosed_pieces"], 0)
+        self.assertGreater(overlap["overlaps"][0]["depth"], 0)
+        nested = check("nested")
+        self.assertEqual(nested["enclosed_pieces"], 1)
+        self.assertEqual(len(nested["overlaps"]), 1)
         tube = check("crossing_tube")
         self.assertGreater(tube["self_intersections"], 0)
         self.assertEqual(tube["pieces"], 1)
@@ -829,6 +995,170 @@ class RealHoudini(unittest.TestCase):
             else:
                 self.assertGreater(frac["open_edges"], 0, name)
 
+    def test_check_model_names_the_overlapping_parts_and_counts_what_it_cannot_measure(self):
+        value("g = hou.node('/obj').createNode('geo', 'named')\n"
+              "def part(name, size, t):\n"
+              "    b = g.createNode('box', name + '_box')\n"
+              "    b.parmTuple('size').set(size)\n"
+              "    b.parmTuple('t').set(t)\n"
+              "    w = g.createNode('attribwrangle', name)\n"
+              "    w.setInput(0, b)\n"
+              "    w.parm('class').set('primitive')\n"
+              "    w.parm('snippet').set('s@name = \"' + name + '\";')\n"
+              "    return w\n"
+              "m = g.createNode('merge', 'parts')\n"
+              "m.setInput(0, part('base', (1, 1, 1), (0, 0, 0)))\n"
+              "m.setInput(1, part('knob', (.5, .5, .5), (0, .7, 0)))\n"
+              "s = g.createNode('sphere', 'ball')\n"
+              "s.parmTuple('t').set((5, 0, 0))\n"
+              "mixed = g.createNode('merge', 'mixed')\n"
+              "mixed.setInput(0, m)\n"
+              "mixed.setInput(1, s)\n"
+              "mesh = g.createNode('sphere', 'mesh_ball')\n"
+              "mesh.parm('type').set(3)", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/named/{name}"}))
+
+        # The knob's foot (y 0.45) sinks 0.05 into the base (top at y 0.5).
+        parts = check("parts")
+        self.assertEqual(parts["overlapping_pieces"], 1)
+        pair = parts["overlaps"][0]
+        self.assertEqual(sorted(pair["names"]), ["base", "knob"])
+        self.assertAlmostEqual(pair["depth"], 0.05, places=3)
+        self.assertEqual(parts["unmeasured_prims"], {})
+        self.assertFalse([i for i in parts["issues"] if "not polygons" in i or "not a polygon" in i])
+        # A true primitive sphere is converted to polygons and measured, and
+        # that is said; the names of the other parts survive the conversion.
+        mixed = check("mixed")
+        self.assertEqual(mixed["unmeasured_prims"], {})
+        self.assertEqual(mixed["converted_prims"], {"Sphere": 1})
+        self.assertGreater(mixed["polys"], 12)
+        self.assertTrue(any("1 Sphere primitive was measured" in n
+                            for n in mixed["notes"]), mixed["notes"])
+        self.assertEqual(mixed["overlaps"][0]["depth"], pair["depth"])
+        self.assertEqual(sorted(mixed["overlaps"][0]["names"]), ["base", "knob"])
+        # Polygons only: nothing unmeasured.
+        self.assertEqual(check("mesh_ball")["unmeasured_prims"] in ({}, {"Mesh": 1}), True)
+
+    def test_check_model_measures_surface_primitives_as_the_polygons_they_convert_to(self):
+        value("g = hou.node('/obj').createNode('geo', 'quadrics')\n"
+              "def tube(name, cap):\n"
+              "    t = g.createNode('tube', name)\n"
+              "    t.parm('type').set('prim')\n"
+              "    t.parm('cap').set(cap)\n"
+              "    n = g.createNode('name', name + '_named')\n"
+              "    n.setInput(0, t)\n"
+              "    n.parm('name1').set(name)\n"
+              "    return n\n"
+              "open_tube = tube('column', 0)\n"
+              "closed_tube = tube('base', 1)\n"
+              "m = g.createNode('merge', 'both')\n"
+              "m.setInput(0, open_tube)\n"
+              "m.setInput(1, closed_tube)\n"
+              "vol = g.createNode('volume', 'fog')\n"
+              "withvol = g.createNode('merge', 'with_volume')\n"
+              "withvol.setInput(0, closed_tube)\n"
+              "withvol.setInput(1, vol)\n"
+              "m.setDisplayFlag(True)", "1")
+
+        def check(name):
+            return data(houdini.execute("geometry.check_model",
+                                        {"node_path": f"/obj/quadrics/{name}"}))
+
+        state = ("g = hou.node('/obj/quadrics')\n"
+                 "geo = g.node('both').geometry()\n"
+                 "seen = [len(hou.node('/').allSubChildren()),"
+                 " geo.intrinsicValue('primitivecount'), geo.countPrimType('Tube'),"
+                 " geo.intrinsicValue('pointcount')]")
+        before = value(state, "seen")
+        cap = check("base_named")
+        self.assertEqual((cap["converted_prims"], cap["closed"], cap["open_edges"]),
+                         ({"Tube": 1}, True, 0))
+        self.assertEqual(cap["unmeasured_prims"], {})
+        self.assertTrue(any("1 Tube primitive was measured" in n for n in cap["notes"]))
+        bare = check("column_named")
+        self.assertEqual(bare["converted_prims"], {"Tube": 1})
+        self.assertGreater(bare["open_edges"], 0)
+        self.assertEqual(bare["example_names"]["open_edges"], ["column"])
+        both = check("both")
+        self.assertEqual(both["converted_prims"], {"Tube": 2})
+        self.assertEqual(both["pieces"], 2)
+        self.assertEqual(both["example_names"]["open_edges"], ["column"])
+        # The scene and the node's own geometry are as they were.
+        self.assertEqual(value(state, "seen"), before)
+        # A volume cannot be measured, and says so.
+        fog = check("with_volume")
+        self.assertEqual(fog["unmeasured_prims"], {"Volume": 1})
+        self.assertEqual(fog["converted_prims"], {"Tube": 1})
+
+    def test_the_eval_prelude_welds_a_converted_tube_but_not_polygons_left_open(self):
+        # model_by_parts_fan-3: capped Tube primitives read 0.37 closed because
+        # `convert` leaves the caps unwelded. model_by_parts_fan-1: polygons
+        # a `convert` SOP left unwelded are really open and still read open.
+        source = (ROOT / "tests" / "evals" / "prelude.py").read_text(encoding="utf-8")
+        run = ("_ns = {}\n"
+               f"exec(compile({source!r}, 'prelude', 'exec'), _ns)\n"
+               "g = hou.node('/obj').createNode('geo', 'welded')\n"
+               "def tube(name, x):\n"
+               "    t = g.createNode('tube', name)\n"
+               "    t.parm('type').set('prim')\n"
+               "    t.parm('cap').set(1)\n"
+               "    t.parmTuple('t').set((x, 0, 0))\n"
+               "    return t\n"
+               "m = g.createNode('merge', 'tubes')\n"
+               "m.setInput(0, tube('a', 0))\n"
+               "m.setInput(1, tube('b', 0))\n"      # on top of the first
+               "m.setDisplayFlag(True)\n"
+               "m.cook(force=True)\n"
+               "prim = [_ns['closed_piece_share'](), len(_ns['topo']().labels)]\n"
+               "_ns['_CACHE'].clear()\n"
+               "c = g.createNode('convert', 'to_polys')\n"
+               "c.setInput(0, m)\n"
+               "c.setDisplayFlag(True)\n"
+               "c.cook(force=True)\n"
+               "poly = [_ns['closed_piece_share'](), len(_ns['topo']().labels)]\n"
+               "result = [prim, poly]")
+        prim, poly = value(run, "result")
+        # Two coincident capped tubes: each is one closed piece, and they are
+        # not welded to each other.
+        self.assertEqual((prim[0], prim[1]), (1.0, 2))
+        # The same tubes as polygons from a convert SOP: caps left unwelded.
+        self.assertLess(poly[0], 1.0)
+        self.assertGreater(poly[1], 2)
+
+    def test_check_model_says_when_it_measured_less_than_the_object_shows(self):
+        value("g = hou.node('/obj').createNode('geo', 'shown')\n"
+              "a = g.createNode('box', 'inner')\n"
+              "b = g.createNode('box', 'extra')\n"
+              "b.parmTuple('t').set((5, 0, 0))\n"
+              "m = g.createNode('merge', 'all')\n"
+              "m.setInput(0, a)\n"
+              "m.setInput(1, b)\n"
+              "out = g.createNode('null', 'OUT')\n"
+              "out.setInput(0, m)\n"
+              "out.setDisplayFlag(True)", "1")
+
+        def check(path):
+            return data(houdini.execute("geometry.check_model", {"node_path": path}))
+
+        inner = check("/obj/shown/inner")
+        self.assertEqual(inner["displayed"], {"path": "/obj/shown/OUT",
+                                              "points": 16, "prims": 12})
+        self.assertEqual(inner["prims"], 6)
+        self.assertIn("/obj/shown/inner is not what the object shows: "
+                      "/obj/shown/OUT has 12 primitives against 6 measured here",
+                      inner["notes"])
+        # The display node, and a null after it, are the same geometry.
+        self.assertNotIn("displayed", check("/obj/shown/OUT"))
+        self.assertEqual(check("/obj/shown/OUT")["notes"], [])
+        self.assertNotIn("displayed", check("/obj/shown/all"))
+        # The object itself measures what it shows.
+        whole = check("/obj/shown")
+        self.assertEqual((whole["node_path"], whole["prims"]), ("/obj/shown/OUT", 12))
+        self.assertTrue(any("is an object" in n for n in whole["notes"]))
+
     def test_check_model_changes_nothing_and_is_fast(self):
         value("g = hou.node('/obj').createNode('geo', 'dense')\n"
               "s = g.createNode('sphere', 'ball')\n"
@@ -861,6 +1191,257 @@ class RealHoudini(unittest.TestCase):
         self.assertLess(seconds, 3.0)
         self.assertLess(len(json.dumps(report)), 2000)
 
+    def test_the_check_scatter_tells_a_beginners_scatter_from_a_dressed_one(self):
+        value("""
+geo = hou.node("/obj").createNode("geo", "set")
+grid = geo.createNode("grid"); grid.parmTuple("size").set((40, 40)); grid.parm("rows").set(60); grid.parm("cols").set(60)
+mount = geo.createNode("mountain"); mount.setInput(0, grid); mount.parm("height").set(2)
+ground = geo.createNode("null", "GROUND"); ground.setInput(0, mount)
+even = geo.createNode("scatter", "even"); even.setInput(0, ground); even.parm("npts").set(400)
+box = geo.createNode("box")
+lift = geo.createNode("xform"); lift.setInput(0, box); lift.parm("ty").set(0.7)
+plain = geo.createNode("copytopoints::2.0", "plain"); plain.setInput(0, lift); plain.setInput(1, even); plain.parm("pack").set(1)
+loose = geo.createNode("scatter", "loose"); loose.setInput(0, ground); loose.parm("npts").set(600); loose.parm("relaxpoints").set(0)
+dress = geo.createNode("attribwrangle", "dress"); dress.setInput(0, loose)
+dress.parm("snippet").set(
+    "float r = rand(@ptnum);\\n"
+    "float cls = r < 0.02 ? 3.0 : (r < 0.2 ? 1.0 : 0.3);\\n"
+    "f@pscale = cls * fit01(rand(@ptnum + 11), 0.7, 1.4);\\n"
+    "i@variant = int(rand(@ptnum + 7) * 3);\\n"
+    "vector axis = normalize(set(rand(@ptnum + 1) - 0.5, 0, rand(@ptnum + 2) - 0.5));\\n"
+    "p@orient = qmultiply(quaternion(radians(rand(@ptnum + 5) * 8), axis),"
+    " quaternion(radians(rand(@ptnum + 3) * 360), {0, 1, 0}));\\n"
+    "@P.y -= 0.02 * f@pscale;\\n"
+    "if (noise(@P * 0.15) < 0.45) removepoint(0, @ptnum);")
+shapes = geo.createNode("merge")
+for i, kind in enumerate(("box", "sphere", "tube")):
+    shape = geo.createNode(kind)
+    base = geo.createNode("matchsize"); base.setInput(0, shape); base.parm("justify_y").set(1)
+    tag = geo.createNode("attribwrangle"); tag.setInput(0, base); tag.parm("class").set(1)
+    tag.parm("snippet").set("i@variant = %d;" % i)
+    shapes.setInput(i, tag)
+dressed = geo.createNode("copytopoints::2.0", "dressed"); dressed.setInput(0, shapes); dressed.setInput(1, dress)
+dressed.parm("pack").set(1); dressed.parm("useidattrib").set(1); dressed.parm("idattrib").set("variant")
+""", "1")
+        # Not inside locked assets: their contents are made on the first cook.
+        state = ("seen = [len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False)),"
+                 " [n.path() for n in hou.selectedNodes()], hou.hipFile.hasUnsavedChanges()]")
+        before = value(state, "seen")
+        plain = data(houdini.execute("realism.check_scatter", {
+            "node_path": "/obj/set/plain", "ground_path": "/obj/set/GROUND"}))
+        notes = " | ".join(plain["notes"])
+        self.assertEqual((plain["count"], plain["copies"]), (400, "packed"))
+        for said in ("evenly spaced", "same size", "one variant", "face the same way",
+                     "exactly upright", "float above the ground"):
+            self.assertIn(said, notes)
+        self.assertGreater(plain["spacing"]["evenness"], 1.4)
+        self.assertAlmostEqual(plain["ground"]["floating"], 1.0, delta=0.05)
+
+        dressed = data(houdini.execute("realism.check_scatter", {
+            "node_path": "/obj/set/dressed", "ground_path": "/obj/set/GROUND"}))
+        notes = " | ".join(dressed["notes"])
+        for said in ("evenly spaced", "same size", "one size class", "one variant",
+                     "face the same way", "exactly upright", "float above", "buried"):
+            self.assertNotIn(said, notes)
+        self.assertLess(dressed["spacing"]["evenness"], 1.2)
+        self.assertEqual(dressed["variants"]["kinds"], 3)
+        self.assertGreater(dressed["sizes"]["spread"], 8.0)
+        self.assertGreater(len(dressed["sizes"]["bands"]), 2)
+        self.assertEqual(dressed["ground"]["floating"], 0.0)
+        self.assertGreater(dressed["lean"]["median"], 1.0)
+
+        bare = data(houdini.execute("realism.check_scatter", {"node_path": "/obj/set/dress"}))
+        self.assertEqual((bare["copies"], bare["sizes"]["unit"]), ("points", "pscale"))
+        self.assertIn("no ground_path was given", " | ".join(bare["notes"]))
+        self.assertEqual(value(state, "seen"), before)
+        self.assertLess(len(json.dumps(dressed)), 2500)
+
+    def test_the_check_motion_measures_falls_eases_landings_and_sliding_feet(self):
+        value("""
+obj = hou.node("/obj")
+ball = obj.createNode("geo", "ball"); ball.createNode("sphere").parm("scale").set(0.5)
+ball.parm("ty").setExpression("max(0.5, 10 - 0.5 * 9.81 * $T * $T)")
+slow = obj.createNode("geo", "slow"); slow.createNode("sphere")
+slow.parm("ty").setExpression("20 - 0.5 * 2.0 * $T * $T")
+cart = obj.createNode("geo", "cart"); cart.createNode("box")
+cart.parm("tx").setExpression("clamp($F - 10, 0, 30) * 0.2")
+eased = obj.createNode("geo", "eased"); eased.createNode("box")
+for frame, v in ((1, 0.0), (48, 6.0)):
+    key = hou.Keyframe(); key.setFrame(frame); key.setValue(v); key.setExpression("bezier()")
+    key.setSlope(0.0); key.setAccel(0.65)
+    eased.parm("tx").setKeyframe(key)
+plain = obj.createNode("geo", "plain"); plain.createNode("box")
+walk = obj.createNode("geo", "walker")
+pts = walk.createNode("add"); pts.parm("points").set(2); pts.parm("usept0").set(1); pts.parm("usept1").set(1)
+feet = walk.createNode("attribwrangle", "feet"); feet.setInput(0, pts)
+feet.parm("snippet").set(
+    "s@name = @ptnum == 0 ? 'l_foot' : 'r_foot';\\n"
+    "float phase = @Frame / 12.0 + @ptnum * 0.5;\\n"
+    "float cycle = phase - floor(phase);\\n"
+    "@P = set(floor(phase) * 0.6 + (cycle > 0.5 ? (cycle - 0.5) * 1.2 : 0)"
+    " + (@ptnum == 0 && cycle <= 0.5 ? cycle * 0.6 : 0),"
+    " cycle > 0.5 ? sin((cycle - 0.5) * 2 * 3.14159) * 0.15 : 0, @ptnum * 0.2);")
+""", "1")
+
+        def report(**arguments):
+            return data(houdini.execute("realism.check_motion", arguments))
+
+        fall = report(node_path="/obj/ball", start=1, end=48, ground=0.0)
+        self.assertAlmostEqual(fall["fall"]["of_gravity"], 1.0, delta=0.05)
+        self.assertEqual(fall["ground"]["frames_below"], 0)
+        self.assertTrue(fall["landings"])
+        self.assertIn("still the next frame", " | ".join(fall["notes"]))
+
+        slow = report(node_path="/obj/slow", start=1, end=48)
+        self.assertAlmostEqual(slow["fall"]["of_gravity"], 0.2, delta=0.03)
+        said = " | ".join(slow["notes"])
+        self.assertIn("of gravity", said)
+        self.assertIn("no ground height was given", said)
+
+        cart = report(node_path="/obj/cart", start=1, end=60, ground=-0.5)
+        self.assertGreater(cart["constant_velocity_share"], 0.9)
+        self.assertIn("constant velocity", " | ".join(cart["notes"]))
+        eased = report(node_path="/obj/eased", start=1, end=60, ground=-0.5)
+        self.assertLess(eased["start_speed_share"], 0.3)
+        self.assertNotIn("constant velocity", " | ".join(eased["notes"]))
+        self.assertNotIn("top speed in one frame", " | ".join(eased["notes"]))
+        # Keys from the plugin's own tool with no accel move linearly, which
+        # is what playbook animation tells the model.
+        data(houdini.execute("animation.set_keyframes", {
+            "node_path": "/obj/plain", "parm_name": "tx",
+            "keyframes": [{"frame": 1, "value": 0}, {"frame": 48, "value": 6}]}))
+        plain = report(node_path="/obj/plain", start=1, end=60)
+        self.assertGreater(plain["constant_velocity_share"], 0.9)
+        data(houdini.execute("animation.set_keyframes", {
+            "node_path": "/obj/plain", "parm_name": "tx",
+            "keyframes": [{"frame": 1, "value": 0, "slope": 0, "accel": 0.65},
+                          {"frame": 48, "value": 6, "slope": 0, "accel": 0.65}]}))
+        plain = report(node_path="/obj/plain", start=1, end=60)
+        self.assertLess(plain["start_speed_share"], 0.3)
+
+        feet = report(node_path="/obj/walker/feet", start=1, end=48, ground=0.0,
+                      joints="l_foot r_foot")
+        self.assertGreater(feet["joints"]["l_foot"]["slide"], 0.5)
+        self.assertLess(feet["joints"]["r_foot"]["slide"], 0.01)
+        said = " | ".join(feet["notes"])
+        self.assertIn("l_foot travels", said)
+        self.assertNotIn("r_foot travels", said)
+        missing = houdini.execute("realism.check_motion", {
+            "node_path": "/obj/walker/feet", "start": 1, "end": 48, "ground": 0.0,
+            "joints": "hand"})
+        self.assertNotEqual(missing.get("status"), "success")
+        self.assertIn("l_foot", str(missing))
+        # Frames were read without moving the playbar. Asked in one call:
+        # here each request is served on its own thread, with its own time.
+        self.assertEqual(value(
+            "from houdini_copilot_bridge.handlers import realism_handlers\n"
+            "hou.setFrame(7)\n"
+            "realism_handlers._check_motion(node_path='/obj/ball', start=1, end=48, ground=0.0)\n"
+            "realism_handlers._check_motion(node_path='/obj/walker/feet', start=1, end=48,"
+            " ground=0.0, joints='l_foot')\n"
+            "f = hou.frame()", "f"), 7)
+
+    def test_the_check_sim_reads_a_fall_at_gravity_and_a_still_node_as_still(self):
+        value("""
+sim = hou.node("/obj").createNode("geo", "sim")
+box = sim.createNode("box", "still")
+pts = sim.createNode("grid"); pts.parmTuple("size").set((6, 6)); pts.parm("rows").set(4); pts.parm("cols").set(4)
+copies = sim.createNode("copytopoints::2.0"); copies.setInput(0, box); copies.setInput(1, pts)
+up = sim.createNode("xform"); up.setInput(0, copies); up.parm("ty").set(8)
+packed = sim.createNode("assemble"); packed.setInput(0, up); packed.parm("pack_geo").set(1)
+solver = sim.createNode("rbdbulletsolver", "solver"); solver.setInput(0, packed)
+solver.parm("useground").set(1)
+""", "1")
+        falling = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/solver", "start": 1, "end": 40, "samples": 6}, timeout=300))
+        self.assertTrue(falling["changes"])
+        self.assertEqual(falling["points"], {"first": 16, "most": 16, "last": 16})
+        self.assertAlmostEqual(falling["fall"]["of_gravity"], 1.0, delta=0.1)
+        self.assertGreater(falling["speed"]["fastest"], 5.0)
+        # The boxes are 1 m tall: 0.45 s to fall their own height.
+        self.assertAlmostEqual(falling["own_height_fall_seconds"], 0.45, delta=0.06)
+        self.assertEqual(falling["notes"], [])
+
+        value("hou.node('/obj/sim/solver').parm('gravityy').set(-3.0)", "1")
+        weak = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/solver", "start": 1, "end": 40, "samples": 6}, timeout=300))
+        self.assertAlmostEqual(weak["fall"]["of_gravity"], 0.31, delta=0.05)
+        self.assertIn("of gravity", " | ".join(weak["notes"]))
+
+        still = data(houdini.execute("realism.check_sim", {
+            "node_path": "/obj/sim/still", "start": 1, "end": 24}))
+        self.assertFalse(still["changes"])
+        self.assertIn("nothing changes", " | ".join(still["notes"]))
+        self.assertEqual(houdini.value(
+            "from houdini_copilot_bridge.handlers import realism_handlers\n"
+            "hou.setFrame(3)\n"
+            "realism_handlers._check_sim(node_path='/obj/sim/solver', start=1, end=30, samples=4)\n"
+            "f = hou.frame()", "f", timeout=300), 3)
+
+
+    def test_the_check_reference_measures_a_photo_and_a_darker_cooler_capture(self):
+        import struct
+        import zlib
+        folder = Path(tempfile.mkdtemp())
+        signature = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+        def png(name, top, bottom, width=64, height=40):
+            rows = b"".join(bytes([0]) + bytes((top if y < height // 2 else bottom)) * width
+                            for y in range(height))
+
+            def chunk(kind, body):
+                return (struct.pack(">I", len(body)) + kind + body
+                        + struct.pack(">I", zlib.crc32(kind + body)))
+            raw = (signature
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+            (folder / name).write_bytes(raw)
+            return (folder / name).as_posix()
+        photo = png("photo.png", (230, 200, 160), (120, 100, 80))
+        capture = png("capture.png", (110, 125, 150), (45, 52, 64))
+
+        def report(**arguments):
+            return data(houdini.execute("reference.check_reference", arguments))
+        rep = report(reference_path=photo, other_path=capture)
+        said = " | ".join(rep["notes"])
+        self.assertEqual(rep["reference"]["colour_space"], "srgb (display-referred)")
+        self.assertEqual(rep["reference"]["size"], "64 x 40")
+        self.assertEqual(rep["reference"]["layout"]["brightest"][:3], "top")
+        self.assertLess(rep["difference"]["median_stops"], -1.0)
+        self.assertLess(rep["difference"]["warmth_stops"], -0.3)
+        self.assertIn("stops darker than the reference", said)
+        self.assertIn("cooler", said)
+        self.assertLess(len(json.dumps(rep, separators=(",", ":"))), 2500)
+
+        # An EXR is linear: 0.18 grey in it matches a mid grey that is 0.18
+        # once decoded from sRGB (118 of 255).
+        exr = (folder / "grey.exr").as_posix()
+        value("import numpy\n"
+              "hou.saveImageDataToFile((numpy.array([0.18, 0.18, 0.18, 1.0], numpy.float32).tolist() * 256),"
+              f" 16, 16, {exr!r})", "1")
+        grey = png("grey.png", (118, 118, 118), (118, 118, 118))
+        same = report(reference_path=exr, other_path=grey)
+        self.assertEqual(same["reference"]["colour_space"], "linear (scene-referred)")
+        self.assertAlmostEqual(same["difference"]["median_stops"], 0.0, delta=0.1)
+        self.assertAlmostEqual(same["reference"]["key_stops"], 0.0, delta=0.05)
+        forced = report(reference_path=exr, colorspace="srgb")
+        self.assertEqual(forced["reference"]["colour_space"], "srgb (given by you)")
+        self.assertLess(forced["reference"]["key_stops"], -2.0)
+
+        for bad in ("http://example.com/a.png", "//server/share/a.png", str(folder / "no.png"),
+                    (folder / "photo.png").with_suffix(".txt").as_posix()):
+            refused = houdini.execute("reference.check_reference", {"reference_path": bad})
+            self.assertNotEqual(refused.get("status"), "success", bad)
+        # Nothing in the scene moved or appeared, and the playbar stayed.
+        self.assertEqual(houdini.value(
+            "from houdini_copilot_bridge.handlers import reference_handlers\n"
+            "hou.setFrame(5)\n"
+            "before = len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False))\n"
+            "dirty = hou.hipFile.hasUnsavedChanges()\n"
+            f"reference_handlers._check_reference(reference_path={photo!r}, other_path={capture!r})\n"
+            "after = len(hou.node('/').allSubChildren(recurse_in_locked_nodes=False))\n"
+            "result = [after - before, hou.frame(), hou.hipFile.hasUnsavedChanges() == dirty]",
+            "result"), [0, 5, True])
 
 if __name__ == "__main__":
     unittest.main()

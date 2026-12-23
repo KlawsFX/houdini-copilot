@@ -24,7 +24,7 @@ Model with the `modeling-*` playbooks, prepare here, simulate with `rbd`.
 ## One solid per part
 
 - One object in reality: `boolean` Operation (`booleanop`) Union, never a merge. Two overlapping merged boxes fractured into pieces with 14% extra volume. Union with the merge on input A alone fixed it exactly.
-- Separate objects: exact contact or a small gap, never overlapping. No internal faces or self-intersections.
+- Separate objects: exact contact or a small gap, never overlapping, not even the few millimetres a render seats a joint. No internal faces or self-intersections. `overlapping_pieces` must be 0; in a parts file write `"joints": "flush"`.
 - Too messy to fix: `vdbfrompolygons` Voxel Size (`voxelsize`), `convertvdb` Convert To (`conversion`) Polygons, `remesh` Target Size (`targetsize`) twice the voxel. Edges move up to one voxel: keep it under half the smallest detail. On a 1 m block, 0.05 gave 2,268 polygons, 0.01 gave 56,000.
 
 ## Build-up that breaks believably
@@ -64,7 +64,7 @@ Dense or ornate: a closed low-resolution proxy with the same silhouette. Render 
 ## Check the result
 
 1. `check_model(node_path)` on the output null: `fracture_ready` true, `fracture_blockers` empty. Fix every blocker; it caught 208 duplicated bricks.
-2. Fracture a copy. `check_model` on it: `open_edges` 0, `closed` true.
+2. Fracture a copy. `check_model` on it: `open_edges` 0, `closed` true. The test fracture is a side branch, never the display or render output: delete it afterwards and deliver the unfractured model, above all when the user said not to fracture it.
 3. `measure` Measure (`measure`) Volume, Accumulate (`integrationdomain`) Throughout, on model and pieces: equal. The test wall: 265 pieces, all closed, volume ratio 1.000, `name`, `uv`, `material` kept.
 4. Then it is fracture ready.
 

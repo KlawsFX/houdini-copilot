@@ -38,7 +38,14 @@ _HANDLER_MODULES = [
     "chop_handlers",
     "cache_handlers",
     "take_handlers",
+    "polyhaven_handlers",
+    "model3d_handlers",
+    "fal_handlers",
+    "splat_handlers",
     "parts_handlers",
+    "look_handlers",
+    "realism_handlers",
+    "reference_handlers",
 ]
 
 _loaded = []

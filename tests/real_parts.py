@@ -175,6 +175,49 @@ class PartsTests(unittest.TestCase):
         self.assertTrue(report["clean"], report)
         return report
 
+    def test_attached_sections_built_overlapping_report_their_depth(self):
+        spec = {
+            "name": "stack", "tolerance": 0.002,
+            "sections": {
+                "10_low": {"envelope": {"min": [-0.1, 0, -0.1], "max": [0.1, 0.1, 0.1]},
+                           "items": [{"id": "block", "min": [-0.1, 0, -0.1],
+                                      "max": [0.1, 0.1, 0.1]}]},
+                "20_high": {"envelope": {"min": [-0.1, 0.09, -0.1], "max": [0.1, 0.2, 0.1]},
+                            "attaches_to": ["10_low"],
+                            "items": [{"id": "block", "min": [-0.1, 0.1, -0.1],
+                                       "max": [0.1, 0.2, 0.1]}]},
+            },
+            "interfaces": {"joint": {"between": ["10_low", "20_high"],
+                                     "note": "20_high builds the joint."}},
+        }
+        self.assertTrue(self.layout(spec, "/obj/stack")["built"])
+        # Real boxes: the upper one sunk 0.01 m into the lower one.
+        self.run_py(
+            "geo = hou.node('/obj/stack')\n"
+            "for name, y, h in (('10_low', 0.05, 0.1), ('20_high', 0.14, 0.1)):\n"
+            "    sec = geo.node(name)\n"
+            "    sec.node('STANDIN').destroy()\n"
+            "    b = sec.createNode('box')\n"
+            "    b.parmTuple('size').set((0.2, h, 0.2))\n"
+            "    b.parmTuple('t').set((0, y, 0))\n"
+            "    sec.node('output0').setInput(0, b)\n")
+        report = self.assembly("/obj/stack")
+        self.assertTrue(report["clean"], report)
+        note = " | ".join(report["notes"])
+        self.assertIn("10_low and 20_high seat 0.01 m into each other", note)
+        # The same model for fracture: joined sections must not overlap.
+        spec["joints"] = "flush"
+        self.layout(spec, "/obj/stack")
+        report = self.assembly("/obj/stack")
+        self.assertFalse(report["clean"], report)
+        self.assertIn("pass 0.01 m into each other", " | ".join(report["issues"]))
+        # Moved up to touch: no depth, clean.
+        self.run_py("hou.node('/obj/stack/20_high').node('box1').parmTuple('t')"
+                    ".set((0, 0.15, 0))")
+        report = self.assembly("/obj/stack")
+        self.assertTrue(report["clean"], report)
+        self.assertFalse(any("into each other" in n for n in report["notes"]), report)
+
     def test_check_assembly_needs_a_laid_out_model(self):
         self.run_py("hou.node('/obj').createNode('geo', 'plain')")
         reply = houdini.execute("parts.check_parts_assembly", {"geo_path": "/obj/plain"})
