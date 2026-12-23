@@ -74,8 +74,7 @@ def resolve_key() -> str:
 
 
 NO_KEY = ("No fal.ai key. Set the FAL_KEY environment variable (create a key at "
-          "fal.ai/dashboard/keys) and restart Houdini, or store one under the "
-          "provider id 'fal' in Copilot's settings.")
+          "fal.ai/dashboard/keys) and restart Houdini.")
 
 
 # ---- prices --------------------------------------------------------------

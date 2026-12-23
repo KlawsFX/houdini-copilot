@@ -8,7 +8,7 @@ For the best results use Claude; that is what it is developed and tested on.
 
 Using it: [user guide](docs/user-guide.md) and [Teach mode](docs/teach-mode.md).
 
-**Status: free beta, version 0.3.2.** Install the Windows Setup from the
+**Status: free beta, version 0.4.0.** Install the Windows Setup from the
 [latest release](https://github.com/KlawsFX/houdini-copilot/releases/latest).
 Developed and tested on Houdini 22; older versions load it but are
 untested.
@@ -19,7 +19,9 @@ the panel opens it explains what would be sent and asks, and nothing is
 sent until you have answered. You can opt out at any time in Settings >
 Shared library: untick **Share anonymised recipes** to stop sharing, or tick
 **Never contact the Copilot server** to stop every contact (no upload, no
-download, no update check). Scenes, files and chats are never sent.
+download, no update check). Scenes, files and chats are never sent to the
+Copilot team. The optional AI generators below send your prompt and pictures
+to the service you chose, with your own key.
 Recipes a person has reviewed come back to every copy, so your assistant
 also learns from what other users kept; once it has read one, Houdini shows
 you any Python or HScript before it runs.
@@ -161,6 +163,35 @@ Details: [The hub](#the-hub-shared-library-feedback-updates).
   (`neural_layertodepth_moge2`, `neural_layertomask_sam2`) have no weights in
   the 22.0.368 install, so they were not used
   (`houdini_copilot_bridge/image_stats.py`).
+- **Several views at once.** `capture_views` puts named directions, a
+  turntable or a strip of frames on one labelled sheet, shaded, wireframe or
+  see-through, rendered by a separate hython so the viewport is not touched.
+- **Poly Haven.** `search_polyhaven` and `import_polyhaven` bring in free CC0
+  HDRIs, textures and models as nodes: a dome light, a MaterialX material, or
+  a model at its real size in metres. No key. Files are cached under
+  `$HIP/polyhaven`; only the Poly Haven site is contacted.
+- **AI 3D models.** `generate_3d` makes a textured mesh from text or a
+  picture with Meshy, Tripo, Hyper3D Rodin or Tencent Hunyuan3D, and
+  `generate_3d_status` imports it into `/obj` in metres, on the ground. It
+  states the price and sends nothing until the user agrees.
+- **AI images and video.** `generate_image` (Nano Banana) and
+  `generate_video` (MiniMax H3) run on fal.ai and can follow a Houdini
+  camera. Files go to the scene's `generated` folder; nothing is added to the
+  scene. Video asks before it spends; an image does not (about $0.04 at 1K,
+  $0.30 at 4K).
+- **Generator keys** are environment variables, set before Houdini starts:
+  `FAL_KEY`, `MESHY_API_KEY`, `TRIPO_API_KEY`, `RODIN_API_KEY`, or
+  `HUNYUAN_SECRET_ID` with `HUNYUAN_SECRET_KEY`. The provider bills you. The
+  generators are tested against stand-ins of these services
+  (`tests/real_fal_media.py`, `tests/real_model3d.py`).
+- **Gaussian splats.** `import_gaussian_splat` loads a trained `.ply` as an
+  editable network, upright and with the ground at y = 0, with an optional
+  collision mesh and an import to the stage for Karma XPU. A splat has no
+  true size, so check it and set `scale`.
+- **Retopology and rigging.** The `retopology` playbook covers Remesh, Quad
+  Remesh and topology transfer; `rigging-kinefx` covers skeletons, skin
+  weights, deformation, APEX autorigs and retargeting.
+  `tests/real_playbooks_new.py` checks both under hython.
 - **Fracture-ready models.** A model made to be destroyed is built as closed
   solids that meet flush or are one union, named per part, with thin parts
   (glass) as real solids. `check_model` also reports `self_intersections`,

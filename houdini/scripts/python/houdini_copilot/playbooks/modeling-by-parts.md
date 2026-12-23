@@ -5,7 +5,7 @@ nodes: Sop/subnet, Sop/box, Sop/output, Sop/merge, Sop/null
 ---
 ## Why
 
-A big model goes wrong where two pieces meet: both sides build the bracket, or neither does; a ring swings through a drum; a pipe needs space a strut already has. Those are cheap to find in a file of numbers and expensive in a network of two hundred nodes. So nobody models first. You write the model down, check it by arithmetic, lay it out as plain boxes, and only then build detail, one section at a time.
+A big model goes wrong where two pieces meet: both sides build the bracket, or neither does; a ring swings through a drum; a pipe needs space a strut already has. Those are cheap to find in a file of numbers and expensive in a network of two hundred nodes. You write the model down, check it by arithmetic, lay it out as plain boxes, and only then build detail, one section at a time.
 
 Three rules:
 
@@ -13,7 +13,7 @@ Three rules:
 2. One section, one subnet. While building a section, change nothing outside its subnet. A problem in another section goes back to that section, with its number.
 3. Measure, then claim. The checks below report numbers; a section is done when they are clean, not when it looks right in one view.
 
-A prop of up to a couple of dozen pieces in one network skips this and reads `modeling` and `modeling-hard-surface`. The parts file is for several sections, each a network of its own.
+A prop of up to a couple of dozen pieces in one network skips this and reads `modeling` and `modeling-hard-surface`.
 
 ## The tools
 
@@ -46,8 +46,5 @@ They are not in your tool list. Call them through `use_read_tool` (`check_parts_
 
 ## Mistakes to avoid
 
-- Modeling before the file is checked. Every clash found in the file costs one number; found in the network it costs a rebuild.
-- Fixing another section's problem from inside yours. Send it to the owner: change the file or that subnet.
 - Two sections both building a joint, or neither. Every `attaches_to` pair needs an interface that says who builds what.
 - Changing a number in one section and not its neighbour. After a late change, run `check_parts_assembly` again on what is built.
-- Calling a section done because one camera angle looks right.
