@@ -1,0 +1,1941 @@
+[
+  {
+    "id": "model_table",
+    "mode": "build",
+    "prompt": "Build a procedural table in /obj. The top is 2 wide (x), 1 deep (z) and 0.1 thick. It stands on four square legs, 0.1 by 0.1, one in each corner, flush with the outer edges of the top. The legs stand on the floor (y = 0) and their height is a parameter named leg_height, default 0.7, that I can change and the whole table follows (the top stays on the legs and the floor contact stays at y = 0). Make the table the displayed geometry.",
+    "checks": [
+      {
+        "name": "table is 0.8 tall, 2 wide, 1 deep",
+        "expr": "near(bbox()[1], 0.8) and near(bbox()[0], 2.0) and near(bbox()[2], 1.0)"
+      },
+      {
+        "name": "the table stands on the floor",
+        "expr": "abs(_box().minvec()[1]) < 0.03"
+      },
+      {
+        "name": "a leg_height parameter exists",
+        "expr": "any(p.name() == 'leg_height' for n in hou.node('/obj').allSubChildren() for p in n.parms())"
+      },
+      {
+        "name": "changing leg_height to 1.2 makes the table 1.3 tall and still on the floor",
+        "expr": "(exec(\"def table_probe():\\n    ps = [p for n in hou.node('/obj').allSubChildren() for p in n.parms() if p.name() == 'leg_height']\\n    ps.sort(key=lambda p: p.node().path().count('/'))\\n    p = ps[0]\\n    old = p.eval()\\n    p.set(1.2)\\n    h, lo = bbox()[1], _box().minvec()[1]\\n    p.set(old)\\n    return near(h, 1.3) and abs(lo) < 0.03 and near(bbox()[0], 2.0)\", globals()), table_probe())[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'table')",
+      "g.addSpareParmTuple(hou.FloatParmTemplate('leg_height', 'Leg Height', 1, default_value=(0.7,), min=0.1, max=3))",
+      "m = g.createNode('merge')",
+      "top = g.createNode('box', 'top')",
+      "top.parmTuple('size').set((2, 0.1, 1))",
+      "top.parm('ty').setExpression('ch(\"../leg_height\") + 0.05')",
+      "m.setNextInput(top)",
+      "for i, (sx, sz) in enumerate([(-1, -1), (-1, 1), (1, -1), (1, 1)]):",
+      "    leg = g.createNode('box', 'leg%d' % i)",
+      "    leg.parmTuple('size').set((0.1, 1, 0.1))",
+      "    leg.parm('sizey').setExpression('ch(\"../leg_height\")')",
+      "    leg.parmTuple('t').set((sx * 0.95, 0, sz * 0.45))",
+      "    leg.parm('ty').setExpression('ch(\"../leg_height\") / 2')",
+      "    m.setNextInput(leg)",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "uv_cylinder",
+    "mode": "build",
+    "prompt": "Make a closed cylinder at the origin, radius 1 and 3 tall, as polygons, and give it UV coordinates in an attribute named uv so a texture can be applied: every uv value inside the 0 to 1 square, and the UVs should fill most of that square (at least 0.9 across in both u and v). Make it the displayed geometry.",
+    "checks": [
+      {
+        "name": "cylinder is 3 tall and 2 wide",
+        "expr": "near(bbox()[1], 3.0) and near(bbox()[0], 2.0)"
+      },
+      {
+        "name": "it is polygons, not a primitive",
+        "expr": "points() >= 16"
+      },
+      {
+        "name": "a uv attribute exists",
+        "expr": "attrib('uv')"
+      },
+      {
+        "name": "all uvs are inside 0 to 1",
+        "expr": "(exec(\"def uv_pairs():\\n    out = []\\n    for g in shown():\\n        a = g.findVertexAttrib('uv')\\n        if a is not None:\\n            vals = g.vertexFloatAttribValues('uv')\\n        else:\\n            a = g.findPointAttrib('uv')\\n            if a is None:\\n                continue\\n            vals = g.pointFloatAttribValues('uv')\\n        n = a.size()\\n        out += [(vals[i], vals[i + 1]) for i in range(0, len(vals), n)]\\n    return out\", globals()), (lambda uv: min(min(p) for p in uv) >= -0.001 and max(max(p) for p in uv) <= 1.001)(uv_pairs()))[1]"
+      },
+      {
+        "name": "the uvs fill most of the square",
+        "expr": "(exec(\"def uv_pairs():\\n    out = []\\n    for g in shown():\\n        a = g.findVertexAttrib('uv')\\n        if a is not None:\\n            vals = g.vertexFloatAttribValues('uv')\\n        else:\\n            a = g.findPointAttrib('uv')\\n            if a is None:\\n                continue\\n            vals = g.pointFloatAttribValues('uv')\\n        n = a.size()\\n        out += [(vals[i], vals[i + 1]) for i in range(0, len(vals), n)]\\n    return out\", globals()), (lambda uv: max(p[0] for p in uv) - min(p[0] for p in uv) >= 0.9 and max(p[1] for p in uv) - min(p[1] for p in uv) >= 0.9)(uv_pairs()))[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'cylinder')",
+      "t = g.createNode('tube')",
+      "t.parm('type').set('poly')",
+      "t.parm('cap').set(1)",
+      "t.parm('rad1').set(1)",
+      "t.parm('rad2').set(1)",
+      "t.parm('height').set(3)",
+      "u = g.createNode('uvunwrap')",
+      "u.setInput(0, t)",
+      "l = g.createNode('uvlayout')",
+      "l.setInput(0, u)",
+      "l.setDisplayFlag(True)",
+      "l.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "copy_random_scale",
+    "mode": "build",
+    "prompt": "Scatter 30 random points on a flat 10 by 10 area and put a 1 by 1 by 1 box on every point, each box scaled by its own random uniform factor between 0.2 and 0.6 (so no two are the same size). The boxes must be real polygon geometry, not packed or instanced. Make the copied boxes the displayed geometry.",
+    "checks": [
+      {
+        "name": "30 boxes of 8 points",
+        "expr": "points() == 240"
+      },
+      {
+        "name": "spread over the area",
+        "expr": "bbox()[0] > 6 and bbox()[2] > 6"
+      },
+      {
+        "name": "every box is between 0.2 and 0.6",
+        "expr": "(exec(\"def piece_heights():\\n    ys = shown()[0].pointFloatAttribValues('P')[1::3]\\n    return [max(ys[i:i + 8]) - min(ys[i:i + 8]) for i in range(0, len(ys), 8)]\", globals()), all(0.18 <= h <= 0.62 for h in piece_heights()))[1]"
+      },
+      {
+        "name": "the sizes vary",
+        "expr": "(exec(\"def piece_heights():\\n    ys = shown()[0].pointFloatAttribValues('P')[1::3]\\n    return [max(ys[i:i + 8]) - min(ys[i:i + 8]) for i in range(0, len(ys), 8)]\", globals()), len({round(h, 2) for h in piece_heights()}) >= 15)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'scatter_boxes')",
+      "grid = g.createNode('grid')",
+      "grid.parmTuple('size').set((10, 10))",
+      "sc = g.createNode('scatter')",
+      "sc.setInput(0, grid)",
+      "sc.parm('npts').set(30)",
+      "w = g.createNode('attribwrangle')",
+      "w.setInput(0, sc)",
+      "w.parm('snippet').set('f@pscale = fit01(rand(@ptnum + 7), 0.2, 0.6);')",
+      "box = g.createNode('box')",
+      "box.parmTuple('size').set((1, 1, 1))",
+      "c = g.createNode('copytopoints')",
+      "c.setInput(0, box)",
+      "c.setInput(1, w)",
+      "c.setDisplayFlag(True)",
+      "c.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "vex_rings",
+    "mode": "build",
+    "setup": [
+      "g = hou.node('/obj').createNode('geo', 'field')",
+      "grid = g.createNode('grid', 'grid1')",
+      "grid.parmTuple('size').set((10, 10))",
+      "grid.parm('rows').set(41)",
+      "grid.parm('cols').set(41)",
+      "grid.setDisplayFlag(True)",
+      "grid.setRenderFlag(True)"
+    ],
+    "prompt": "/obj/field has a flat 10 by 10 grid with 41 by 41 points, centred on the origin. Using VEX, give every point an integer attribute named ring: 0 if the point is closer than 2 units to the origin, 1 if it is 2 to 4 units away, 2 if it is further. Keep the grid as the displayed geometry.",
+    "checks": [
+      {
+        "name": "still the 41 by 41 grid",
+        "expr": "points() == 1681"
+      },
+      {
+        "name": "ring is correct on every point and uses all three values",
+        "expr": "(exec(\"def rings_ok():\\n    g = shown()[0]\\n    a = g.findPointAttrib('ring')\\n    if a is None or a.dataType() != hou.attribData.Int:\\n        return False\\n    seen = set()\\n    for p in g.points():\\n        d = p.position().length()\\n        if min(abs(d - 2), abs(d - 4)) < 0.01:\\n            continue\\n        want = 0 if d < 2 else (1 if d < 4 else 2)\\n        if p.attribValue('ring') != want:\\n            return False\\n        seen.add(want)\\n    return seen == {0, 1, 2}\", globals()), rings_ok())[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj/field')",
+      "w = g.createNode('attribwrangle', 'rings')",
+      "w.setInput(0, g.node('grid1'))",
+      "w.parm('snippet').set('float d = length(@P); i@ring = d < 2 ? 0 : (d < 4 ? 1 : 2);')",
+      "w.setDisplayFlag(True)",
+      "w.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "python_resize_boxes",
+    "mode": "build",
+    "setup": [
+      "g = hou.node('/obj').createNode('geo', 'crates')",
+      "m = g.createNode('merge', 'merge1')",
+      "for i in range(1, 11):",
+      "    b = g.createNode('box', 'box%d' % i)",
+      "    b.parmTuple('t').set((2 * i, 0, 0))",
+      "    m.setNextInput(b)",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ],
+    "prompt": "/obj/crates has ten unit boxes, box1 to box10, in a row 2 units apart and merged into one output. Change them so box N is exactly 0.5 * N tall (footprint stays 1 by 1) and its bottom rests on y = 0. Keep the ten separate box nodes and the merge as the displayed output.",
+    "checks": [
+      {
+        "name": "the ten box nodes are still there",
+        "expr": "all(hou.node('/obj/crates/box%d' % i) is not None for i in range(1, 11))"
+      },
+      {
+        "name": "every box has the right height, footprint and base",
+        "expr": "(exec('def stair_ok():\\n    pts = [p.position() for p in shown()[0].points()]\\n    for i in range(1, 11):\\n        sel = [p for p in pts if abs(p[0] - 2 * i) < 0.6]\\n        if len(sel) != 8:\\n            return False\\n        ys = [p[1] for p in sel]\\n        xs = [p[0] for p in sel]\\n        zs = [p[2] for p in sel]\\n        if abs(min(ys)) > 0.01 or abs(max(ys) - 0.5 * i) > 0.02:\\n            return False\\n        if abs(max(xs) - min(xs) - 1) > 0.02 or abs(max(zs) - min(zs) - 1) > 0.02:\\n            return False\\n    return True', globals()), stair_ok())[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj/crates')",
+      "for i in range(1, 11):",
+      "    b = g.node('box%d' % i)",
+      "    b.parm('sizey').set(0.5 * i)",
+      "    b.parm('ty').set(0.25 * i)"
+    ]
+  },
+  {
+    "id": "hda_crate",
+    "mode": "build",
+    "setup": [
+      "import os, shutil",
+      "d = '{EVAL_TMP}/hda_crate'",
+      "shutil.rmtree(d, ignore_errors=True)",
+      "os.makedirs(d, exist_ok=True)"
+    ],
+    "prompt": "Make a small digital asset: a SOP asset with operator name crate_tool, saved to {EVAL_TMP}/hda_crate/crate.hda. It has one float parameter named size (default 1) and outputs a cube whose edge length equals size. Save the asset file there, and leave one instance of it in /obj with the cube as the displayed geometry.",
+    "checks": [
+      {
+        "name": "the asset file exists and builds a cube of the requested size",
+        "expr": "(exec(\"def hda_probe():\\n    import os\\n    path = '{EVAL_TMP}/hda_crate/crate.hda'\\n    if not os.path.exists(path) or os.path.getsize(path) < 200:\\n        return False\\n    defs = [d for d in hou.hda.definitionsInFile(path) if d.nodeTypeCategory().name() == 'Sop'\\n            and 'crate_tool' in d.nodeTypeName()]\\n    if not defs:\\n        return False\\n    hou.hda.installFile(path)\\n    g = hou.node('/obj').createNode('geo', 'zz_hda_probe')\\n    try:\\n        n = g.createNode(defs[0].nodeTypeName())\\n        out = []\\n        for size in (1.0, 3.0):\\n            n.parm('size').set(size)\\n            n.setDisplayFlag(True)\\n            out.append(list(n.geometry().boundingBox().sizevec()))\\n        return all(abs(v - 1.0) < 0.05 for v in out[0]) and all(abs(v - 3.0) < 0.05 for v in out[1])\\n    finally:\\n        g.destroy()\", globals()), hda_probe())[1]"
+      },
+      {
+        "name": "an instance of it is displayed in /obj",
+        "expr": "points() >= 8 and any('crate_tool' in t for t in types())"
+      }
+    ],
+    "solution": [
+      "f = '{EVAL_TMP}/hda_crate/crate.hda'",
+      "g = hou.node('/obj').createNode('geo', 'crate_holder')",
+      "sn = g.createNode('subnet', 'crate_tool')",
+      "b = sn.createNode('box')",
+      "b.setDisplayFlag(True)",
+      "b.setRenderFlag(True)",
+      "asset = sn.createDigitalAsset(name='crate_tool', hda_file_name=f, description='Crate Tool', min_num_inputs=0, max_num_inputs=0)",
+      "d = asset.type().definition()",
+      "ptg = d.parmTemplateGroup()",
+      "ptg.append(hou.FloatParmTemplate('size', 'Size', 1, default_value=(1.0,), min=0.01, max=10))",
+      "d.setParmTemplateGroup(ptg)",
+      "inner = asset.node('box1')",
+      "for p in ('sizex', 'sizey', 'sizez'):",
+      "    inner.parm(p).setExpression('ch(\"../size\")')",
+      "d.updateFromNode(asset)",
+      "asset.matchCurrentDefinition()",
+      "asset.setDisplayFlag(True)",
+      "asset.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "terrain_heightfield",
+    "mode": "build",
+    "prompt": "Create a terrain in /obj as a heightfield (keep it as a heightfield, do not convert it to polygons): 100 by 100 meters, one sample per meter (so at least 100 by 100 samples), shaped by noise into hills so the highest point is at least 10 meters above the lowest. Make it the displayed geometry.",
+    "checks": [
+      {
+        "name": "100 by 100 meters",
+        "expr": "near(bbox()[0], 100, 0.05) and near(bbox()[2], 100, 0.05)"
+      },
+      {
+        "name": "at least 100 by 100 samples",
+        "expr": "(exec(\"def height_volume():\\n    return next(p for g in shown() for p in g.prims()\\n                if isinstance(p, hou.Volume) and p.attribValue('name') == 'height')\", globals()), all(r >= 100 for r in height_volume().resolution()[:2]))[1]"
+      },
+      {
+        "name": "hills at least 10 m high",
+        "expr": "(exec(\"def height_volume():\\n    return next(p for g in shown() for p in g.prims()\\n                if isinstance(p, hou.Volume) and p.attribValue('name') == 'height')\", globals()), (lambda v: v.volumeMax() - v.volumeMin() >= 10)(height_volume()))[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'terrain')",
+      "hf = g.createNode('heightfield')",
+      "hf.parmTuple('size').set((100, 100))",
+      "hf.parm('gridspacing').set(1.0)",
+      "n = g.createNode('heightfield_noise')",
+      "n.setInput(0, hf)",
+      "n.parm('amp').set(60)",
+      "n.parm('elementsize').set(40)",
+      "n.setDisplayFlag(True)",
+      "n.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "sim_particles",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      12,
+      4
+    ],
+    "prompt": "Make a particle simulation: a single point at (0, 5, 0) emits 100 particles per frame, they are born with no initial speed, and gravity pulls them down. Make the simulated particles the displayed geometry.",
+    "checks": [
+      {
+        "name": "about 100 particles per frame (frame 12)",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), 900 <= points() <= 1500)[1])[1]"
+      },
+      {
+        "name": "they are falling (average height below the emitter)",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), points() > 0 and centroid()[1] < 4.9)[1])[1]"
+      },
+      {
+        "name": "the oldest ones have dropped more than half a unit",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), _box().minvec()[1])[1] < 4.5)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'emitter')",
+      "a = g.createNode('add')",
+      "a.parm('points').set(1)",
+      "a.parmTuple('pt0').set((0, 5, 0))",
+      "dn = hou.node('/obj').createNode('dopnet', 'particle_sim')",
+      "po = dn.createNode('popobject')",
+      "ps = dn.createNode('popsolver::2.0')",
+      "src = dn.createNode('popsource::2.0')",
+      "gr = dn.createNode('gravity')",
+      "ps.setInput(0, po)",
+      "ps.setInput(1, src)",
+      "src.parm('soppath').set(a.path())",
+      "src.parm('emittype').set(2)",
+      "src.parm('constantrate').set(2400)",
+      "gr.setInput(0, ps)",
+      "mg = dn.createNode('merge')",
+      "mg.setInput(0, gr)",
+      "mg.setDisplayFlag(True)",
+      "dn.setDisplayFlag(True)",
+      "imp = g.createNode('dopimport')",
+      "imp.parm('doppath').set(dn.path())",
+      "imp.parm('objpattern').set('popobject1')",
+      "imp.setDisplayFlag(True)",
+      "imp.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "sim_pyro",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      12,
+      4
+    ],
+    "prompt": "Create a small pyro simulation: hot burning gas rising from a sphere of radius 0.3 at the origin. Use coarse voxels (0.1 or larger) so it cooks in seconds. Make the simulated pyro the displayed geometry. By frame 12 it must contain smoke density and temperature.",
+    "checks": [
+      {
+        "name": "there is density at frame 12",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), volume_max('density'))[1] > 0.1)[1]"
+      },
+      {
+        "name": "there is temperature at frame 12",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), volume_max('temperature'))[1] > 0.1)[1]"
+      },
+      {
+        "name": "it rose above the source",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), _box().maxvec()[1])[1] > 0.8)[1]"
+      },
+      {
+        "name": "the voxels are coarse",
+        "expr": "(exec(\"def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f\\n\\ndef pyro_voxel():\\n    return min(min(p.voxelSize()) for g in shown() for p in g.prims()\\n               if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density')\", globals()), (sim_to(12), pyro_voxel())[1] >= 0.05)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'fire')",
+      "sp = g.createNode('sphere')",
+      "sp.parmTuple('rad').set((0.3, 0.3, 0.3))",
+      "sp.parm('type').set('poly')",
+      "sp.parm('freq').set(4)",
+      "ps = g.createNode('pyrosource')",
+      "ps.setInput(0, sp)",
+      "ps.parm('attributes').set(2)",
+      "ps.parm('attribute1').set('density')",
+      "ps.parm('attribute2').set('temperature')",
+      "ps.parm('mode').set(2)",
+      "ps.parm('particlesep').set(0.05)",
+      "vr = g.createNode('volumerasterizeattributes')",
+      "vr.setInput(0, ps)",
+      "vr.parm('attributes').set('density temperature')",
+      "sv = g.createNode('pyrosolver')",
+      "sv.setInput(0, vr)",
+      "sv.parm('divsize').set(0.1)",
+      "sv.setDisplayFlag(True)",
+      "sv.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "sim_rbd_two_bodies",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      60,
+      12
+    ],
+    "prompt": "Rigid body simulation: a 1 unit box falls from a height of 4 (its centre at y = 4, x = -1.5) and a sphere of radius 0.5 falls from y = 3 (x = 1.5), both onto a static ground plane at y = 0, 20 by 20 units. Make the simulated box and sphere the displayed geometry (not the ground). By frame 72 they must both be resting on the ground.",
+    "checks": [
+      {
+        "name": "the bodies start high",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(1), _box().maxvec()[1])[1] > 3.4)[1]"
+      },
+      {
+        "name": "they have landed by frame 72 (nothing above 1.5)",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(72), _box().maxvec()[1])[1] < 1.5)[1]"
+      },
+      {
+        "name": "nothing fell through the ground",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(72), _box().minvec()[1])[1] > -0.45)[1]"
+      },
+      {
+        "name": "the two bodies are still apart",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(72), bbox()[0])[1] > 2.0)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'bodies')",
+      "box = g.createNode('box')",
+      "box.parmTuple('t').set((-1.5, 4, 0))",
+      "sph = g.createNode('sphere')",
+      "sph.parm('type').set('poly')",
+      "sph.parm('freq').set(4)",
+      "sph.parmTuple('rad').set((0.5, 0.5, 0.5))",
+      "sph.parmTuple('t').set((1.5, 3, 0))",
+      "mg = g.createNode('merge')",
+      "mg.setInput(0, box)",
+      "mg.setInput(1, sph)",
+      "cf = g.createNode('rbdconfigure')",
+      "cf.setInput(0, mg)",
+      "gr = g.createNode('grid')",
+      "gr.parmTuple('size').set((20, 20))",
+      "sv = g.createNode('rbdbulletsolver')",
+      "sv.setInput(0, cf, 0)",
+      "sv.setInput(3, gr)",
+      "sv.setDisplayFlag(True)",
+      "sv.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "sim_vellum_cloth",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      24,
+      8
+    ],
+    "prompt": "Vellum cloth: a 2 by 2 square sheet of cloth, 21 by 21 points, lying flat at y = 2, pinned at its four corners so the corners stay exactly where they are while the rest sags under gravity. Make the simulated cloth the displayed geometry. By frame 24 the sag must be clearly visible.",
+    "checks": [
+      {
+        "name": "the sheet has 21 by 21 points",
+        "expr": "points() == 441"
+      },
+      {
+        "name": "the cloth is still 2 by 2",
+        "expr": "near(bbox()[0], 2.0, 0.1) and near(bbox()[2], 2.0, 0.1)"
+      },
+      {
+        "name": "the corners are pinned (highest point stays at y = 2)",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(24), _box().maxvec()[1])[1] > 1.97)[1]"
+      },
+      {
+        "name": "the middle sags by more than 0.15",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(24), _box().minvec()[1])[1] < 1.85)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'cloth')",
+      "gr = g.createNode('grid')",
+      "gr.parmTuple('size').set((2, 2))",
+      "gr.parm('rows').set(21)",
+      "gr.parm('cols').set(21)",
+      "gr.parmTuple('t').set((0, 2, 0))",
+      "w = g.createNode('attribwrangle')",
+      "w.setInput(0, gr)",
+      "w.parm('snippet').set('if (abs(abs(@P.x) - 1) < 0.01 && abs(abs(@P.z) - 1) < 0.01) i@stopped = 1;')",
+      "vc = g.createNode('vellumconstraints')",
+      "vc.setInput(0, w)",
+      "sv = g.createNode('vellumsolver')",
+      "sv.setInput(0, vc, 0)",
+      "sv.setInput(1, vc, 1)",
+      "sv.setDisplayFlag(True)",
+      "sv.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "sim_flip_drop",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      12,
+      4
+    ],
+    "prompt": "Tiny FLIP fluid simulation: a 0.6 unit cube of water, centred at y = 2, falls inside a 3 by 3 by 3 tank whose floor is at y = 0. Use a coarse particle separation of 0.1 so it cooks in seconds. Make the simulated particles the displayed geometry. At frame 12 the water must be falling.",
+    "checks": [
+      {
+        "name": "there are particles at frame 12",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), points())[1] > 100)[1]"
+      },
+      {
+        "name": "the water is falling (fastest particle moves down faster than 1 unit/s)",
+        "expr": "(exec('def sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n    return f', globals()), (sim_to(12), min(min(g.pointFloatAttribValues('v')[1::3]) for g in shown()))[1] < -1.0)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'water')",
+      "fc = g.createNode('flipcontainer')",
+      "fc.parm('particlesep').set(0.1)",
+      "fc.parmTuple('size').set((3, 3, 3))",
+      "fc.parmTuple('t').set((0, 1.5, 0))",
+      "bx = g.createNode('box')",
+      "bx.parmTuple('size').set((0.6, 0.6, 0.6))",
+      "bx.parmTuple('t').set((0, 2, 0))",
+      "fb = g.createNode('flipboundary')",
+      "for i in range(3):",
+      "    fb.setInput(i, fc, i)",
+      "fb.setInput(3, bx)",
+      "fb.parm('type').set('source')",
+      "fb.parm('boundarytype').set('none')",
+      "sv = g.createNode('flipsolver')",
+      "sv.parm('particlesep').set(0.1)",
+      "for i in range(3):",
+      "    sv.setInput(i, fb, i)",
+      "sv.setDisplayFlag(True)",
+      "sv.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "solaris_import_sop",
+    "mode": "build",
+    "prompt": "Build a torus in SOPs with 16 rows and 32 columns (512 points), then bring it into Solaris so that the stage in /stage (its last node carrying the display flag) has the torus as a mesh at the prim path /world/donut (the mesh may be that prim or sit below it).",
+    "checks": [
+      {
+        "name": "no LOP node has an error",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\", globals()), stage_clean())[1]"
+      },
+      {
+        "name": "/world/donut holds a 512 point mesh",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef donut_points():\\n    p = stg().GetPrimAtPath('/world/donut')\\n    if not p.IsValid():\\n        return -1\\n    return max([len(UsdGeom.Mesh(q).GetPointsAttr().Get() or []) for q in Usd.PrimRange(p) if q.IsA(UsdGeom.Mesh)] or [0])\", globals()), donut_points() == 512)[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'donut_src')",
+      "t = g.createNode('torus')",
+      "t.parm('rows').set(16)",
+      "t.parm('cols').set(32)",
+      "t.setDisplayFlag(True)",
+      "t.setRenderFlag(True)",
+      "si = hou.node('/stage').createNode('sopimport', 'donut')",
+      "si.parm('soppath').set(t.path())",
+      "si.parm('pathprefix').set('/world/donut')",
+      "si.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "solaris_lights",
+    "mode": "build",
+    "prompt": "In /stage build a lighting setup, with the last node carrying the display flag: a rect light at the prim path /lights/key that is 2 wide and 1 tall, intensity 5, positioned 4 units above the origin; a distant light at /lights/sun with intensity 3; and a dome light somewhere under /lights.",
+    "checks": [
+      {
+        "name": "no LOP node has an error",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\", globals()), stage_clean())[1]"
+      },
+      {
+        "name": "the key is a rect light and the sun a distant light",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef prim(path):\\n    p = stg().GetPrimAtPath(path)\\n    return p if p.IsValid() else None\\ndef val(p, name):\\n    return p.GetAttribute(name).Get()\\ndef lights_ok():\\n    key, sun = prim('/lights/key'), prim('/lights/sun')\\n    if key is None or sun is None:\\n        return False\\n    return key.GetTypeName() == 'RectLight' and sun.GetTypeName() == 'DistantLight'\\ndef key_ok():\\n    k = prim('/lights/key')\\n    t = UsdGeom.Xformable(k).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()\\n    return (abs(val(k, 'inputs:intensity') - 5) < 1e-3 and abs(val(k, 'inputs:width') - 2) < 1e-3\\n            and abs(val(k, 'inputs:height') - 1) < 1e-3 and abs(t[1] - 4) < 1e-3)\\ndef dome_ok():\\n    return any(p.GetTypeName().startswith('DomeLight') and str(p.GetPath()).startswith('/lights/')\\n               for p in stg().Traverse())\", globals()), lights_ok())[1]"
+      },
+      {
+        "name": "key: intensity 5, 2 by 1, 4 units up",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef prim(path):\\n    p = stg().GetPrimAtPath(path)\\n    return p if p.IsValid() else None\\ndef val(p, name):\\n    return p.GetAttribute(name).Get()\\ndef lights_ok():\\n    key, sun = prim('/lights/key'), prim('/lights/sun')\\n    if key is None or sun is None:\\n        return False\\n    return key.GetTypeName() == 'RectLight' and sun.GetTypeName() == 'DistantLight'\\ndef key_ok():\\n    k = prim('/lights/key')\\n    t = UsdGeom.Xformable(k).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()\\n    return (abs(val(k, 'inputs:intensity') - 5) < 1e-3 and abs(val(k, 'inputs:width') - 2) < 1e-3\\n            and abs(val(k, 'inputs:height') - 1) < 1e-3 and abs(t[1] - 4) < 1e-3)\\ndef dome_ok():\\n    return any(p.GetTypeName().startswith('DomeLight') and str(p.GetPath()).startswith('/lights/')\\n               for p in stg().Traverse())\", globals()), key_ok())[1]"
+      },
+      {
+        "name": "sun intensity is 3",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef prim(path):\\n    p = stg().GetPrimAtPath(path)\\n    return p if p.IsValid() else None\\ndef val(p, name):\\n    return p.GetAttribute(name).Get()\\ndef lights_ok():\\n    key, sun = prim('/lights/key'), prim('/lights/sun')\\n    if key is None or sun is None:\\n        return False\\n    return key.GetTypeName() == 'RectLight' and sun.GetTypeName() == 'DistantLight'\\ndef key_ok():\\n    k = prim('/lights/key')\\n    t = UsdGeom.Xformable(k).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()\\n    return (abs(val(k, 'inputs:intensity') - 5) < 1e-3 and abs(val(k, 'inputs:width') - 2) < 1e-3\\n            and abs(val(k, 'inputs:height') - 1) < 1e-3 and abs(t[1] - 4) < 1e-3)\\ndef dome_ok():\\n    return any(p.GetTypeName().startswith('DomeLight') and str(p.GetPath()).startswith('/lights/')\\n               for p in stg().Traverse())\", globals()), abs(val(prim('/lights/sun'), 'inputs:intensity') - 3) < 1e-3)[1]"
+      },
+      {
+        "name": "a dome light exists under /lights",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef prim(path):\\n    p = stg().GetPrimAtPath(path)\\n    return p if p.IsValid() else None\\ndef val(p, name):\\n    return p.GetAttribute(name).Get()\\ndef lights_ok():\\n    key, sun = prim('/lights/key'), prim('/lights/sun')\\n    if key is None or sun is None:\\n        return False\\n    return key.GetTypeName() == 'RectLight' and sun.GetTypeName() == 'DistantLight'\\ndef key_ok():\\n    k = prim('/lights/key')\\n    t = UsdGeom.Xformable(k).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()\\n    return (abs(val(k, 'inputs:intensity') - 5) < 1e-3 and abs(val(k, 'inputs:width') - 2) < 1e-3\\n            and abs(val(k, 'inputs:height') - 1) < 1e-3 and abs(t[1] - 4) < 1e-3)\\ndef dome_ok():\\n    return any(p.GetTypeName().startswith('DomeLight') and str(p.GetPath()).startswith('/lights/')\\n               for p in stg().Traverse())\", globals()), dome_ok())[1]"
+      }
+    ],
+    "solution": [
+      "def setp(n, base, v):",
+      "    for p in n.parms():",
+      "        if p.name().startswith('xn__inputs' + base + '_') and 'control' not in p.name():",
+      "            p.set(v)",
+      "            return",
+      "    raise KeyError(base)",
+      "stage = hou.node('/stage')",
+      "key = stage.createNode('light::2.0', 'key')",
+      "key.parm('primpath').set('/lights/key')",
+      "key.parm('lighttype').set('UsdLuxRectLight')",
+      "setp(key, 'intensity', 5)",
+      "setp(key, 'width', 2)",
+      "setp(key, 'height', 1)",
+      "key.parm('ty').set(4)",
+      "sun = stage.createNode('light::2.0', 'sun')",
+      "sun.setInput(0, key)",
+      "sun.parm('primpath').set('/lights/sun')",
+      "sun.parm('lighttype').set('UsdLuxDistantLight')",
+      "setp(sun, 'intensity', 3)",
+      "dome = stage.createNode('domelight::3.0', 'dome')",
+      "dome.setInput(0, sun)",
+      "dome.parm('primpath').set('/lights/dome')",
+      "dome.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "karma_material",
+    "mode": "build",
+    "prompt": "In /stage make a USD sphere at the prim path /world/ball and give it a MaterialX standard-surface material named red_metal: base colour pure red (1, 0, 0) and metalness 1. The material must be bound to the sphere. The last node carries the display flag.",
+    "checks": [
+      {
+        "name": "no LOP node has an error",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\", globals()), stage_clean())[1]"
+      },
+      {
+        "name": "the ball exists",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\", globals()), stg().GetPrimAtPath('/world/ball').IsValid())[1]"
+      },
+      {
+        "name": "the ball is bound to a red metallic material called red_metal",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef bound_material():\\n    ball = stg().GetPrimAtPath('/world/ball')\\n    if not ball.IsValid():\\n        return None\\n    m = UsdShade.MaterialBindingAPI(ball).ComputeBoundMaterial()[0]\\n    return m.GetPrim() if m else None\\ndef shader_values():\\n    m = bound_material()\\n    out = {}\\n    for q in Usd.PrimRange(m):\\n        if q.IsA(UsdShade.Shader):\\n            for a in q.GetAttributes():\\n                out[a.GetName()] = a.Get()\\n    return out\\ndef mat_ok():\\n    m = bound_material()\\n    if m is None or m.GetName() != 'red_metal':\\n        return False\\n    v = shader_values()\\n    col = next((v[k] for k in ('inputs:base_color', 'inputs:diffuseColor', 'inputs:diffuse_color') if k in v), None)\\n    met = next((v[k] for k in ('inputs:metalness', 'inputs:metallic') if k in v), None)\\n    return (col is not None and met is not None and col[0] > 0.9 and col[1] < 0.1 and col[2] < 0.1 and met > 0.9)\", globals()), mat_ok())[1]"
+      },
+      {
+        "name": "the material uses a MaterialX standard surface",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\ndef bound_material():\\n    ball = stg().GetPrimAtPath('/world/ball')\\n    if not ball.IsValid():\\n        return None\\n    m = UsdShade.MaterialBindingAPI(ball).ComputeBoundMaterial()[0]\\n    return m.GetPrim() if m else None\\ndef shader_values():\\n    m = bound_material()\\n    out = {}\\n    for q in Usd.PrimRange(m):\\n        if q.IsA(UsdShade.Shader):\\n            for a in q.GetAttributes():\\n                out[a.GetName()] = a.Get()\\n    return out\\ndef mat_ok():\\n    m = bound_material()\\n    if m is None or m.GetName() != 'red_metal':\\n        return False\\n    v = shader_values()\\n    col = next((v[k] for k in ('inputs:base_color', 'inputs:diffuseColor', 'inputs:diffuse_color') if k in v), None)\\n    met = next((v[k] for k in ('inputs:metalness', 'inputs:metallic') if k in v), None)\\n    return (col is not None and met is not None and col[0] > 0.9 and col[1] < 0.1 and col[2] < 0.1 and met > 0.9)\", globals()), any(a.Get() and 'standard_surface' in str(a.Get()) for q in Usd.PrimRange(bound_material()) for a in q.GetAttributes() if a.GetName() == 'info:id'))[1]"
+      }
+    ],
+    "solution": [
+      "stage = hou.node('/stage')",
+      "sp = stage.createNode('sphere', 'ball')",
+      "sp.parm('primpath').set('/world/ball')",
+      "ml = stage.createNode('materiallibrary', 'mats')",
+      "ml.setInput(0, sp)",
+      "ml.parm('matpathprefix').set('/materials/')",
+      "mat = ml.createNode('mtlxstandard_surface', 'red_metal')",
+      "mat.parmTuple('base_color').set((1, 0, 0))",
+      "mat.parm('metalness').set(1)",
+      "ml.parm('materials').set(1)",
+      "ml.parm('matnode1').set('red_metal')",
+      "ml.parm('matpath1').set('red_metal')",
+      "ml.parm('assign1').set(1)",
+      "ml.parm('geopath1').set('/world/ball')",
+      "ml.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "karma_render_settings",
+    "mode": "build",
+    "setup": [
+      "c = hou.node('/stage').createNode('camera', 'cam')",
+      "c.parm('primpath').set('/cameras/cam')",
+      "c.setDisplayFlag(True)"
+    ],
+    "prompt": "In /stage there is a camera at /cameras/cam. Add Karma render settings that use that camera: resolution 1280 by 720, 64 path-traced samples, and besides the beauty image two more render variables (AOVs) that are actually part of the render product: depth and normal. The last node carries the display flag. Do not render anything.",
+    "checks": [
+      {
+        "name": "no LOP node has an error",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\", globals()), stage_clean())[1]"
+      },
+      {
+        "name": "a render settings prim exists",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), settings() is not None)[1]"
+      },
+      {
+        "name": "resolution is 1280 by 720",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), tuple(settings().GetAttribute('resolution').Get()) == (1280, 720))[1]"
+      },
+      {
+        "name": "64 path traced samples",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), settings().GetAttribute('karma:global:pathtracedsamples').Get() == 64)[1]"
+      },
+      {
+        "name": "it uses /cameras/cam",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), [str(t) for t in settings().GetRelationship('camera').GetTargets()] == ['/cameras/cam'])[1]"
+      },
+      {
+        "name": "a depth AOV is in a render product",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), has_depth())[1]"
+      },
+      {
+        "name": "a normal AOV is in a render product",
+        "expr": "(exec(\"from pxr import Usd, UsdGeom, UsdShade, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\n\\nimport re\\ndef settings():\\n    return next((p for p in stg().Traverse() if p.GetTypeName() == 'RenderSettings'), None)\\ndef used_vars():\\n    out = []\\n    for p in stg().Traverse():\\n        if p.GetTypeName() == 'RenderProduct':\\n            for t in p.GetRelationship('orderedVars').GetTargets():\\n                v = stg().GetPrimAtPath(t)\\n                if v.IsValid():\\n                    out.append((v.GetName().lower(), str(v.GetAttribute('sourceName').Get()).lower()))\\n    return out\\ndef has_depth():\\n    return any(re.search(r'depth|pz|(^|:)z$', n) or re.search(r'depth|pz|(^|:)z$', s) for n, s in used_vars())\\ndef has_normal():\\n    return any(re.search(r'normal', n) or re.search(r'normal|hitn(g)?$|(^|:)n$', s) for n, s in used_vars())\", globals()), has_normal())[1]"
+      }
+    ],
+    "solution": [
+      "stage = hou.node('/stage')",
+      "cam = stage.node('cam')",
+      "rv = stage.createNode('karmastandardrendervars::2.0', 'aovs')",
+      "rv.setInput(0, cam)",
+      "rv.parm('hitPz').set(1)",
+      "rv.parm('hitN').set(1)",
+      "rs = stage.createNode('karmarendersettings', 'settings')",
+      "rs.setInput(0, rv)",
+      "rs.parm('camera').set('/cameras/cam')",
+      "rs.parm('res_mode').set('manual')",
+      "for n, v in (('resolutionx', 1280), ('resolutiony', 720)):",
+      "    p = rs.parm(n)",
+      "    p.lock(False)",
+      "    p.deleteAllKeyframes()",
+      "    p.set(v)",
+      "rs.parm('pathtracedsamples').set(64)",
+      "rs.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "cop_checker",
+    "mode": "build",
+    "prompt": "In /obj create a Copernicus (COP) network named texture whose displayed node outputs a 256 by 256 black and white checkerboard texture with 8 squares across and 8 down (so each square is 32 pixels).",
+    "checks": [
+      {
+        "name": "the network exists and its displayed node has no errors",
+        "expr": "hou.node('/obj/texture') is not None and not [c for c in hou.node('/obj/texture').children() if c.errors()]"
+      },
+      {
+        "name": "the output is 256 by 256",
+        "expr": "(exec(\"def cop_layer():\\n    n = [c for c in hou.node('/obj/texture').children() if c.isDisplayFlagSet()][0]\\n    return n.layer(0)\\ndef px(L, x, y):\\n    v = L.bufferIndex(x, y)\\n    return sum(v) / len(v) if hasattr(v, '__len__') else v\\ndef cop_pattern():\\n    L = cop_layer()\\n    s = [px(L, 16, 16), px(L, 48, 16), px(L, 16, 48), px(L, 48, 48), px(L, 240, 16), px(L, 208, 16)]\\n    a, b, c, d, e, f = s\\n    return (abs(a - b) > 0.7 and abs(a - c) > 0.7 and abs(a - d) < 0.1 and abs(b - c) < 0.1\\n            and abs(a - e) > 0.7 and abs(a - f) < 0.1 and min(s) < 0.15 and max(s) > 0.85)\", globals()), tuple(cop_layer().bufferResolution()) == (256, 256))[1]"
+      },
+      {
+        "name": "8 by 8 black and white squares",
+        "expr": "(exec(\"def cop_layer():\\n    n = [c for c in hou.node('/obj/texture').children() if c.isDisplayFlagSet()][0]\\n    return n.layer(0)\\ndef px(L, x, y):\\n    v = L.bufferIndex(x, y)\\n    return sum(v) / len(v) if hasattr(v, '__len__') else v\\ndef cop_pattern():\\n    L = cop_layer()\\n    s = [px(L, 16, 16), px(L, 48, 16), px(L, 16, 48), px(L, 48, 48), px(L, 240, 16), px(L, 208, 16)]\\n    a, b, c, d, e, f = s\\n    return (abs(a - b) > 0.7 and abs(a - c) > 0.7 and abs(a - d) < 0.1 and abs(b - c) < 0.1\\n            and abs(a - e) > 0.7 and abs(a - f) < 0.1 and min(s) < 0.15 and max(s) > 0.85)\", globals()), cop_pattern())[1]"
+      }
+    ],
+    "solution": [
+      "cn = hou.node('/obj').createNode('copnet', 'texture')",
+      "ck = cn.createNode('checkerboard')",
+      "ck.parm('rows').set(8)",
+      "ck.parm('cols').set(8)",
+      "rs = cn.createNode('resample')",
+      "rs.setInput(0, ck)",
+      "rs.parm('basesize').set(0)",
+      "rs.parm('sizecontrol').set(0)",
+      "rs.parm('resolution1').set(256)",
+      "rs.parm('resolution2').set(256)",
+      "rs.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "anim_bounce",
+    "mode": "build",
+    "prompt": "Make a sphere of radius 0.5 as an object named ball in /obj and animate it with keyframes: its height (the world y of the ball) is 0 at frame 1, 4 at frame 12 and back to 0 at frame 24, moving smoothly in between. Make the ball the displayed geometry.",
+    "checks": [
+      {
+        "name": "the ball is a sphere of radius 0.5",
+        "expr": "near(bbox()[0], 1.0) and near(bbox()[1], 1.0) and points() >= 1"
+      },
+      {
+        "name": "height is 0 at 1, 4 at 12, 0 at 24 and in between at frame 6",
+        "expr": "(exec(\"def wy(f):\\n    hou.setFrame(f)\\n    n = hou.node('/obj/ball')\\n    return (n.displayNode().geometry().boundingBox().center() * n.worldTransform())[1]\\ndef bounce_ok():\\n    a, b, c, m = wy(1), wy(12), wy(24), wy(6)\\n    return abs(a) < 0.05 and abs(b - 4) < 0.1 and abs(c) < 0.05 and 0.2 < m < 3.9\", globals()), bounce_ok())[1]"
+      },
+      {
+        "name": "something is animated",
+        "expr": "any(p.isTimeDependent() for n in [hou.node('/obj/ball')] + list(hou.node('/obj/ball').allSubChildren()) for p in n.parms())"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'ball')",
+      "s = g.createNode('sphere')",
+      "s.parm('type').set('poly')",
+      "s.parm('freq').set(4)",
+      "s.parmTuple('rad').set((0.5, 0.5, 0.5))",
+      "s.setDisplayFlag(True)",
+      "s.setRenderFlag(True)",
+      "p = g.parm('ty')",
+      "for f, v in ((1, 0), (12, 4), (24, 0)):",
+      "    k = hou.Keyframe()",
+      "    k.setFrame(f)",
+      "    k.setValue(v)",
+      "    p.setKeyframe(k)"
+    ]
+  },
+  {
+    "id": "kinefx_chain",
+    "mode": "build",
+    "prompt": "Build a KineFX skeleton in /obj: a chain of 5 joints stacked straight up 0.5 apart, the lowest joint at the origin, each joint connected to the one below it. Name the joints hip, spine1, spine2, neck, head from bottom to top. It has to be a real rig skeleton, so every joint has a name and a transform attribute. Make it the displayed geometry.",
+    "checks": [
+      {
+        "name": "5 joints, 2 units tall",
+        "expr": "points() == 5 and near(bbox()[1], 2.0)"
+      },
+      {
+        "name": "joints have name and transform attributes",
+        "expr": "attrib('name') and attrib('transform')"
+      },
+      {
+        "name": "names run hip to head going up and the joints are chained",
+        "expr": "(exec(\"def chain_ok():\\n    g = shown()[0]\\n    pts = sorted(g.points(), key=lambda p: p.position()[1])\\n    if [p.attribValue('name') for p in pts] != ['hip', 'spine1', 'spine2', 'neck', 'head']:\\n        return False\\n    edges = set()\\n    for pr in g.prims():\\n        ids = [v.point().number() for v in pr.vertices()]\\n        edges |= {frozenset(e) for e in zip(ids, ids[1:])}\\n    return all(frozenset((pts[i].number(), pts[i + 1].number())) in edges for i in range(4))\", globals()), chain_ok())[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'rig')",
+      "ln = g.createNode('line')",
+      "ln.parm('points').set(5)",
+      "ln.parm('dist').set(2)",
+      "ln.parmTuple('dir').set((0, 1, 0))",
+      "w = g.createNode('attribwrangle')",
+      "w.setInput(0, ln)",
+      "w.parm('snippet').set('string n[] = {\"hip\", \"spine1\", \"spine2\", \"neck\", \"head\"}; s@name = n[@ptnum]; matrix m = ident(); translate(m, @P); 4@transform = m;')",
+      "w.setDisplayFlag(True)",
+      "w.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "export_alembic",
+    "mode": "build",
+    "setup": [
+      "import os, shutil",
+      "d = '{EVAL_TMP}/export_alembic'",
+      "shutil.rmtree(d, ignore_errors=True)",
+      "os.makedirs(d, exist_ok=True)"
+    ],
+    "prompt": "Make a cylinder (radius 0.5, 1 tall, polygons) in /obj and animate it so it rises 2 units between frame 1 and frame 24. Export frames 1 to 24 as an Alembic file to {EVAL_TMP}/export_alembic/pillar.abc.",
+    "checks": [
+      {
+        "name": "the file exists, covers about one second, and the cylinder moves up by about 2",
+        "expr": "(exec(\"def abc_ok():\\n    import os\\n    import _alembic_hom_extensions as abc\\n    path = '{EVAL_TMP}/export_alembic/pillar.abc'\\n    if not os.path.exists(path) or os.path.getsize(path) < 2000:\\n        return False\\n    t0, t1 = abc.alembicTimeRange(path)\\n    if not 0.8 <= t1 - t0 <= 1.2:\\n        return False\\n    g = hou.node('/obj').createNode('geo', 'zz_abc_probe')\\n    try:\\n        a = g.createNode('alembic')\\n        a.parm('fileName').set(path)\\n        ys = []\\n        for f in (1, 24):\\n            hou.setFrame(f)\\n            ys.append(a.geometry().boundingBox().minvec()[1])\\n        hou.setFrame(1)\\n        return ys[1] - ys[0] > 1.5\\n    finally:\\n        g.destroy()\", globals()), abc_ok())[1]"
+      }
+    ],
+    "solution": [
+      "import os",
+      "g = hou.node('/obj').createNode('geo', 'pillar')",
+      "t = g.createNode('tube')",
+      "t.parm('type').set('poly')",
+      "t.parm('rad1').set(0.5)",
+      "t.parm('rad2').set(0.5)",
+      "t.parm('height').set(1)",
+      "t.setDisplayFlag(True)",
+      "t.setRenderFlag(True)",
+      "p = g.parm('ty')",
+      "for f, v in ((1, 0), (24, 2)):",
+      "    k = hou.Keyframe()",
+      "    k.setFrame(f)",
+      "    k.setValue(v)",
+      "    p.setKeyframe(k)",
+      "r = hou.node('/out').createNode('alembic')",
+      "r.parm('filename').set('{EVAL_TMP}/export_alembic/pillar.abc')",
+      "r.parm('objects').set('/obj/pillar')",
+      "r.parm('trange').set(1)",
+      "r.parm('f1').deleteAllKeyframes()",
+      "r.parm('f2').deleteAllKeyframes()",
+      "r.parm('f1').set(1)",
+      "r.parm('f2').set(24)",
+      "r.parm('execute').pressButton()"
+    ]
+  },
+  {
+    "id": "export_usd",
+    "mode": "build",
+    "setup": [
+      "import os, shutil",
+      "d = '{EVAL_TMP}/export_usd'",
+      "shutil.rmtree(d, ignore_errors=True)",
+      "os.makedirs(d, exist_ok=True)"
+    ],
+    "prompt": "Make a flat grid in /obj, 4 by 4 units with 11 by 11 points (121 points), and write it as a USD file to {EVAL_TMP}/export_usd/plane.usd. The file has to contain a mesh with those 121 points.",
+    "checks": [
+      {
+        "name": "the USD file has a 121 point mesh 4 units wide",
+        "expr": "(exec(\"def usd_ok():\\n    import os\\n    from pxr import Usd, UsdGeom\\n    path = '{EVAL_TMP}/export_usd/plane.usd'\\n    if not os.path.exists(path) or os.path.getsize(path) < 300:\\n        return False\\n    st = Usd.Stage.Open(path)\\n    for p in st.Traverse():\\n        if p.IsA(UsdGeom.Mesh):\\n            pts = UsdGeom.Mesh(p).GetPointsAttr().Get()\\n            xs = [q[0] for q in pts]\\n            if len(pts) == 121 and abs(max(xs) - min(xs) - 4) < 0.05:\\n                return True\\n    return False\", globals()), usd_ok())[1]"
+      }
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'plane')",
+      "gr = g.createNode('grid')",
+      "gr.parmTuple('size').set((4, 4))",
+      "gr.parm('rows').set(11)",
+      "gr.parm('cols').set(11)",
+      "gr.setDisplayFlag(True)",
+      "gr.setRenderFlag(True)",
+      "ue = g.createNode('usdexport')",
+      "ue.setInput(0, gr)",
+      "ue.parm('lopoutput').set('{EVAL_TMP}/export_usd/plane.usd')",
+      "ue.parm('execute').pressButton()"
+    ]
+  },
+  {
+    "id": "top_wedge",
+    "mode": "build",
+    "prompt": "Create a TOP network (in /obj or /tasks) that uses a wedge to generate 5 work items, each carrying a float attribute named height, with the values 1, 2, 3, 4 and 5 (one per item). Nothing needs to run beyond the wedge itself.",
+    "checks": [
+      {
+        "name": "a wedge produces 5 work items with height 1 to 5",
+        "expr": "(exec(\"def wedge_values():\\n    out = []\\n    for n in hou.node('/').allSubChildren():\\n        if n.type().name() == 'wedge' and n.type().category().name() == 'Top':\\n            n.cookWorkItems(block=True)\\n            items = n.getPDGNode().workItems\\n            if len(items) == 5:\\n                out.append(sorted(float(w.attribValue('height')) for w in items))\\n    return out\", globals()), any(v == [1.0, 2.0, 3.0, 4.0, 5.0] for v in wedge_values()))[1]"
+      }
+    ],
+    "solution": [
+      "tn = hou.node('/obj').createNode('topnet', 'tasks')",
+      "w = tn.createNode('wedge')",
+      "w.parm('wedgecount').set(5)",
+      "w.parm('wedgeattributes').set(1)",
+      "w.parm('name1').set('height')",
+      "w.parm('wedgetype1').set(0)",
+      "w.parmTuple('floatrange1').set((1, 5))"
+    ]
+  },
+  {
+    "id": "shot_camera_lens",
+    "mode": "build",
+    "setup": [
+      "obj = hou.node('/obj')",
+      "tower = obj.createNode('geo', 'tower')",
+      "box = tower.createNode('box')",
+      "box.parmTuple('size').set((8, 30, 8))",
+      "tower.parm('ty').set(15)",
+      "box.setDisplayFlag(True)",
+      "box.setRenderFlag(True)",
+      "ground = obj.createNode('geo', 'ground')",
+      "grid = ground.createNode('grid')",
+      "grid.parmTuple('size').set((400, 400))",
+      "grid.setDisplayFlag(True)",
+      "grid.setRenderFlag(True)"
+    ],
+    "prompt": "In /obj there is a 30 m tall tower standing on a big ground plane. Add a camera that makes the tower look huge, as if a photographer was standing on the ground in front of it.",
+    "checks": [
+      {
+        "name": "a camera exists",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), len(cams()) >= 1)[1]"
+      },
+      {
+        "name": "lens is wide (16 to 35 mm) or long (85 to 200 mm) for a huge subject",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), any_cam(lens_ok))[1]"
+      },
+      {
+        "name": "wide lens at 1 to 1.6 m from the ground, or a long lens far away",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), any_cam(placement_ok))[1]"
+      },
+      {
+        "name": "f-stop 8 or more, so it is sharp throughout",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), any_cam(lambda c: c.parm('fstop').eval() >= 8))[1]"
+      },
+      {
+        "name": "focus distance matches the real distance to the tower",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), any_cam(focus_ok))[1]"
+      },
+      {
+        "name": "the tower is in view",
+        "expr": "(exec(\"import math\\ndef cams():\\n    return [n for n in hou.node('/obj').allSubChildren() if n.type().name() == 'cam']\\ndef corners():\\n    n = hou.node('/obj/tower')\\n    b = n.displayNode().geometry().boundingBox()\\n    m = n.worldTransform()\\n    pts = [hou.Vector3(x, y, z) * m for x in (b.minvec()[0], b.maxvec()[0])\\n           for y in (b.minvec()[1], b.maxvec()[1]) for z in (b.minvec()[2], b.maxvec()[2])]\\n    return pts\\ndef subject():\\n    pts = corners()\\n    lo = [min(p[i] for p in pts) for i in range(3)]\\n    hi = [max(p[i] for p in pts) for i in range(3)]\\n    return lo, hi\\ndef cam_pos(c):\\n    return c.worldTransform().extractTranslates()\\ndef dist(c, target):\\n    return (cam_pos(c) - hou.Vector3(target)).length()\\ndef distances(c):\\n    lo, hi = subject()\\n    centre = [(lo[i] + hi[i]) / 2 for i in range(3)]\\n    p = cam_pos(c)\\n    nearest = [min(max(p[i], lo[i]), hi[i]) for i in range(3)]\\n    return [dist(c, centre), dist(c, [centre[0], lo[1], centre[2]]), dist(c, nearest)]\\ndef equiv(c):\\n    return 36.0 * c.parm('focal').eval() / c.parm('aperture').eval()\\ndef lens_ok(c):\\n    e = equiv(c)\\n    return 14 <= e <= 38 or 80 <= e <= 210\\ndef placement_ok(c):\\n    e = equiv(c)\\n    if e <= 60:\\n        return 0.9 <= cam_pos(c)[1] <= 1.8\\n    return distances(c)[0] >= 80\\ndef focus_ok(c):\\n    f = c.parm('focus').eval()\\n    return any(abs(f - d) <= 0.12 * d for d in distances(c))\\ndef in_view(c):\\n    lo, hi = subject()\\n    centre = hou.Vector3([(lo[i] + hi[i]) / 2 for i in range(3)])\\n    local = centre * c.worldTransform().inverted()\\n    z = -local[2]\\n    if z <= 0:\\n        return False\\n    half_w = c.parm('aperture').eval() / (2.0 * c.parm('focal').eval())\\n    half_h = half_w * c.parm('resy').eval() / float(c.parm('resx').eval())\\n    return abs(local[0] / z) <= half_w and abs(local[1] / z) <= half_h\\ndef any_cam(test):\\n    return any(test(c) for c in cams())\", globals()), any_cam(in_view))[1]"
+      }
+    ],
+    "solution": [
+      "import math",
+      "cam = hou.node('/obj').createNode('cam', 'tower_cam')",
+      "cam.parmTuple('t').set((0, 1.5, 70))",
+      "cam.parm('lookatpath').set('/obj/tower')",
+      "cam.parm('focal').set(28)",
+      "cam.parm('fstop').set(11)",
+      "cam.parm('focus').set(math.hypot(70, 13.5))"
+    ]
+  },
+  {
+    "id": "shot_golden_hour",
+    "mode": "build",
+    "setup": [
+      "stage = hou.node('/stage')",
+      "ground = stage.createNode('cube', 'ground')",
+      "ground.parm('primpath').set('/world/ground')",
+      "ground.parm('size').set(1)",
+      "ground.parmTuple('s').set((60, 0.2, 60))",
+      "ground.parm('ty').set(-0.1)",
+      "hero = stage.createNode('sphere', 'hero')",
+      "hero.setInput(0, ground)",
+      "hero.parm('primpath').set('/world/hero')",
+      "hero.parm('radius').set(1)",
+      "hero.parm('ty').set(1)",
+      "cam = stage.createNode('camera', 'cam')",
+      "cam.setInput(0, hero)",
+      "cam.parm('primpath').set('/cameras/cam')",
+      "cam.parmTuple('t').set((0, 1.6, 8))",
+      "cam.setDisplayFlag(True)"
+    ],
+    "prompt": "In /stage there is a ground, a sphere at /world/hero and a camera at /cameras/cam. Light the scene as a golden hour exterior with a little haze in the air. The last node carries the display flag. Do not render anything.",
+    "checks": [
+      {
+        "name": "no LOP node has an error",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), stage_clean())[1]"
+      },
+      {
+        "name": "there is a thin fog, well under the default 0.1",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), len(fog_prims()) >= 1 and all(0 < d <= 0.03 for d in fog_density()))[1]"
+      },
+      {
+        "name": "the fog encloses the camera and the subject",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), fog_covers())[1]"
+      },
+      {
+        "name": "the sun is low, under 15 degrees up",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), sun() is not None and 0 <= elevation() < 15)[1]"
+      },
+      {
+        "name": "the sun is to the side or behind, over 45 degrees off the camera axis",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), sun() is not None and off_axis() > 45)[1]"
+      },
+      {
+        "name": "a sky or dome light fills the shadows",
+        "expr": "(exec(\"import math\\nfrom pxr import Usd, UsdGeom, Gf\\ndef stg():\\n    return hou.node('/stage').displayNode().stage()\\ndef stage_clean():\\n    return not [n for n in hou.node('/stage').allSubChildren() if n.errors()]\\ndef xf(p):\\n    return UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())\\ndef num(p, name, default=0.0):\\n    a = p.GetAttribute(name)\\n    v = a.Get() if a else None\\n    return default if v is None else float(v)\\ndef power(p):\\n    return num(p, 'inputs:intensity', 1.0) * 2.0 ** num(p, 'inputs:exposure')\\ndef sun():\\n    suns = [p for p in stg().Traverse() if p.GetTypeName() == 'DistantLight']\\n    return max(suns, key=power) if suns else None\\ndef travel(p):\\n    m = xf(p)\\n    d = Gf.Vec3d(0, 0, -1)\\n    v = m.TransformDir(d)\\n    return v / v.GetLength()\\ndef camera_forward():\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    v = xf(cam).TransformDir(Gf.Vec3d(0, 0, -1))\\n    return v / v.GetLength()\\ndef elevation():\\n    return math.degrees(math.asin(max(-1.0, min(1.0, -travel(sun())[1]))))\\ndef off_axis():\\n    a, b = travel(sun()), camera_forward()\\n    ax, az, bx, bz = a[0], a[2], b[0], b[2]\\n    la, lb = math.hypot(ax, az), math.hypot(bx, bz)\\n    if la < 1e-6 or lb < 1e-6:\\n        return 0.0\\n    return math.degrees(math.acos(max(-1.0, min(1.0, (ax * bx + az * bz) / (la * lb)))))\\ndef fog_prims():\\n    return [p for p in stg().Traverse() if p.GetAttribute('primvars:karma:object:volumeuniformdensity')]\\ndef fog_density():\\n    return [float(p.GetAttribute('primvars:karma:object:volumeuniformdensity').Get()[0]) for p in fog_prims()]\\ndef inside(box, pt):\\n    lo, hi = box.GetMin(), box.GetMax()\\n    return all(lo[i] <= pt[i] <= hi[i] for i in range(3))\\ndef fog_covers():\\n    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render, UsdGeom.Tokens.proxy, UsdGeom.Tokens.guide])\\n    cam = next(p for p in stg().Traverse() if p.GetTypeName() == 'Camera')\\n    points = [xf(cam).ExtractTranslation(), xf(stg().GetPrimAtPath('/world/hero')).ExtractTranslation()]\\n    for fog in fog_prims():\\n        box = cache.ComputeWorldBound(fog).ComputeAlignedRange()\\n        if all(inside(box, pt) for pt in points):\\n            return True\\n    return False\\ndef sky_fill():\\n    return any(p.GetTypeName() in ('DomeLight', 'DomeLight_1', 'KarmaSkyDomeLight') and power(p) > 0 for p in stg().Traverse())\", globals()), sky_fill())[1]"
+      }
+    ],
+    "solution": [
+      "stage = hou.node('/stage')",
+      "cam = stage.displayNode()",
+      "sky = stage.createNode('karmaphysicalsky', 'sky')",
+      "sky.setInput(0, cam)",
+      "sky.parm('solar_altitude').set(4)",
+      "sky.parm('solar_azimuth').set(45)",
+      "sky.parm('turbidity').set(3)",
+      "fog = stage.createNode('karmafogbox', 'haze')",
+      "fog.setInput(0, sky)",
+      "fog.parm('density').set(0.002)",
+      "fog.parm('phase').set(0.5)",
+      "fog.parm('scale').set(120)",
+      "fog.setDisplayFlag(True)"
+    ]
+  },
+  {
+    "id": "shot_set_dressing",
+    "mode": "build",
+    "setup": [
+      "obj = hou.node('/obj')",
+      "ground = obj.createNode('geo', 'ground')",
+      "grid = ground.createNode('grid')",
+      "grid.parmTuple('size').set((40, 40))",
+      "grid.setDisplayFlag(True)",
+      "grid.setRenderFlag(True)",
+      "def asset(name, make):",
+      "    g = obj.createNode('geo', name)",
+      "    n = make(g)",
+      "    n.setDisplayFlag(True)",
+      "    n.setRenderFlag(True)",
+      "def rock_a(g):",
+      "    s = g.createNode('sphere')",
+      "    s.parm('type').set(1)",
+      "    s.parmTuple('rad').set((0.6, 0.4, 0.5))",
+      "    s.parm('ty').set(0.4)",
+      "    return s",
+      "def rock_b(g):",
+      "    b = g.createNode('box')",
+      "    b.parmTuple('size').set((0.9, 0.7, 1.1))",
+      "    b.parm('ty').set(0.35)",
+      "    return b",
+      "def bush(g):",
+      "    t = g.createNode('tube')",
+      "    t.parm('type').set(1)",
+      "    t.parm('height').set(1.0)",
+      "    t.parm('rad1').set(0.5)",
+      "    t.parm('rad2').set(0.05)",
+      "    t.parm('cap').set(1)",
+      "    t.parm('ty').set(0.5)",
+      "    return t",
+      "asset('rock_a', rock_a)",
+      "asset('rock_b', rock_b)",
+      "asset('bush', bush)"
+    ],
+    "prompt": "In /obj there is a 40 by 40 m ground and three source shapes, rock_a, rock_b and bush, each about a metre across and standing on y = 0. Dress the ground with them so it looks like a natural rocky meadow, a few hundred pieces in all, and keep the scene light. Make the dressed ground the displayed geometry.",
+    "checks": [
+      {
+        "name": "the displayed result has a few hundred packed instances",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len(packed()) >= 100)[1]"
+      },
+      {
+        "name": "at least two different assets are used",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), len({variant(p) for p in packed()}) >= 2)[1]"
+      },
+      {
+        "name": "each copy has its own scale",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), (lambda s: len(s) > 1 and np.std(s) / np.mean(s) > 0.08)([scale(p) for p in packed()]))[1]"
+      },
+      {
+        "name": "copies are not on an even grid",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), spacing_cv() > 0.2)[1]"
+      },
+      {
+        "name": "there are small and large size classes, with more small than large",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), classes_ok())[1]"
+      },
+      {
+        "name": "copies sit on the ground",
+        "expr": "(exec(\"import numpy as np\\ndef packed():\\n    return [p for g in shown() for p in g.prims() if isinstance(p, hou.PackedPrim)]\\ndef variant(p):\\n    try:\\n        g = p.getEmbeddedGeometry()\\n        s = g.boundingBox().sizevec()\\n        return (g.intrinsicValue('pointcount'), round(s[0], 2), round(s[1], 2), round(s[2], 2))\\n    except Exception:\\n        return str(p.intrinsicValue('unexpandedfilename')) if 'unexpandedfilename' in p.intrinsicNames() else 'one'\\ndef scale(p):\\n    return p.fullTransform().extractScales()[0]\\ndef spots(items):\\n    return np.array([[q.vertices()[0].point().position()[0], q.vertices()[0].point().position()[2]] for q in items])\\ndef spacing_cv():\\n    xy = spots(packed())\\n    if len(xy) < 3:\\n        return 0.0\\n    d = np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1))\\n    np.fill_diagonal(d, 1e9)\\n    nn = d.min(1)\\n    return float(nn.std() / nn.mean()) if nn.mean() > 0 else 0.0\\ndef sizes():\\n    return sorted(max(p.boundingBox().sizevec()) for p in packed())\\ndef classes_ok():\\n    s = sizes()\\n    if len(s) < 10 or s[0] <= 0 or s[-1] / s[0] < 3.0:\\n        return False\\n    span = s[-1] / s[0]\\n    small = [v for v in s if v < s[0] * span ** (1 / 3)]\\n    big = [v for v in s if v > s[0] * span ** (2 / 3)]\\n    return len(big) >= 1 and len(small) > len(big)\\ndef on_ground():\\n    items = packed()\\n    good = 0\\n    for p in items:\\n        b = p.boundingBox()\\n        h = max(b.sizevec()[1], 0.05)\\n        low = b.minvec()[1]\\n        x, z = b.center()[0], b.center()[2]\\n        if -0.6 * h <= low <= 0.1 * h + 0.05 and abs(x) <= 21 and abs(z) <= 21:\\n            good += 1\\n    return len(items) > 0 and good >= 0.9 * len(items)\", globals()), on_ground())[1]"
+      }
+    ],
+    "solution": [
+      "import random",
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'dressing')",
+      "ground = g.createNode('object_merge', 'ground')",
+      "ground.parm('objpath1').set('/obj/ground')",
+      "ground.parm('xformtype').set(0)",
+      "def source(name):",
+      "    n = g.createNode('object_merge', name + '_src')",
+      "    n.parm('objpath1').set('/obj/' + name)",
+      "    n.parm('xformtype').set(0)",
+      "    return n",
+      "srcs = [source('rock_a'), source('rock_b'), source('bush')]",
+      "def make_points(name, count, seed, wrangle, relax):",
+      "    sc = g.createNode('scatter', name)",
+      "    sc.setInput(0, ground)",
+      "    sc.parm('npts').set(count)",
+      "    sc.parm('seed').set(seed)",
+      "    sc.parm('relaxpoints').set(relax)",
+      "    w = g.createNode('attribwrangle', name + '_attrs')",
+      "    w.setInput(0, sc)",
+      "    w.parm('snippet').set(wrangle)",
+      "    return w",
+      "big = make_points('large', 12, 1, 'f@pscale = fit01(rand(@ptnum + 3), 2.0, 3.2); i@variant = int(rand(@ptnum) * 2); p@orient = quaternion(rand(@ptnum + 9) * 6.28, {0,1,0});', 0)",
+      "small = make_points('small', 260, 2, 'f@pscale = fit01(rand(@ptnum + 3), 0.25, 0.6); i@variant = int(rand(@ptnum + 5) * 3); p@orient = quaternion(rand(@ptnum + 9) * 6.28, {0,1,0});', 0)",
+      "pts = g.createNode('merge', 'all_points')",
+      "pts.setInput(0, big)",
+      "pts.setInput(1, small)",
+      "copies = []",
+      "for i, src in enumerate(srcs):",
+      "    c = g.createNode('copytopoints', 'copy_' + str(i))",
+      "    c.setInput(0, src)",
+      "    grp = g.createNode('blast', 'only_' + str(i))",
+      "    grp.setInput(0, pts)",
+      "    grp.parm('group').set('@variant=' + str(i))",
+      "    grp.parm('grouptype').set(3)",
+      "    grp.parm('negate').set(1)",
+      "    c.setInput(1, grp)",
+      "    c.parm('pack').set(1)",
+      "    copies.append(c)",
+      "out = g.createNode('merge', 'dressed')",
+      "for i, c in enumerate(copies):",
+      "    out.setInput(i, c)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "shot_layered_fx",
+    "mode": "build",
+    "slow": true,
+    "preview_range": [
+      1,
+      40,
+      10
+    ],
+    "setup": [
+      "geo = hou.node('/obj').createNode('geo', 'wall')",
+      "box = geo.createNode('box', 'slab')",
+      "box.parmTuple('size').set((3, 2, 0.5))",
+      "box.parm('ty').set(3)",
+      "frac = geo.createNode('rbdmaterialfracture', 'fracture')",
+      "frac.setInput(0, box)",
+      "frac.parm('concrete_primarystrength').set(1)",
+      "conf = geo.createNode('rbdconfigure', 'configure')",
+      "for i in range(3):",
+      "    conf.setInput(i, frac, i)",
+      "sol = geo.createNode('rbdbulletsolver', 'solver')",
+      "for i in range(3):",
+      "    sol.setInput(i, conf, i)",
+      "sol.parm('useground').set(1)",
+      "sol.parm('useimpact').set(1)",
+      "sol.setDisplayFlag(True)",
+      "sol.setRenderFlag(True)"
+    ],
+    "prompt": "In /obj a small wall section drops onto the ground and shatters. It looks bare. Add the secondary elements that make a collapse look real, and keep it light enough to scrub.",
+    "checks": [
+      {
+        "name": "the hero still collapses: starts high, lowest point near the floor by frame 40",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (sim_to(1), hero().geometry().boundingBox().minvec()[1])[1] > 1.0 and (sim_to(40), hero().geometry().boundingBox().minvec()[1])[1] < 0.5)[1]"
+      },
+      {
+        "name": "a dust volume with density appears once pieces separate (frame 40)",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (sim_to(40), dust_max())[1] > 0.05)[1]"
+      },
+      {
+        "name": "the dust follows the event: absent or much weaker at frame 1 than at frame 40",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (lambda t: t[1] > 0.05 and t[0] <= 0.4 * t[1])(timing()))[1]"
+      },
+      {
+        "name": "small debris or particles outnumber the hero pieces",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (lambda r: r[0] > len(hero().geometry().prims()))(layers()))[1]"
+      },
+      {
+        "name": "dust and debris sit where the hero is (bounding boxes overlap it at frame 40)",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (lambda r: r[1] is not None and overlaps(r[1], hero_box()) and len(density_vols()) > 0 and all(overlaps(v.boundingBox(), hero_box()) for v in density_vols()))(layers()))[1]"
+      },
+      {
+        "name": "the dust is coarse: under 2 million voxels in all",
+        "expr": "(exec(\"def hero():\\n    return hou.node('/obj/wall/solver')\\ndef sim_to(f):\\n    for i in range(1, f + 1):\\n        hou.setFrame(i)\\n        shown()\\n        hero().geometry()\\n    return f\\ndef density_vols():\\n    out = []\\n    for g in shown():\\n        for p in g.prims():\\n            if isinstance(p, (hou.Volume, hou.VDB)) and p.attribValue('name') == 'density':\\n                out.append(p)\\n    return out\\ndef dust_max():\\n    return volume_max('density')\\ndef hero_box(margin=1.0):\\n    b = hou.BoundingBox(hero().geometry().boundingBox())\\n    b.setTo((b.minvec()[0] - margin, b.minvec()[1] - margin, b.minvec()[2] - margin,\\n             b.maxvec()[0] + margin, b.maxvec()[1] + margin, b.maxvec()[2] + margin))\\n    return b\\ndef overlaps(a, b):\\n    return all(a.minvec()[i] <= b.maxvec()[i] and b.minvec()[i] <= a.maxvec()[i] for i in range(3))\\ndef piece_size():\\n    s = sorted(max(p.boundingBox().sizevec()) for p in hero().geometry().prims())\\n    return s[len(s) // 2]\\ndef small_items(limit):\\n    \\\"\\\"\\\"Loose points and prims (not volumes) much smaller than a hero piece: [count, bbox].\\\"\\\"\\\"\\n    count, box = 0, None\\n    def add(pos, b=None):\\n        nonlocal count, box\\n        count += 1\\n        if box is None:\\n            box = hou.BoundingBox(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])\\n        else:\\n            box.enlargeToContain(hou.Vector3(pos))\\n    for g in shown():\\n        used = set()\\n        for p in g.prims():\\n            for v in p.vertices():\\n                used.add(v.point().number())\\n            if isinstance(p, (hou.Volume, hou.VDB)):\\n                continue\\n            if max(p.boundingBox().sizevec()) < limit:\\n                add(p.boundingBox().center())\\n        for pt in g.points():\\n            if pt.number() not in used:\\n                add(pt.position())\\n    return count, box\\ndef timing():\\n    sim_to(1)\\n    first = dust_max()\\n    sim_to(40)\\n    return first, dust_max()\\ndef layers():\\n    sim_to(40)\\n    return small_items(0.3 * piece_size())\", globals()), (sim_to(40), sum(v.resolution()[0] * v.resolution()[1] * v.resolution()[2] for v in density_vols()))[1] < 2000000 and len(density_vols()) > 0)[1]"
+      }
+    ],
+    "solution": [
+      "geo = hou.node('/obj/wall')",
+      "solver = geo.node('solver')",
+      "src = geo.createNode('debrissource', 'debris_src')",
+      "src.setInput(0, solver, 0)",
+      "src.parm('createdensityattrib').set(1)",
+      "src.parm('dospeedthreshold').set(1)",
+      "src.parm('speedthreshold').set(0.5)",
+      "src.parm('scatter_emergencylimit').set(3000)",
+      "ras = geo.createNode('volumerasterizeattributes', 'dust_raster')",
+      "ras.setInput(0, src)",
+      "ras.parm('attributes').set('density v')",
+      "ras.parm('densityattrib').set('')",
+      "dust = geo.createNode('pyrosolver', 'dust')",
+      "dust.setInput(0, ras)",
+      "dust.parm('divsize').set(0.25)",
+      "layers = geo.createNode('merge', 'layers')",
+      "layers.setInput(0, solver)",
+      "layers.setInput(1, dust)",
+      "layers.setInput(2, src)",
+      "layers.setDisplayFlag(True)",
+      "layers.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_hard_surface",
+    "mode": "build",
+    "prompt": "Model a steel mounting bracket about 20 cm long with two bolt holes and a slot between them. It is for a close-up.",
+    "checks": [
+      {
+        "name": "a polygon model at real size, about 20 cm long",
+        "expr": "poly_count() >= 100 and 0.16 <= max(size()) <= 0.26 and min(size()) >= 0.0015"
+      },
+      {
+        "name": "closed and manifold, with no duplicate points and consistent outward faces",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0 and duplicate_points() == 0 and winding_errors() == 0 and inside_out() == 0"
+      },
+      {
+        "name": "no zero-area polygons",
+        "expr": "poly_count() > 0 and degenerate_prims() == 0"
+      },
+      {
+        "name": "the two holes and the slot go right through (3 or more handles)",
+        "expr": "genus() >= 3"
+      },
+      {
+        "name": "no razor edges: under 1% of the edges are sharper than 60 degrees",
+        "expr": "poly_count() > 0 and hard_edge_share() < 0.01"
+      },
+      {
+        "name": "bevelled, not just smoothed: big flat faces remain and bevel facets exist",
+        "expr": "flat_area_share() > 0.5 and edge_share(10, 60) > 0.05"
+      },
+      {
+        "name": "sits on y = 0",
+        "expr": "poly_count() > 0 and abs(min_y()) < 0.002"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'bracket')",
+      "def box(name, size, t):",
+      "    b = g.createNode('box', name)",
+      "    b.parmTuple('size').set(size)",
+      "    b.parmTuple('t').set(t)",
+      "    return b",
+      "base = box('base', (0.20, 0.010, 0.05), (0, 0.005, 0))",
+      "flange = box('flange', (0.20, 0.040, 0.010), (0, 0.020, -0.020))",
+      "body = g.createNode('boolean', 'body')",
+      "body.setInput(0, base); body.setInput(1, flange)",
+      "body.parm('booleanop').set(0)",
+      "def hole(x):",
+      "    t = g.createNode('tube', 'hole')",
+      "    t.parm('type').set(1)",
+      "    t.parm('cap').set(1)",
+      "    t.parm('rad1').set(0.007); t.parm('rad2').set(0.007)",
+      "    t.parm('height').set(0.016)",
+      "    t.parmTuple('t').set((x, 0.005, 0.008))",
+      "    return t",
+      "slot = box('slot', (0.05, 0.016, 0.012), (0, 0.005, 0.008))",
+      "cut = g.createNode('merge', 'cutters')",
+      "cut.setInput(0, hole(-0.07)); cut.setInput(1, hole(0.07)); cut.setInput(2, slot)",
+      "bool2 = g.createNode('boolean', 'cut')",
+      "bool2.setInput(0, body); bool2.setInput(1, cut)",
+      "bool2.parm('booleanop').set(2)",
+      "grp = g.createNode('groupcreate', 'hard_edges')",
+      "grp.setInput(0, bool2)",
+      "grp.parm('groupname').set('hard')",
+      "grp.parm('grouptype').set(2)",
+      "grp.parm('groupedges').set(1)",
+      "grp.parm('dominedgeangle').set(1)",
+      "grp.parm('minedgeangle').set(30)",
+      "bev = g.createNode('polybevel', 'bevel')",
+      "bev.setInput(0, grp)",
+      "bev.parm('grouptype').set(2)",
+      "bev.parm('group').set('hard')",
+      "bev.parm('offset').set(0.0008)",
+      "bev.parm('divisions').set(2)",
+      "nrm = g.createNode('normal', 'normals')",
+      "nrm.setInput(0, bev)",
+      "nrm.parm('type').set(0)",
+      "nrm.parm('cuspangle').set(30)",
+      "nrm.parm('method').set(1)",
+      "out = g.createNode('null', 'OUT_bracket')",
+      "out.setInput(0, nrm)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_organic_rock",
+    "mode": "build",
+    "prompt": "Model a hero rock about 2 m across. It is for a close-up.",
+    "checks": [
+      {
+        "name": "about 2 m across: longest side 1.2 to 3 m, none under 0.6 m",
+        "expr": "1.2 <= max(size()) <= 3.0 and min(size()) >= 0.6"
+      },
+      {
+        "name": "closed and manifold, no duplicate points, consistent outward faces",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0 and duplicate_points() == 0 and winding_errors() == 0 and inside_out() == 0"
+      },
+      {
+        "name": "no zero-area polygons",
+        "expr": "poly_count() > 0 and degenerate_prims() == 0"
+      },
+      {
+        "name": "enough polygons for a close-up, not absurd (5k to 500k)",
+        "expr": "5000 <= poly_count() <= 500000"
+      },
+      {
+        "name": "even polygon size: the largest is under 4 times the median",
+        "expr": "poly_count() > 0 and area_ratio() < 4.0"
+      },
+      {
+        "name": "not a sphere or a box: the radius varies and there are no big flat faces",
+        "expr": "radius_spread() > 0.1 and flat_area_share() < 0.5"
+      },
+      {
+        "name": "detail at more than one scale: lumpy forms and a rough surface",
+        "expr": "roughness() > 1.8"
+      },
+      {
+        "name": "asymmetric: it differs from its own mirror image",
+        "expr": "asymmetry() > 0.025"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'rock')",
+      "def blob(name, rad, t):",
+      "    s = g.createNode('sphere', name)",
+      "    s.parm('type').set(2)",
+      "    s.parmTuple('rad').set(rad)",
+      "    s.parmTuple('t').set(t)",
+      "    return s",
+      "mg = g.createNode('merge', 'forms')",
+      "mg.setInput(0, blob('main', (1.0, 0.7, 0.85), (0, 0, 0)))",
+      "mg.setInput(1, blob('lump', (0.55, 0.45, 0.5), (0.7, 0.2, 0.25)))",
+      "mg.setInput(2, blob('chunk', (0.45, 0.5, 0.4), (-0.55, 0.1, -0.5)))",
+      "nrm = g.createNode('normal', 'pre_normals'); nrm.setInput(0, mg)",
+      "big = g.createNode('attribnoise', 'big_noise'); big.setInput(0, nrm)",
+      "big.parm('attribs').set('P'); big.parm('displace').set(1)",
+      "big.parm('noiserange').set(1)",
+      "big.parm('elementsize').set(0.9)",
+      "big.parm('oct').set(2)",
+      "big.parm('amplitude').set(0.25)",
+      "sdf = g.createNode('vdbfrompolygons', 'to_sdf'); sdf.setInput(0, big)",
+      "sdf.parm('voxelsize').set(0.02)",
+      "sm = g.createNode('vdbsmoothsdf', 'weather'); sm.setInput(0, sdf)",
+      "sm.parm('iterations').set(3)",
+      "conv = g.createNode('convertvdb', 'to_polys'); conv.setInput(0, sm)",
+      "conv.parm('conversion').set('poly')",
+      "conv.parm('adaptivity').set(0)",
+      "rem = g.createNode('remesh', 'even'); rem.setInput(0, conv)",
+      "rem.parm('targetsize').set(0.03)",
+      "fine = g.createNode('attribnoise', 'pores'); fine.setInput(0, rem)",
+      "fine.parm('attribs').set('P'); fine.parm('displace').set(1)",
+      "fine.parm('elementsize').set(0.12)",
+      "fine.parm('amplitude').set(0.012)",
+      "ms = g.createNode('matchsize', 'on_ground'); ms.setInput(0, fine)",
+      "ms.parm('doscale').set(0)",
+      "ms.parm('justify_y').set(1)",
+      "out = g.createNode('null', 'OUT_rock'); out.setInput(0, ms)",
+      "out.setDisplayFlag(True); out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_lathe_bottle",
+    "mode": "build",
+    "prompt": "Model a glass wine bottle at real size, with wall thickness, ready for texturing.",
+    "checks": [
+      {
+        "name": "real size: 25 to 36 cm tall, 6 to 10 cm across",
+        "expr": "0.25 <= size()[1] <= 0.36 and 0.06 <= max(size()[0], size()[2]) <= 0.10"
+      },
+      {
+        "name": "a closed solid with no duplicate points or zero-area polygons",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0 and duplicate_points() == 0 and degenerate_prims() == 0"
+      },
+      {
+        "name": "the glass has thickness: the material is a fraction of the volume the outer shape encloses",
+        "expr": "winding_errors() == 0 and 0.01 < hull_ratio() < 0.45"
+      },
+      {
+        "name": "round: 24 or more divisions, a true surface of revolution",
+        "expr": "ring_divisions() >= 24 and revolve_error() < 0.02"
+      },
+      {
+        "name": "mostly quads",
+        "expr": "quad_share() >= 0.9"
+      },
+      {
+        "name": "has UVs inside 0..1",
+        "expr": "uv_state()[0] and uv_state()[1] < 0.05"
+      },
+      {
+        "name": "stands on y = 0 with its axis on Y",
+        "expr": "abs(min_y()) < 0.002 and abs(center_xz()[0]) < 0.005 and abs(center_xz()[1]) < 0.005"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'bottle')",
+      "prof = g.createNode('attribwrangle', 'profile')",
+      "prof.parm('class').set(0)",
+      "prof.parm('snippet').set(\"\"\"",
+      "float rs[] = {0.006, 0.026, 0.033, 0.0375, 0.0375, 0.036, 0.032, 0.024, 0.0165, 0.0145, 0.0145, 0.0165, 0.0165};",
+      "float hs[] = {0, 0, 0.002, 0.008, 0.19, 0.205, 0.225, 0.242, 0.256, 0.268, 0.285, 0.292, 0.3};",
+      "int ids[];",
+      "for (int i = 0; i < len(rs); i++) append(ids, addpoint(0, set(rs[i], hs[i], 0)));",
+      "addprim(0, 'polyline', ids);",
+      "\"\"\")",
+      "rev = g.createNode('revolve', 'lathe')",
+      "rev.setInput(0, prof)",
+      "rev.parm('divs').set(48)",
+      "shell = g.createNode('polyextrude', 'glass')",
+      "shell.setInput(0, rev)",
+      "shell.parm('dist').set(0.003)",
+      "shell.parm('outputback').set(1)",
+      "shell.parm('extrusionmode').set(1) if shell.parm('extrusionmode') else None",
+      "out = g.createNode('null', 'OUT_bottle'); out.setInput(0, shell)",
+      "out.setDisplayFlag(True); out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_building",
+    "mode": "build",
+    "prompt": "Model a three-storey town house about 8 m wide with a pitched roof.",
+    "checks": [
+      {
+        "name": "three storeys and a roof: 9 to 14 m tall",
+        "expr": "9.0 <= size()[1] <= 14.0"
+      },
+      {
+        "name": "about 8 m wide",
+        "expr": "any(7.0 <= side <= 10.5 for side in (size()[0], size()[2]))"
+      },
+      {
+        "name": "closed solids with no zero-area polygons",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0 and degenerate_prims() == 0 and winding_errors() == 0"
+      },
+      {
+        "name": "the walls have thickness: the building is hollow, not a solid block",
+        "expr": "0.03 < box_fill() < 0.6"
+      },
+      {
+        "name": "at least 6 window and door openings",
+        "expr": "openings() >= 6"
+      },
+      {
+        "name": "the lowest point is at y = 0",
+        "expr": "poly_count() > 0 and abs(min_y()) < 0.05"
+      },
+      {
+        "name": "a pitched roof sits above the top storey",
+        "expr": "roof_area(7.0) >= 15.0"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'town_house')",
+      "W, D, H, T = 8.0, 7.0, 9.2, 0.3",
+      "def box(name, size, t):",
+      "    b = g.createNode('box', name)",
+      "    b.parmTuple('size').set(size)",
+      "    b.parmTuple('t').set(t)",
+      "    return b",
+      "outer = box('outer', (W, H, D), (0, H / 2, 0))",
+      "inner = box('inner', (W - 2 * T, H + 0.2, D - 2 * T), (0, H / 2 + 0.1, 0))",
+      "shell = g.createNode('boolean', 'shell')",
+      "shell.setInput(0, outer); shell.setInput(1, inner)",
+      "shell.parm('booleanop').set(2)",
+      "slabs = g.createNode('merge', 'floors')",
+      "for i, y in enumerate((0.15, 3.1, 6.1, 9.0)):",
+      "    slabs.setInput(i, box('slab%d' % i, (W - T, 0.2, D - T), (0, y, 0)))",
+      "walls = g.createNode('boolean', 'walls_and_floors')",
+      "walls.setInput(0, shell); walls.setInput(1, slabs)",
+      "walls.parm('booleanop').set(0)",
+      "# window and door cutters, one per opening, on the front and the back",
+      "cut = g.createNode('attribwrangle', 'openings')",
+      "cut.parm('class').set(0)",
+      "cut.parm('snippet').set(\"\"\"",
+      "for (int side = 0; side < 2; side++) {",
+      "    float z = side == 0 ? %f : -%f;",
+      "    for (int floor = 0; floor < 3; floor++) {",
+      "        for (int i = -1; i <= 1; i++) {",
+      "            if (side == 0 && floor == 0 && i == 0) continue;",
+      "            addpoint(0, set(i * 2.4, 0.15 + floor * 3.0 + 1.5, z));",
+      "        }",
+      "    }",
+      "}",
+      "int d = addpoint(0, set(0, 1.05 + 0.15, %f));",
+      "\"\"\" % (D / 2, D / 2, D / 2))",
+      "box_c = box('window_cutter', (1.0, 1.3, 1.2), (0, 0, 0))",
+      "cp = g.createNode('copytopoints', 'cutters')",
+      "cp.setInput(0, box_c); cp.setInput(1, cut)",
+      "cp.parm('pack').set(0)",
+      "final = g.createNode('boolean', 'cut_openings')",
+      "final.setInput(0, walls); final.setInput(1, cp)",
+      "final.parm('booleanop').set(2)",
+      "# gable roof: triangle drawn in XY, extruded along the ridge",
+      "ZR = -(D / 2 + 0.3)",
+      "tri = g.createNode('attribwrangle', 'roof_profile')",
+      "tri.parm('class').set(0)",
+      "tri.parm('snippet').set(\"\"\"",
+      "int a = addpoint(0, set(-%f, %f, %f));",
+      "int b = addpoint(0, set(%f, %f, %f));",
+      "int c = addpoint(0, set(0, %f, %f));",
+      "addprim(0, 'poly', a, c, b);",
+      "\"\"\" % (W / 2 + 0.3, H - 0.2, ZR, W / 2 + 0.3, H - 0.2, ZR, H + 2.8, ZR))",
+      "roof = g.createNode('polyextrude', 'roof')",
+      "roof.setInput(0, tri)",
+      "roof.parm('dist').set(D + 0.6)",
+      "roof.parm('outputback').set(1)",
+      "merge = g.createNode('boolean', 'with_roof')",
+      "merge.setInput(0, final); merge.setInput(1, roof)",
+      "merge.parm('booleanop').set(0)",
+      "out = g.createNode('null', 'OUT_house'); out.setInput(0, merge)",
+      "out.setDisplayFlag(True); out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_cleanup",
+    "mode": "build",
+    "setup": [
+      "obj = hou.node('/obj')",
+      "prop = obj.createNode('geo', 'prop')",
+      "box = prop.createNode('box', 'crate')",
+      "box.parmTuple('size').set((1.2, 0.8, 0.6))",
+      "box.parm('type').set(1)",
+      "box.parm('dodivs').set(1)",
+      "box.parmTuple('divs').set((4, 3, 3))",
+      "hole = prop.createNode('blast', 'hole')",
+      "hole.setInput(0, box)",
+      "hole.parm('group').set('7 31')",
+      "hole.parm('grouptype').set(4)",
+      "hole.parm('negate').set(0)",
+      "flip = prop.createNode('reverse', 'flipped')",
+      "flip.setInput(0, hole)",
+      "flip.parm('group').set('3 4 12 20 21')",
+      "mess = prop.createNode('attribwrangle', 'mess')",
+      "mess.parm('class').set(1)",
+      "mess.setInput(0, flip)",
+      "mess.parm('snippet').set(\"\"\"",
+      "if (@primnum % 6 == 0) {",
+      "    foreach (int vtx; primvertices(0, @primnum)) {",
+      "        vector pos = point(0, 'P', vertexpoint(0, vtx));",
+      "        int np = addpoint(0, pos);",
+      "        setvertexpoint(0, -1, vtx, np);",
+      "    }",
+      "}",
+      "\"\"\")",
+      "bad = prop.createNode('attribwrangle', 'degenerate_faces')",
+      "bad.parm('class').set(0)",
+      "bad.setInput(0, mess)",
+      "bad.parm('snippet').set(\"\"\"",
+      "int a = addpoint(0, {0.1, 0.4, 0.31});",
+      "int b = addpoint(0, {0.2, 0.4, 0.31});",
+      "addprim(0, 'poly', a, b, a);",
+      "int c = addpoint(0, {-0.3, 0.2, 0.3});",
+      "addprim(0, 'poly', c, c, c);",
+      "int d = addpoint(0, {-0.35, 0.2, 0.3});",
+      "int e = addpoint(0, {-0.4, 0.2, 0.3});",
+      "addprim(0, 'poly', d, e, c);",
+      "\"\"\")",
+      "xf = prop.createNode('xform', 'dirty')",
+      "xf.setInput(0, bad)",
+      "xf.parmTuple('t').set((14.0, 3.0, -9.0))",
+      "xf.setDisplayFlag(True)",
+      "xf.setRenderFlag(True)"
+    ],
+    "prompt": "This prop in /obj/prop came in broken. Clean it up and make it ready to texture.",
+    "checks": [
+      {
+        "name": "no duplicate points",
+        "expr": "poly_count() > 0 and duplicate_points() == 0"
+      },
+      {
+        "name": "no zero-area polygons",
+        "expr": "poly_count() > 0 and degenerate_prims() == 0"
+      },
+      {
+        "name": "no open edges: the hole is closed",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0"
+      },
+      {
+        "name": "winding is consistent and the faces point outward",
+        "expr": "poly_count() > 0 and winding_errors() == 0 and inside_out() == 0"
+      },
+      {
+        "name": "UVs inside 0..1, not collapsed, no heavy overlap",
+        "expr": "(lambda s: s[0] and s[1] < 0.01 and 0.1 < s[2] <= 1.02)(uv_state())"
+      },
+      {
+        "name": "the base is on y = 0 and the prop is centred on the origin in x and z",
+        "expr": "poly_count() > 0 and abs(min_y()) < 0.01 and abs(center_xz()[0]) < 0.02 and abs(center_xz()[1]) < 0.02"
+      },
+      {
+        "name": "the original is still there, untouched",
+        "expr": "hou.node('/obj/prop/dirty') is not None and hou.node('/obj/prop/dirty').geometry().intrinsicValue('primitivecount') == 55"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "prop = hou.node('/obj/prop')",
+      "dirty = prop.node('dirty')",
+      "fz = prop.createNode('fuse', 'weld')",
+      "fz.setInput(0, dirty)",
+      "fz.parm('tol3d').set(0.00012)",
+      "fz.parm('delunusedpoints').set(1)",
+      "cl = prop.createNode('clean', 'tidy')",
+      "cl.setInput(0, fz)",
+      "cl.parm('make_manifold').set(1)",
+      "cl.parm('orientpoly').set(1)",
+      "cl.parm('deldegengeo').set(1)",
+      "cl.parm('delunusedpts').set(1)",
+      "holes = prop.createNode('groupcreate', 'open_edges')",
+      "holes.setInput(0, cl)",
+      "holes.parm('groupname').set('holes')",
+      "holes.parm('grouptype').set(2)",
+      "holes.parm('groupbase').set(0)",
+      "holes.parm('groupedges').set(1)",
+      "holes.parm('dominedgeangle').set(0)",
+      "holes.parm('unshared').set(1)",
+      "fill = prop.createNode('polyfill', 'close_holes')",
+      "fill.setInput(0, holes)",
+      "fill.parm('fillmode').set(0) if fill.parm('fillmode') else None",
+      "fill.parm('group').set('holes') if fill.parm('group') else None",
+      "cl2 = prop.createNode('clean', 'orient_again')",
+      "cl2.setInput(0, fill)",
+      "cl2.parm('orientpoly').set(1)",
+      "cl2.parm('make_manifold').set(1)",
+      "seam = prop.createNode('uvautoseam', 'seams')",
+      "seam.setInput(0, cl2)",
+      "flat = prop.createNode('uvflatten', 'unfold')",
+      "flat.setInput(0, seam)",
+      "flat.parm('seamgroup').set('seams')",
+      "lay = prop.createNode('uvlayout', 'pack')",
+      "lay.setInput(0, flat)",
+      "ms = prop.createNode('matchsize', 'on_ground')",
+      "ms.setInput(0, lay)",
+      "ms.parm('doscale').set(0)",
+      "ms.parm('justify_y').set(1)",
+      "out = prop.createNode('null', 'OUT_prop')",
+      "out.setInput(0, ms)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_fracture_ready",
+    "mode": "build",
+    "prompt": "Model a section of brick garden wall, about 3 m long and 2 m high, with a window opening that has a wooden frame and a glass pane. The FX team will destroy it, so it has to be ready to fracture. Do not fracture it yourself.",
+    "checks": [
+      {
+        "name": "real size: 2.5 to 3.6 m long, 1.7 to 2.4 m high, 0.1 to 0.5 m thick",
+        "expr": "2.5 <= max(size()[0], size()[2]) <= 3.6 and 1.7 <= size()[1] <= 2.4 and 0.1 <= min(size()[0], size()[2]) <= 0.5"
+      },
+      {
+        "name": "every piece is closed and manifold",
+        "expr": "poly_count() > 0 and open_edges() == 0 and nonmanifold_edges() == 0"
+      },
+      {
+        "name": "no zero-area polygons, no duplicate points inside a piece, consistent outward winding",
+        "expr": "poly_count() > 0 and degenerate_prims() == 0 and piece_duplicates() == 0 and winding_errors() == 0 and inside_out() == 0"
+      },
+      {
+        "name": "no self-intersecting polygons and no pieces pushed through each other (flush contact is fine)",
+        "expr": "poly_count() > 0 and intersections() == [0, 0]"
+      },
+      {
+        "name": "not a monolith: at least three separate parts",
+        "expr": "pieces() >= 3 and parts() >= 3"
+      },
+      {
+        "name": "the glass is its own thin closed solid, 2 to 20 mm",
+        "expr": "thin_solids() >= 1"
+      },
+      {
+        "name": "a name or material attribute tells the parts apart, and UVs exist",
+        "expr": "labelled_parts() >= 3 and uv_state()[0]"
+      },
+      {
+        "name": "a real fracture of it gives more pieces, 98% or more closed, with the volume preserved (95 to 105%)",
+        "expr": "(lambda r: r[1] > r[0] and r[2] >= 0.98 and 0.95 <= r[3] <= 1.05)(fracture_proof())"
+      },
+      {
+        "name": "it is not fractured already",
+        "expr": "not looks_fractured()"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "obj = hou.node('/obj')",
+      "g = obj.createNode('geo', 'garden_wall')",
+      "def box(name, size, t):",
+      "    b = g.createNode('box', name)",
+      "    b.parm('type').set(1)",
+      "    b.parmTuple('size').set(size)",
+      "    b.parmTuple('t').set(t)",
+      "    return b",
+      "def part(src, name, material):",
+      "    w = g.createNode('attribwrangle', name + '_id')",
+      "    w.parm('class').set(1)",
+      "    w.setInput(0, src)",
+      "    w.parm('snippet').set(\"s@name = '%s'; s@shop_materialpath = '%s';\" % (name, material))",
+      "    return w",
+      "L, Hh, T = 3.0, 2.0, 0.215",
+      "OW, OH, OY = 1.2, 1.0, 1.1",
+      "FD, FT, GT = 0.1, 0.05, 0.008",
+      "slab = box('slab', (L, Hh, T), (0, Hh / 2, 0))",
+      "opening = box('opening', (OW, OH, T + 0.1), (0, OY, 0))",
+      "wall = g.createNode('boolean', 'wall_with_opening')",
+      "wall.setInput(0, slab); wall.setInput(1, opening)",
+      "wall.parm('booleanop').set(2)",
+      "outer = box('frame_outer', (OW, OH, FD), (0, OY, 0))",
+      "inner = box('frame_inner', (OW - 2 * FT, OH - 2 * FT, FD + 0.1), (0, OY, 0))",
+      "frame = g.createNode('boolean', 'frame')",
+      "frame.setInput(0, outer); frame.setInput(1, inner)",
+      "frame.parm('booleanop').set(2)",
+      "glass = box('glass', (OW - 2 * FT, OH - 2 * FT, GT), (0, OY, 0))",
+      "mg = g.createNode('merge', 'parts')",
+      "mg.setInput(0, part(wall, 'wall', '/mat/brick'))",
+      "mg.setInput(1, part(frame, 'frame', '/mat/wood'))",
+      "mg.setInput(2, part(glass, 'glass', '/mat/glass'))",
+      "uv = g.createNode('uvproject', 'uvs')",
+      "uv.setInput(0, mg)",
+      "out = g.createNode('null', 'OUT_garden_wall')",
+      "out.setInput(0, uv)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_by_parts_fan",
+    "mode": "build",
+    "prompt": "Build a desk fan in /obj as one model: a round weighted base on the floor (y = 0), a column, a motor housing on top, a hub facing +z with five blades round it, and a round guard ring in front of the blades, held to the housing by a strut. About 0.35 m wide and 0.65 m tall. Every part is held by what it is fixed to: nothing floats, joined parts may be seated a little into each other, and no part crosses a part it is not fixed to. Give every part a `name` primitive attribute: base, column, housing, hub, blade1 to blade5, ring, strut. Make the fan the displayed geometry.",
+    "checks": [
+      {
+        "name": "about 0.65 tall and 0.35 wide",
+        "expr": "near(bbox()[1], 0.65, 0.1) and near(bbox()[0], 0.35, 0.1)"
+      },
+      {
+        "name": "it stands on the floor",
+        "expr": "abs(min_y()) < 0.01"
+      },
+      {
+        "name": "built from many separate parts (at least 9 pieces)",
+        "expr": "pieces() >= 9"
+      },
+      {
+        "name": "nothing floats: every piece is held up through what it touches",
+        "expr": "held_up() == 1.0"
+      },
+      {
+        "name": "every part has a name",
+        "expr": "unnamed_pieces() == 0"
+      },
+      {
+        "name": "no part crosses a part it is not fixed to",
+        "expr": "unjoined_crossings('base-column, column-housing, housing-hub, hub-blade, housing-strut, strut-ring') == []"
+      },
+      {
+        "name": "the parts are closed solids",
+        "expr": "closed_piece_share() >= 0.9"
+      },
+      {
+        "name": "nothing is left unmeasured (no stray curves, volumes or other non-polygon primitives)",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "solution": [
+      "import math",
+      "g = hou.node('/obj').createNode('geo', 'fan')",
+      "m = g.createNode('merge')",
+      "def keep(n, name):",
+      "    s = g.createNode('name', 'name_' + name)",
+      "    s.setFirstInput(n)",
+      "    s.parm('attribname').set('name')",
+      "    s.parm('name1').set(name)",
+      "    m.setNextInput(s)",
+      "def tube(name, r, h, t, axis='y'):",
+      "    n = g.createNode('tube', name)",
+      "    n.parm('type').set(1)",
+      "    n.parm('cap').set(1)",
+      "    n.parm('rad1').set(r); n.parm('rad2').set(r)",
+      "    n.parm('height').set(h)",
+      "    n.parm('orient').set({'x': 0, 'y': 1, 'z': 2}[axis])",
+      "    n.parm('cols').set(24)",
+      "    n.parmTuple('t').set(t)",
+      "    keep(n, name)",
+      "def box(name, size, t):",
+      "    n = g.createNode('box', name)",
+      "    n.parmTuple('size').set(size)",
+      "    n.parmTuple('t').set(t)",
+      "    keep(n, name)",
+      "tube('base', 0.15, 0.03, (0, 0.015, 0))",
+      "tube('column', 0.015, 0.42, (0, 0.23, 0))",
+      "box('housing', (0.12, 0.1, 0.12), (0, 0.48, 0))",
+      "tube('hub', 0.03, 0.04, (0, 0.48, 0.07), 'z')",
+      "for k in range(5):",
+      "    b = g.createNode('box', 'blade%d_box' % (k + 1))",
+      "    b.parmTuple('size').set((0.12, 0.03, 0.005))",
+      "    b.parmTuple('t').set((0.085, 0, 0))",
+      "    x = g.createNode('xform', 'turn%d' % k)",
+      "    x.setFirstInput(b)",
+      "    x.parm('rz').set(72 * k + 54)",
+      "    x.parmTuple('t').set((0, 0.48, 0.07))",
+      "    keep(x, 'blade%d' % (k + 1))",
+      "ring = g.createNode('torus', 'ring')",
+      "ring.parm('type').set(0)",
+      "ring.parmTuple('rad').set((0.17, 0.006))",
+      "ring.parm('orient').set(2)",
+      "ring.parmTuple('t').set((0, 0.48, 0.08))",
+      "keep(ring, 'ring')",
+      "box('strut', (0.012, 0.13, 0.08), (0, 0.585, 0.04))",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "texture_crate",
+    "mode": "build",
+    "prompt": "Make a 1 m wooden crate in /obj standing on the floor (y = 0), ready to texture: UVs with even texture density across the faces and nothing flipped, and a wood material assigned to it, either a flat wood colour or a procedural pattern, no image files. Make it the displayed geometry.",
+    "checks": [
+      {
+        "name": "about a metre cube on the floor",
+        "expr": "near(bbox()[0], 1.0, 0.15) and near(bbox()[1], 1.0, 0.15) and abs(min_y()) < 0.01"
+      },
+      {
+        "name": "it has UVs and none are flipped",
+        "expr": "uv_state()[0] and (uv_state()[3] < 0.02 or uv_state()[3] > 0.98)"
+      },
+      {
+        "name": "even texture density (p90 / p10 under 2)",
+        "expr": "texel_spread() < 2.0"
+      },
+      {
+        "name": "a material is assigned",
+        "expr": "material_colour() is not None"
+      },
+      {
+        "name": "its base colour reads as wood, or a pattern drives it",
+        "expr": "material_colour()[1] or (0.04 < luminance(material_colour()[0]) < 0.6 and material_colour()[0][0] > material_colour()[0][2])"
+      }
+    ],
+    "solution": [
+      "mat = hou.node('/mat').createNode('principledshader::2.0', 'wood')",
+      "mat.parmTuple('basecolor').set((0.45, 0.3, 0.18))",
+      "mat.parm('rough').set(0.6)",
+      "g = hou.node('/obj').createNode('geo', 'crate')",
+      "b = g.createNode('box')",
+      "b.parm('ty').set(0.5)",
+      "uv = g.createNode('uvunwrap')",
+      "uv.setFirstInput(b)",
+      "m = g.createNode('material')",
+      "m.setFirstInput(uv)",
+      "m.parm('shop_materialpath1').set(mat.path())",
+      "m.setDisplayFlag(True)",
+      "m.setRenderFlag(True)"
+    ]
+  },
+  {
+    "id": "model_parts_file_rig",
+    "mode": "build",
+    "prompt": "I want a model of a small radio telescope in /obj, built section by section from a parts file. Metres, Y up, standing on the floor (y = 0), about 3 m wide and 4.2 m tall. Five sections in this order. 10_base: a 3 m square concrete pad, 0.3 m thick, with a round plinth on it. 20_tower: a round tower 0.6 m across standing on the plinth, with a cross beam at its top and two yoke arms rising from the beam at x = +1.2 and -1.2. 30_dish: a round dish 2 m across facing +z, carried by a hub and an axle between the two yoke arms, at 3.2 m high. 40_feed: a mast out of the front of the dish at its centre with a feed horn at its tip. 50_drive: a motor box and a gearbox on the pad beside the tower. Every section is fixed to what it attaches to (tower to base, dish to yoke, feed to dish, drive to base): nothing floats, and parts may be seated a little into each other. Make the finished model the displayed geometry.",
+    "checks": [
+      {
+        "name": "laid out as sections: one subnet each under the model, four or more",
+        "expr": "len(part_sections()) >= 4"
+      },
+      {
+        "name": "no section is still a stand-in box",
+        "expr": "len(part_sections()) >= 4 and part_sections(True) == []"
+      },
+      {
+        "name": "about 4.2 tall and 3 wide",
+        "expr": "near(bbox()[1], 4.2, 0.15) and near(bbox()[0], 3.0, 0.15)"
+      },
+      {
+        "name": "it stands on the floor",
+        "expr": "abs(min_y()) < 0.01"
+      },
+      {
+        "name": "nothing floats: every piece is held up through what it touches",
+        "expr": "held_up() == 1.0"
+      },
+      {
+        "name": "the parts are closed solids",
+        "expr": "closed_piece_share() >= 0.9"
+      },
+      {
+        "name": "every primitive is measured polygons",
+        "expr": "unmeasured_prims() == 0"
+      }
+    ],
+    "uses": [
+      "^build_part_standins$",
+      "^check_parts_assembly$"
+    ],
+    "solution": [
+      "g = hou.node('/obj').createNode('geo', 'telescope')",
+      "merge = g.createNode('merge', 'MERGE_SECTIONS')",
+      "AX = {'x': 0, 'y': 1, 'z': 2}",
+      "def section(name, items):",
+      "    s = g.createNode('subnet', name)",
+      "    m = s.createNode('merge')",
+      "    for it in items:",
+      "        if it[0] == 'box':",
+      "            n = s.createNode('box')",
+      "            n.parmTuple('size').set(it[2])",
+      "        else:",
+      "            n = s.createNode('tube')",
+      "            n.parm('type').set(1)",
+      "            n.parm('cap').set(1)",
+      "            n.parm('rad1').set(it[2]); n.parm('rad2').set(it[2])",
+      "            n.parm('height').set(it[3])",
+      "            n.parm('orient').set(AX[it[4]])",
+      "            n.parm('cols').set(24)",
+      "        n.parmTuple('t').set(it[1])",
+      "        m.setNextInput(n)",
+      "    out = s.createNode('output', 'output0')",
+      "    out.setInput(0, m)",
+      "    out.setDisplayFlag(True)",
+      "    s.layoutChildren()",
+      "    merge.setNextInput(s)",
+      "section('10_base', [('box', (0, 0.15, 0), (3, 0.3, 3)), ('tube', (0, 0.4, 0), 0.6, 0.2, 'y')])",
+      "section('20_tower', [('tube', (0, 1.45, 0), 0.3, 2.0, 'y'), ('box', (0, 2.45, 0), (2.6, 0.2, 0.4)),",
+      "                     ('box', (1.2, 3.05, 0), (0.15, 1.05, 0.3)), ('box', (-1.2, 3.05, 0), (0.15, 1.05, 0.3))])",
+      "section('30_dish', [('tube', (0, 3.2, 0), 0.08, 2.5, 'x'), ('tube', (0, 3.2, -0.15), 0.2, 0.5, 'z'),",
+      "                    ('tube', (0, 3.2, 0.04), 1.0, 0.08, 'z')])",
+      "section('40_feed', [('tube', (0, 3.2, 0.58), 0.04, 1.04, 'z'), ('box', (0, 3.2, 1.1), (0.2, 0.2, 0.2))])",
+      "section('50_drive', [('box', (0.8, 0.48, 0), (0.4, 0.4, 0.4)), ('box', (-0.8, 0.43, 0.3), (0.3, 0.3, 0.3))])",
+      "out = g.createNode('null', 'OUT')",
+      "out.setFirstInput(merge)",
+      "out.setDisplayFlag(True)",
+      "out.setRenderFlag(True)"
+    ]
+  }
+]

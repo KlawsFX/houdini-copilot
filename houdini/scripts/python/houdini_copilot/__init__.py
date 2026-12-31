@@ -1,0 +1,8 @@
+"""Houdini Copilot: an Ask/Teach/Build assistant panel for Houdini."""
+
+__version__ = "0.4.1"
+
+from . import guard
+
+# In Houdini: the assistant can never open, replace or save the .hip file.
+guard.install()

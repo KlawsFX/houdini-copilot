@@ -1,0 +1,11 @@
+.venv/
+.venv-motion/
+__pycache__/
+*.pyc
+out/
+graphify-out/
+.claude/
+*.env
+
+# Maestro marketing output (local only)
+marketing/
