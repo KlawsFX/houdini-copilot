@@ -1,6 +1,6 @@
 # Collection server for the Copilot shared library.
 # Build from the repository root:  docker build -f server/Dockerfile -t copilot-shared .
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # The base tag lags Debian security fixes (openssl, zstd): take them at build time.
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
