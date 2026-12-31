@@ -1,13 +1,21 @@
 # Weekly pull requests for outdated parts. Nothing is merged by itself.
+# Big version jumps are left out, they need a test in Houdini first; security
+# fixes come separately and are not limited by this.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
+    ignore:
+      - {dependency-name: "*", update-types: ["version-update:semver-major"]}
   - package-ecosystem: docker
     directory: /server
     schedule: {interval: weekly}
+    ignore:
+      - {dependency-name: "*", update-types: ["version-update:semver-major", "version-update:semver-minor"]}
   - package-ecosystem: pip
     directory: /tools
     schedule: {interval: weekly}
     open-pull-requests-limit: 3
+    ignore:
+      - {dependency-name: "*", update-types: ["version-update:semver-major"]}
